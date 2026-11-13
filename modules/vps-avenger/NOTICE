@@ -49,7 +49,8 @@ been published and has no licence of its own.
       the tool's blue test, box and threshold for the sample editor's switches; the editor's tab
       read by its rule for the central tab.
   src/watch.luau
-      the tool's DRUM SQ watcher: the pattern AUTO FOLLOW moves to, said while the page is hidden.
+      the tool's DRUM SQ watcher: the pattern AUTO FOLLOW moves to, said while VPS Avenger is in
+      front.
   sounds/Open.wav, sounds/Close.wav, sounds/Slider.wav
       the tool's sounds for the page opening and closing and for a knob at its limit.
 

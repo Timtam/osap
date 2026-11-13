@@ -401,7 +401,7 @@ local function decide(ctx)
     -- Nothing of a covered strip is read as text.
   elseif count then
     for i = 1, count do
-      local r = pl:rect(T.tabSpan(i, count, T.NAME_TOP, T.NAME_BOTTOM))
+      local r = pl:rect(T.nameSpan(i, count))
       if r then entries[#entries + 1] = { name = "osc " .. i, region = r } end
     end
   else
@@ -800,8 +800,10 @@ end
 --            session's own clicks placed where FAV reads on (`expected` in the opts: the expansion
 --            known open)
 -- `fields` (Open.part's opts) names what is read as text besides: the sample editor's menus' fields,
--- the envelope's preset name and the sample browser's rows (read/sample.luau), DRUM SQ's LENGTH and SPEED
--- (read/drumsq.luau) — each asked only where the pixels read before the text read say it is shown.
+-- the envelope's preset name and the sample browser's rows (read/sample.luau) — each asked only where
+-- the pixels read before the text read say it is shown. DRUM SQ has none: SPEED is chosen with
+-- nothing read since 0.18, as the project chooses it (src/actions/drumsq.luau), and LENGTH draws no
+-- value.
 Open.PARTS = {
   strip = { rect = { 230, 18, 640, 145 }, strip = true },
   knobs = { rect = { 230, 18, 640, 182 }, strip = true, knobs = true },
@@ -1004,21 +1006,12 @@ function Open.part(snap, name, opts)
   end
   local kit = part.drums and v.selectedType == "drums"
 
-  -- The fields asked, each only where what was just read shows it: the editor's on their tab,
-  -- DRUM SQ's where it is the central tab. Those not asked, in one log line.
-  local editorFields, sqFields, skipped = {}, {}, {}
+  -- The fields asked, each only where what was just read shows it: the editor's on their tab. Those
+  -- not asked, in one log line.
+  local editorFields, skipped = {}, {}
   local askedEditor = false
   for _, key in ipairs(opts.fields or {}) do
-    if DrumSq.FIELDS[key] then
-      if part.centre then
-        read({ DrumSq.FIELD_KEYS[key] })
-        if v.central == "drum_sq" then
-          sqFields[#sqFields + 1] = key
-        else
-          skipped[#skipped + 1] = string.format("'%s' not asked — DRUM SQ is not the central tab read", key)
-        end
-      end
-    elseif part.editor then
+    if part.editor then
       if key ~= "browser" then askedEditor = true end
       local fine, why = Sm.applies(key, v)
       if fine then
@@ -1046,7 +1039,7 @@ function Open.part(snap, name, opts)
   if opts.text then
     if part.strip and count and not dbNames and not cover then
       for i = 1, count do
-        local r = pl:rect(T.tabSpan(i, count, T.NAME_TOP, T.NAME_BOTTOM))
+        local r = pl:rect(T.nameSpan(i, count))
         if r then entries[#entries + 1] = { name = "osc " .. i, region = r } end
       end
     end
@@ -1055,10 +1048,6 @@ function Open.part(snap, name, opts)
   for _, key in ipairs(editorFields) do
     local r = pl:rect(Sm.fieldRect(key))
     if r then entries[#entries + 1] = { name = Sm.regionName(key), region = r } end
-  end
-  for _, key in ipairs(sqFields) do
-    local r = pl:rect(C.valueRect(key))
-    if r then entries[#entries + 1] = { name = DrumSq.FIELDS[key], region = r } end
   end
   if #entries > 0 then
     local _, answers = host.ocr.recognize(entries, { snapshot = snap, lang = H.lang() })
@@ -1119,7 +1108,6 @@ function Open.part(snap, name, opts)
     end
     Sm.decideText(byName, v, log, askedEditor and fields or nil)
   end
-  if #sqFields > 0 then DrumSq.fields(byName, v, log, sqFields) end
   if part.macros then
     read({ "macroSelected", "macroButtons", "macroAmounts" })
     -- The preset's name the read was taken for, for an action's fact (src/actions/macros.luau).

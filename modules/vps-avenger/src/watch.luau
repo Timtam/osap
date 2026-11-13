@@ -1,7 +1,7 @@
 -- DRUM SQ's watcher (the plan's slice 8, its other half): with PATTERN CHAIN and AUTO FOLLOW on,
 -- Avenger moves DRUM SQ's selected pattern by itself as a sequence plays, and the letter of the
--- pattern it moves to is said — while the page is hidden and the overlay is on Avenger, as the
--- avenger_control tool's watcher said it (its dispatcher.py, a thread that looked every 0.1 s).
+-- pattern it moves to is said — while the overlay is up on Avenger, as the avenger_control tool's
+-- watcher said it (its dispatcher.py, a thread that looked every 0.1 s).
 --
 -- WHAT DECIDES. Only readings: a pattern is said when the read of the moment shows another one
 -- selected than the read before it, and nothing else is said. The cadence — the `drumSqCadence`
@@ -19,10 +19,18 @@
 --             panel showed. The tool armed itself from what its state assumed, and kept its state's
 --             selection when a scan could not tell.
 --   LOOKING   only while the header overlay is active on Avenger and not away (the page in front,
---             a trip, a hand-over: docs/api/overlay.md, O.away), the page not shown — not even
---             beside Avenger, where the tool's visible panel kept its watcher quiet too — no menu
---             over Avenger and no action of the ring's out: the module's own reads are the truth
---             then.
+--             a trip, a hand-over: docs/api/overlay.md, O.away), no menu over Avenger and no action
+--             of the ring's out: the module's own reads are the truth then. A page left open behind
+--             the DAW does not stop it — A DELIBERATE DEPARTURE from the tool, whose watcher is quiet
+--             while its panel is visible (its dispatcher.py): that panel FLOATS over Logic (an
+--             NSPanel at the floating window level that does not hide when Logic is in front, its
+--             panel.py), so "visible" meant in the user's view; the page is an ordinary window, which
+--             goes under the DAW. The developer's Mac test of 2026-11-11: the page left with
+--             Command-Tab, not its key, stayed on screen behind Logic, and the watcher said nothing
+--             for 87 s in the plug-in with a sequence playing. The maintainer's decision of
+--             2026-11-13 (B2 (a)): the watcher speaks whenever the plug-in is in front, his own
+--             condition. Why it does not look, and that it looks again, is logged once at each
+--             change.
 --   ONE PICTURE a turn, with a callback: the central tabs' row and the patterns' row, 381 by 40
 --             pixels at 80 %. The central tab and DRUM SQ are asked of it with callbacks, each under
 --             a key of its own, and the picture is let go at once — a read on the image worker keeps
@@ -31,7 +39,8 @@
 --   DISARMED  by its own read where that shows otherwise: another central tab, PATTERN CHAIN or AUTO
 --             FOLLOW off. That read is written into the state and the ring, so the page's next state
 --             and the ring say it. A read that tells nothing — not DRUM SQ's, too dark, no pattern
---             standing out — says and writes nothing, and the watcher stays armed.
+--             standing out — says and writes nothing, and the watcher stays armed; the first of a
+--             run of each is logged, and the minute summary counts them.
 --   SAID      the letter, interrupting what the screen reader says, as the tool's VoiceOver output
 --             did; and written into the state and the ring.
 --
@@ -67,6 +76,8 @@ local armedIn = nil -- the window it was armed in
 local armedAt = nil -- the time of the read it was armed from, or of its own last write
 local last = nil -- the pattern the next change is measured from
 local failing = false -- the last read told nothing: only the first of a run is logged
+local noneOut = false -- the last read had no pattern standing out: only the first of a run is logged
+local notLooking = nil -- why the last turn did not look (mayLook's), or nil where it looked
 local busyKeys = {} -- the keys of the questions out
 local stats = nil
 
@@ -76,19 +87,22 @@ end
 
 local function resetStats()
   stats = { since = host.now(), pictures = 0, skipped = 0, picMs = 0, askMs = 0, said = 0, lastAt = nil, gaps = 0,
-    gapMs = 0 }
+    gapMs = 0, withPattern = 0, noPattern = 0, unread = 0 }
 end
 
--- The minute summary, for the developer's measure of what the watcher costs (TODO.md, D11).
+-- The minute summary, for the developer's measure of what the watcher costs (TODO.md, D11), and of
+-- what its reads found: a pattern standing out, none standing out, or nothing of DRUM SQ's read —
+-- the developer's Mac test of 2026-11-11 had a "sometimes silent" that no line explained.
 local function summary()
   local now = host.now()
   if now - stats.since < SUMMARY_MS then return end
   if stats.pictures > 0 or stats.skipped > 0 then
     log("%d s: %d pictures (every %d ms, about every %s ms), %d skipped while the last was out, the picture %d ms and the "
-      .. "questions %d ms on average, %d changes said", (now - stats.since) // 1000, stats.pictures, cadence,
-      stats.gaps > 0 and tostring(stats.gapMs // stats.gaps) or "—", stats.skipped,
-      stats.pictures > 0 and stats.picMs // stats.pictures or 0, stats.pictures > 0 and stats.askMs // stats.pictures or 0,
-      stats.said)
+      .. "questions %d ms on average, %d changes said; read: %d with a pattern standing out, %d with none, %d not read",
+      (now - stats.since) // 1000, stats.pictures, cadence, stats.gaps > 0 and tostring(stats.gapMs // stats.gaps) or "—",
+      stats.skipped, stats.pictures > 0 and stats.picMs // stats.pictures or 0,
+      stats.pictures > 0 and stats.askMs // stats.pictures or 0, stats.said, stats.withPattern, stats.noPattern,
+      stats.unread)
   end
   resetStats()
 end
@@ -103,16 +117,17 @@ local function pending()
   return false
 end
 
--- Whether the watcher may look now, and the window it looks in; false and why otherwise.
+-- Whether the watcher may look now, and the window it looks in; false and why otherwise, in the
+-- log's words. Not whether the page is shown: a page beside the plug-in, or behind the DAW, leaves
+-- the plug-in in front (LOOKING, above).
 local function mayLook()
   local o = E.header
-  if not (o.active and not o.away) then return false, "inactive" end
-  local page = E.page()
-  if page and page:isShown() then return false, "the page" end
-  if o:menuOpen() then return false, "a menu" end
-  if E.ringBusy() then return false, "the ring" end
+  if o.away then return false, "the page or a trip has the overlay (away)" end
+  if not o.active then return false, "the overlay is not in front" end
+  if o:menuOpen() then return false, "a menu is open over VPS Avenger" end
+  if E.ringBusy() then return false, "an action of the ring's is out" end
   local win = host.window.active()
-  if not win then return false, "no window" end
+  if not win then return false, "no window is in front" end
   return true, win
 end
 
@@ -145,6 +160,7 @@ local function decide(win, pl, got, lines, t0, tPic)
   if v.central == "drum_sq" then DrumSq.decide(pl, got, v, buffered, {}, { onlyOn = true }) end
   stats.askMs += host.now() - tPic
   if v.central == nil or (v.central == "drum_sq" and v.drumSq == nil) then
+    stats.unread += 1
     if not failing then
       failing = true
       log("not read — nothing said, still armed: %s", table.concat(lines, "; "))
@@ -161,7 +177,20 @@ local function decide(win, pl, got, lines, t0, tPic)
     return
   end
   local selected = v.drumSq.selected
-  if selected == nil or selected == last then return end
+  -- No pattern standing out — between two patterns as Avenger redraws, or a picture of a state the
+  -- rule does not know: nothing said, still armed; the first read of such a run is logged with its
+  -- leads, so that a silence has a line.
+  if selected == nil then
+    stats.noPattern += 1
+    if not noneOut then
+      noneOut = true
+      log("no pattern stands out — nothing said, still armed: %s", table.concat(lines, "; "))
+    end
+    return
+  end
+  stats.withPattern += 1
+  noneOut = false
+  if selected == last then return end
   -- Armed with no pattern read as selected: the first one read is what the next change is measured
   -- from, not a change.
   if last == nil then
@@ -198,7 +227,16 @@ local function tick()
   local fine, win = mayLook()
   if not fine then
     armed = false
+    -- Why it stops, once at each change of the reason.
+    if win ~= notLooking then
+      notLooking = win
+      log("not looking — %s", win)
+    end
     return
+  end
+  if notLooking then
+    log("looking again (until now: %s)", notLooking)
+    notLooking = nil
   end
   if pending() then
     stats.skipped += 1
@@ -210,7 +248,7 @@ local function tick()
     if not onDrumSq(src) then return end
   end
   if not armed then
-    armed, armedIn, armedAt, failing = true, win.id, at, false
+    armed, armedIn, armedAt, failing, noneOut = true, win.id, at, false, false
     last = src.drumSq.selected
     log("armed — DRUM SQ, PATTERN CHAIN and AUTO FOLLOW read on, pattern %s selected; every %d ms",
       last and string.upper(last) or "none read", cadence)
@@ -313,10 +351,9 @@ local function arm(v)
   resetStats()
 end
 
--- What page.luau hands over, once its settings are defined: { header = the header overlay, page = ()
--- -> the page object or nil, ringBusy = () -> whether an action of the ring's is out, ringSeen =
--- (keys, values) -> (), ringValues = () -> the ring's values with `central` read and when, or nil,
--- S = state.luau }.
+-- What page.luau hands over, once its settings are defined: { header = the header overlay, ringBusy
+-- = () -> whether an action of the ring's is out, ringSeen = (keys, values) -> (), ringValues = () ->
+-- the ring's values with `central` read and when, or nil, S = state.luau }.
 function W.start(env)
   E = env
   arm(host.settings.get("drumSqCadence"))

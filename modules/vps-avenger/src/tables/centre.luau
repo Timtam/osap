@@ -123,7 +123,8 @@ T.EDITOR_TABS_ROW = { 246, 255, 627, 265 }
 T.SWITCHES = { 251, 367, 256, 374 }
 -- A menu's field, which shows the value it was set to: a box VALUE_BOX round its opener, the
 -- tool's point; Loop-Stretch's cut on the left at the panel's edge, 244. Read as text, its name in
--- the text read the key's with spaces ("play mode", "sq length").
+-- the text read the key's with spaces ("play mode", "loop stretch"). DRUM SQ's SPEED is no longer
+-- among them: since 0.18 its field is read neither before nor after its menu (actions/drumsq.luau).
 T.VALUE_BOX = { 40, 10 }
 T.VALUES = {
   play_mode = T.PLAY_MODE,
@@ -133,7 +134,6 @@ T.VALUES = {
   loop_stretch = T.LOOP_STRETCH,
   -- LENGTH's knob with its caption, which no length is drawn in: watched by LENGTH's action.
   sq_length = { 491, 416 },
-  sq_speed = { 593, 416 },
 }
 -- A typed field (PANEL's start to eq2_q): a box FIELD_BOX round its point, the picture a rename's
 -- flow sees Avenger's editor open in; the EQ's lie 41 to 45 apart.

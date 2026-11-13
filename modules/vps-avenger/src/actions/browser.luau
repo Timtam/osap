@@ -1079,7 +1079,8 @@ end
 -- Windows session's Avenger (2026-11-01) a Select LOADED the preset — its strip and macros the new
 -- one's while the page's heading said the old name for 15 s (avw3-verified, S-F4) — so after the
 -- refresh the name is read ONCE, with no watch, and posted, and nothing is said of it (the
--- maintainer's decision of 2026-11-01, B2). An action that clicks its category or its scrollbar
+-- maintainer's decision of 2026-11-01, B2); another name than the one before forgets the ring's
+-- shape, as a Load does. An action that clicks its category or its scrollbar
 -- before its row says once, not interrupting, where it looks, as Open does (A5): that Select's
 -- 16.5 s said nothing.
 function B.preset(o, trip, forget, kind, arg, label, known)
@@ -1090,6 +1091,9 @@ function B.preset(o, trip, forget, kind, arg, label, known)
   if kind == "load" then
     was = E.ring.nameNow(o) or E.ring.lastName()
     if not trip:inFront() then return end
+  elseif kind == "select" then
+    -- No name is read before a Select: the one this module last had, for the read after it (`seen`).
+    was = E.ring.lastName() or (type(known.preset) == "string" and known.preset or nil)
   end
   local ctx = look(o, trip, expansion)
   if not ctx then return end
@@ -1168,17 +1172,33 @@ function B.preset(o, trip, forget, kind, arg, label, known)
     return part
   end
 
-  -- Load: the name watched as after ◀ and ▶, then the refresh.
+  -- What a name read after a Load or a Select tells the preset database before anything is placed by
+  -- it (the maintainer's decisions of 2026-11-13): another name than the one before it, case
+  -- ignored, is no file Load or Save as brought any more (DB.leftOwnName, A5); and the row's own
+  -- name, case ignored, is the preset at the row clicked — the database's position set there, so
+  -- that a name the catalog has in several places is placed at that row (DB.anchorAt, A6: AR Blue
+  -- Sky in Chillout Lounge 2, which Synthwave lists too, said a false error in the Windows session of
+  -- 2026-11-11). Whether it is the name before.
+  local function seen(now, before, changed)
+    local same = not changed and DB.sameName(now, before)
+    if not same then DB.leftOwnName("the page's '" .. label .. "' read another name") end
+    if DB.fold(now) == DB.fold(pname) then DB.anchorAt(expansion, target, now) end
+    return same
+  end
+
+  -- Load: the name watched as after ◀ and ▶, then the refresh; the focus back with the heading as
+  -- its description where nothing is said (actions.luau, HEADING).
   local function afterName(now, before, changed)
     -- The watch's end comes on a later turn: the strip and the macros are read only on Avenger.
     if not trip:inFront() then return end
     if now == nil then return trip:done({ part = browserPart(nil), error = "the preset name cannot be read now" }) end
+    local same = seen(now, before, changed)
     local part = refreshed(nil)
     if not part then return end
     local loaded = loadedIn(now, expansion)
     part = merged(part, { keys = { "loadedIndex" }, values = { loadedIndex = loaded } })
-    local result = { set = E.named(now), part = part }
-    if not changed and before ~= nil and now == before then
+    local result = { set = E.named(now), part = part, describedBy = E.heading }
+    if same then
       result.note = "unchanged, " .. now
       log("'%s': the name stayed %s after the click", label, now)
     elseif loaded == target - 1 then
@@ -1239,7 +1259,8 @@ function B.preset(o, trip, forget, kind, arg, label, known)
       return round(pic)
     end
     if kind == "select" then
-      -- Nothing is forgotten, and no name is watched for (above). The presets' list is watched
+      -- Nothing is forgotten but the ring's shape where the name read after it is another, and no
+      -- name is watched for (above). The presets' list is watched
       -- from the picture before the click, Avenger drawing the row selected — a bound on looking,
       -- not a decision: unchanged at it (the row selected already), the refresh is made all the
       -- same; then the name read once, posted, and nothing said — `quiet`, also where the page
@@ -1263,6 +1284,13 @@ function B.preset(o, trip, forget, kind, arg, label, known)
           return trip:done({ part = part })
         end
         log("'%s': the preset's name reads %s after it (posted, not said)", label, now)
+        -- Another name than the one before, case ignored: this Select LOADED (above), and none of the
+        -- ring's shape stands — B4 keeps the tab only across trips that load nothing, and the ring
+        -- would offer the old preset's Drums group until a read decides (the review of 2026-11-14).
+        if not seen(now, was, false) then
+          log("'%s': another name than the one before it — the ring's shape is forgotten, as after a Load", label)
+          E.ring.forgetRing()
+        end
         part = merged(part, { keys = { "loadedIndex" }, values = { loadedIndex = loadedIn(now, expansion) } })
         trip:done({ set = E.named(now), part = part, quiet = true })
       end)

@@ -20,8 +20,9 @@
 //! the change wait on the slot's row right of its name after Return; a knob is pressed, held and moved
 //! through the keys; its reset says what the change wait saw. The central tab is read after its click
 //! with any tab selected. The page key reads the table only on the Drums tab. The ring's group shows
-//! on the Drums tab, and stays while a later read decides no tab. No picture is held at the end of
-//! any of it.
+//! on the Drums tab, the drumkit's Back and Next in it after Drum lock (VPS Avenger 0.18), and stays
+//! while a later read decides no tab and across a page trip that loads nothing; the oscillator's knobs
+//! leave the ring on the Drums and the Trig tab. No picture is held at the end of any of it.
 
 use super::overlay_avenger_tests::{run, run_mac};
 
@@ -39,6 +40,12 @@ function T.pageOn(spec, words)
   return header, box, W
 end
 function T.settle(n) T.tick(n or 3) end
+-- Shift+Tab, as the captured key delivers it.
+function T.shiftTab()
+  assert(S.holding["Shift+Tab"], "Shift+Tab is not captured, so it would not reach the overlay")
+  S.epoch += 1
+  T.call("key", S.captured["Shift+Tab"])
+end
 function T.indexOf(o, label)
   for i, c in ipairs(o.controls) do if c.label == label then return i end end
   error("no control " .. label)
@@ -1246,6 +1253,238 @@ fn an_undecided_read_keeps_the_rings_drums_group_and_reads_again_at_the_next_pre
         header.focus = T.indexOf(header, "Add oscillator")
         T.tab()
         T.ok(T.starts(T.lastSaid(), "Level"), "the group hidden: " .. T.said())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The developer's Mac test of 2026-11-11: the oscillator's knobs on the Drums tab, the drumkit's Back
+// and Next, and the Drums group lost at a page trip (the maintainer's decisions of 2026-11-13: A2, A3
+// and B4).
+// ---------------------------------------------------------------------------------------------
+
+/// The oscillator's five knobs and their resets leave the ring where the tab the ring's reads show is
+/// Drums or Trig, which have none — as the developer's panel and the page offer them on an OSC tab
+/// only. Nothing read yet in this stay: offered, and Level's own read, deciding Drums, says why in the
+/// words a press is refused with, once; then Tab goes on to Macro tab and Shift+Tab back to the Drums
+/// group's last control. A later read that decides no tab keeps them out; Trig decided: neither the
+/// group nor the knobs; an OSC tab decided: back; a read after it that decides none keeps them,
+/// saying "selection not read now".
+#[test]
+fn the_rings_oscillator_knobs_leave_the_ring_on_the_drums_and_trig_tabs() {
+    run_mac(&scenario(r##"
+        local header = T.avengerAt80("LD Lead 1")
+        T.words({})
+        T.paintAvenger(98, 84, 1.6, T.drums())
+        local KNOBS = { "Level", "Reset level", "Pan", "Reset pan", "Transpose", "Reset transpose", "Fine tune",
+          "Reset fine tune", "Random pitch", "Reset random pitch" }
+        local function knobs()
+          local n = 0
+          for _, l in ipairs(KNOBS) do
+            local c = header.controls[T.indexOf(header, l)]
+            if c.when == nil or c.when(header) == true then n += 1 end
+          end
+          return n
+        end
+        T.ok(knobs() == 10, "offered before any read: " .. knobs())
+        local add = T.indexOf(header, "Add oscillator")
+        header.focus = add
+        T.tab()
+        T.ok(T.lastSaid() == "Level, the Drums tab is selected; it has no oscillator controls, button", T.said())
+        T.ok(knobs() == 0, "all ten gone with Drums read: " .. knobs())
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Macro tab"), "Tab from Level: " .. T.said())
+        T.shiftTab()
+        T.ok(T.starts(T.lastSaid(), "Central tab"), "Shift+Tab: the Drums group's last control: " .. T.said())
+        -- No tab stands out now: still out.
+        local FLAT = T.drums({ selected = false, strips = { 52, 52, drums = 52, trig = 52 } })
+        T.paintAvenger(98, 84, 1.6, FLAT)
+        T.pressAt(header, T.indexOf(header, "Slot mute"))
+        T.ok(T.lastSaid() == "Slot mute: selection not read now", T.said())
+        T.ok(knobs() == 0, "kept out while a read decides none: " .. knobs())
+        header.focus = T.indexOf(header, "Central tab")
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Macro tab"), "after Central tab: " .. T.said())
+        -- Trig decided, stepped to from Drums: neither the group nor the knobs.
+        local osc = T.indexOf(header, "Oscillator")
+        T.paintAvenger(98, 84, 1.6, T.drums())
+        T.stepAt(header, osc, 1)
+        T.repaint(T.drums({ selected = "trig" }))
+        T.tick(4)
+        T.ok(knobs() == 0, "Trig: " .. knobs())
+        header.focus = add
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Macro tab"), "Trig, after Add oscillator: " .. T.said())
+        -- Back to Drums, then OSC 2: the knobs back.
+        T.stepAt(header, osc, -1)
+        T.repaint(T.drums())
+        T.tick(4)
+        T.stepAt(header, osc, -1)
+        T.repaint({ osc = 2, selected = "osc", index = 2 })
+        T.tick(4)
+        T.ok(knobs() == 10, "OSC 2: " .. knobs())
+        header.focus = add
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Level, "), "OSC 2, after Add oscillator: " .. T.said())
+        -- A read after an OSC tab that decides none — Reset level's own — keeps them.
+        T.paintAvenger(98, 84, 1.6, { osc = 2, selected = false, strips = { 52, 52, drums = 52, trig = 52 } })
+        local clicks = #S.clicks
+        T.pressAt(header, T.indexOf(header, "Reset level"))
+        T.ok(#S.clicks == clicks and T.lastSaid() == "Reset level: the selected tab cannot be read now", T.said())
+        T.ok(knobs() == 10, "kept while a read after OSC 2 decides none: " .. knobs())
+        header.focus = add
+        T.tab()
+        T.ok(T.lastSaid() == "Level, selection not read now, button", T.said())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// The drumkit's Back and Next in the ring's Drums group, after Drum lock, as the developer's panel
+/// has them, saying what they step by the mode and the lock read: with the lock, "drumkit and its
+/// sequence". Next's Return sends ONE click at (623, 224.5) — (1095, 443) — said as sent once its
+/// change wait ends, with no text read; Back pressed while Next is out sends nothing and says so.
+/// Back at (616, 224.5) — (1084, 443) — with nothing changed: said as sent at the bound. In SEQUENCE
+/// mode without the lock: "Next sequence sent", and the control then says "sequence"; in DRUMKIT mode
+/// "drumkit"; the lock not read is said so in either mode. A read before the click that decides no
+/// tab clicks nothing; an OSC tab decided: the pair leaves with the group.
+#[test]
+fn the_rings_back_and_next_send_one_click_and_say_it_sent() {
+    run_mac(&scenario(r##"
+        local header = T.avengerAt80("LD Lead 1")
+        T.words({})
+        T.paintAvenger(98, 84, 1.6, T.drums({ lock = true }))
+        header.focus = T.indexOf(header, "Oscillator") - 1
+        T.tab()
+        T.ok(T.lastSaid() == "Oscillator, Drums, slider", T.said())
+        header.focus = T.indexOf(header, "Drum lock")
+        T.tab()
+        T.ok(T.lastSaid() == "Back, drumkit and its sequence, button", T.said())
+        T.tab()
+        T.ok(T.lastSaid() == "Next, drumkit and its sequence, button", T.said())
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Drum slot"), T.said())
+        local back, nxt = T.indexOf(header, "Back"), T.indexOf(header, "Next")
+        local reads, clicks = #S.recognized, #S.clicks
+        T.pressAt(header, nxt)
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "1095,443", "Next, once: " .. T.clickAt())
+        T.pressAt(header, back)
+        T.ok(#S.clicks == clicks + 1 and T.lastSaid() == "Back: still working on the last press", T.said())
+        T.repaint(T.drums({ lock = true, slots = { mute = { [3] = true } } }))
+        T.tick(3)
+        T.ok(T.lastSaid() == "Next drumkit sent" and #S.clicks == clicks + 1, T.said())
+        T.pressAt(header, back)
+        T.ok(#S.clicks == clicks + 2 and T.clickAt() == "1084,443", "Back: " .. T.clickAt())
+        T.tick(16)
+        T.ok(T.lastSaid() == "Previous drumkit sent", T.said())
+        T.ok(T.count("[avenger] [act] 'Back': unchanged — Previous drumkit sent") == 1, T.dump())
+        -- SEQUENCE mode without the lock.
+        T.paintAvenger(98, 84, 1.6, T.drums({ mode = "sq" }))
+        T.pressAt(header, nxt)
+        T.ok(#S.clicks == clicks + 3, "Next in SEQUENCE: " .. T.clickAt())
+        T.tick(16)
+        T.ok(T.lastSaid() == "Next sequence sent", T.said())
+        header.focus = back
+        T.tab()
+        T.ok(T.lastSaid() == "Next, sequence, button", T.said())
+        -- DRUMKIT mode, the lock read off: "drumkit"; the lock not read (merged as the watcher's reads
+        -- are, Ring.seen): said in either mode, never taken for off.
+        local ring = S.included["modules/vps-avenger/src/ring.luau"][1]
+        ring.seen({ "drumMode" }, { drumMode = "drum" })
+        header.focus = T.indexOf(header, "Drum lock")
+        T.tab()
+        T.ok(T.lastSaid() == "Back, drumkit, button", T.said())
+        ring.seen({ "drumLock" }, {})
+        header.focus = T.indexOf(header, "Drum lock")
+        T.tab()
+        T.ok(T.lastSaid() == "Back, drumkit, the lock not read, button", T.said())
+        ring.seen({ "drumMode", "drumLock" }, { drumMode = "sq" })
+        T.tab()
+        T.ok(T.lastSaid() == "Next, sequence, the lock not read, button", T.said())
+        T.ok(#S.recognized == reads, "no text read: " .. (#S.recognized - reads))
+        -- No tab stands out: nothing clicked.
+        T.paintAvenger(98, 84, 1.6, T.drums({ mode = "sq", selected = false, strips = { 52, 52, drums = 52, trig = 52 } }))
+        T.pressAt(header, nxt)
+        T.ok(#S.clicks == clicks + 3 and T.lastSaid() == "Next: the selected tab cannot be read now", T.said())
+        -- OSC 1 decided, by Slot mute's read: the pair is gone with the group.
+        T.paintAvenger(98, 84, 1.6, { osc = 2, selected = "osc", index = 1 })
+        T.pressAt(header, T.indexOf(header, "Slot mute"))
+        T.ok(#S.clicks == clicks + 3, "nothing clicked off the Drums tab")
+        T.ok(header.controls[nxt].when(header) ~= true and header.controls[back].when(header) ~= true, "Back and Next hidden")
+        header.focus = T.indexOf(header, "Add oscillator")
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Level"), "the group gone: " .. T.said())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// A page trip that loads nothing keeps the ring's shape (the maintainer's decision of 2026-11-13, B4):
+/// the user on Drum pattern, the page opened and the drumkit's Next sent from it; back in the ring
+/// the focus is still on Drum pattern, no "is hidden now" line, the oscillator's knobs still out, and
+/// Drum pattern reads the strip again and says what it reads. ▶ from the page — a trip that may load
+/// a preset — forgets the shape with everything else: the focus resumes on Preset. A trip that
+/// selects OSC 2 keeps the shape too, until the first read back in the ring hides the group.
+#[test]
+fn a_page_trip_that_loads_nothing_keeps_the_rings_drums_group_and_its_place() {
+    run_mac(&scenario(r##"
+        local header, _, W = T.avengerAt80("LD Lead 1")
+        T.pageReady()
+        T.words({})
+        T.paintAvenger(98, 84, 1.6, T.drums())
+        local osc, add = T.indexOf(header, "Oscillator"), T.indexOf(header, "Add oscillator")
+        local pattern, level = T.indexOf(header, "Drum pattern"), T.indexOf(header, "Level")
+        -- The page key in the page, back to Avenger.
+        local function back()
+          S.focusAtOnce, S.focusLands = true, function() S.front, S.chain = W, { W } end
+          T.pageKey()
+          T.event()
+        end
+        local function onPattern()
+          header.focus = osc - 1
+          T.tab()
+          header.focus = add
+          T.tab()
+          T.ok(header.focus == pattern and T.starts(T.lastSaid(), "Drum pattern, "), T.said())
+        end
+        onPattern()
+        T.openPage()
+        T.event()
+        T.tripFrom({ action = "next_drumkit", args = {}, focused = true }, W)
+        T.ok(T.clickAt() == "1095,443", "Next from the page: " .. T.clickAt())
+        T.repaint(T.drums({ pattern = true }))
+        T.settle()
+        local snaps = S.snaps
+        back()
+        T.run(400)
+        T.ok(header.active and header.focus == pattern, "still on Drum pattern: " .. tostring(header.focus))
+        T.ok(T.count("is hidden now") == 0, T.dump())
+        T.ok(header.controls[pattern].when(header) == true and header.controls[level].when(header) ~= true,
+          "the group shown, the knobs out")
+        header.focus = pattern - 1
+        T.tab()
+        T.ok(T.lastSaid() == "Drum pattern, on, button" and S.snaps > snaps, "read again: " .. T.said())
+        -- ▶ from the page: the shape forgotten.
+        T.openPage()
+        T.event()
+        T.tripFrom({ action = "next_preset", args = {}, focused = true }, W)
+        T.nameReads("LD Lead 2", 600)
+        back()
+        T.run(400)
+        T.ok(T.count("[focus] 'VPS Avenger': 'Drum pattern' is hidden now; resuming on 'Preset'") == 1, T.dump())
+        -- A trip that selects OSC 2: the shape kept until the ring reads.
+        T.paintAvenger(98, 84, 1.6, T.drums({ pattern = true }))
+        onPattern()
+        T.openPage()
+        T.event()
+        T.tripFrom({ action = "select_osc_tab", args = { index = 2 }, focused = true }, W)
+        T.repaint({ osc = 2, selected = "osc", index = 2 })
+        T.settle()
+        back()
+        T.run(400)
+        T.ok(T.count("is hidden now") == 1 and header.focus == pattern, "kept at the arrival: " .. T.dump())
+        header.focus = add
+        T.tab()
+        T.ok(T.starts(T.lastSaid(), "Level") and header.controls[pattern].when(header) ~= true, "the first read hides "
+          .. "the group: " .. T.said())
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }

@@ -31,17 +31,16 @@
 --                   near y 54 — which a region from 5 below the click at y 50 would cut, so a region
 --                   of its own, from y 44, as wide as the caption and more
 --   a right click   for every menu a right click opens (the oscillator, Drums and Trig tabs, macro
---                   tab 1, the macro knobs' fields, the macro buttons, a drum slot's name, DRUM SQ's
---                   PATTERN MENU and SEQUENCE MENU): from 120 left of the click to 120 right of it,
---                   from just below it to 145 below — JUCE opens a popup at the pointer and pushes
---                   it back inside its parent at the edges; the menu for slot 12 at (282, 219.5)
---                   reaches 219.5 + 126 + about 8 = 354, within its 364.5
+--                   tab 1, the macro knobs' fields, the macro buttons, a drum slot's name): from 120
+--                   left of the click to 120 right of it, from just below it to 145 below — JUCE
+--                   opens a popup at the pointer and pushes it back inside its parent at the edges;
+--                   the menu for slot 12 at (282, 219.5) reaches 219.5 + 126 + about 8 = 354, within
+--                   its 364.5
 --   below an opener for a menu a left click opens on a field it is attached to (the sample editor's
---                   Grid, Play Mode, an EQ band's type and Loop-Stretch, DRUM SQ's SPEED): from 60
---                   left of the click to 140 right of it, from 5 below it to 160 below — JUCE opens
---                   such a popup below the field it belongs to; every item the project clicks in
---                   them lies inside (Loop-Stretch's at x 322 and y 407 to 430 from its field at
---                   (262, 398), SPEED's at x 601 and y 426 to 506.5 from (593, 416))
+--                   Grid, Play Mode, an EQ band's type and Loop-Stretch): from 60 left of the click
+--                   to 140 right of it, from 5 below it to 160 below — JUCE opens such a popup below
+--                   the field it belongs to; every item the project clicks in them lies inside
+--                   (Loop-Stretch's at x 322 and y 407 to 430 from its field at (262, 398))
 --   a submenu       of a drum slot's menu (Copy Sample to and the three like it), whose press the
 --                   runtime hands with `parent`, the menu's rectangle on screen (O:chooseMenuItem's
 --                   `submenu`): from the menu's right edge to 160 beyond it, from 150 above its top
@@ -79,8 +78,10 @@ local AVENGER = { 0, 0, G.WIDTH_AT_50, G.HEIGHT_AT_50 }
 
 -- Which popup a press opens, by the label the ring and the page press it with (main.luau,
 -- actions.luau): the zoom field's, MENU's Initialize, UNDO's right click, the Expansion View
--- field's. MENU's Load preset and Save preset as are no press: they are clicked at their points
--- with no menu test, as the project clicks them (main.luau, "Load preset and Save preset as").
+-- field's. MENU's Load preset and Save preset as are no press, nor are DRUM SQ's PATTERN MENU,
+-- SEQUENCE MENU and SPEED since 0.18: they are clicked at their points with no menu test, as the
+-- project clicks them (main.luau, "Load preset and Save preset as"; the drawn test rejected the
+-- pattern menu's popup in the developer's Mac test of 2026-11-11, its region 2.2 times as wide).
 -- Every other press with a point and the right button is a right click's menu (actions/osc.luau,
 -- actions/macros.luau), and one with the left button named a field's popup below it
 -- (actions/sample.luau, actions/drumsq.luau).

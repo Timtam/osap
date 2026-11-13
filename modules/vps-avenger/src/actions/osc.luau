@@ -242,9 +242,11 @@ local function toggle(label, key, index, title, point, kind)
     end,
     answer = function(vb, va, how)
       local a = valueOf(va)
-      local who = index and oscName(index, va, vb)
+      -- An OSC tab by its name; the Drums and the Trig tab by theirs, as the ring's control names
+      -- them before the press (the developer's Mac test of 2026-11-11 heard a bare "Mute ON").
+      local who = index and oscName(index, va, vb) or (kind == "drums" and "Drums") or (kind == "trig" and "Trig") or nil
       local named = (who and (who .. " ") or "") .. title
-      if a == nil then return { error = (who and (who .. "'s ") or "") .. title .. " cannot be read now" } end
+      if a == nil then return { error = (index and (who .. "'s " .. title) or named) .. " cannot be read now" } end
       local silenced = title == "Mute" and Strip.silencedBy(va, kind, index, function(j)
         return oscName(j, va, vb)
       end)

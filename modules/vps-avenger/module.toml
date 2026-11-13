@@ -1,6 +1,6 @@
 id = "com.platform.vps-avenger"
 name = "VPS Avenger"
-version = "0.17.0"
+version = "0.18.0"
 license = "GPL-3.0-or-later"
 # The runtime's page support (O:addPage, O:inPlugin) came with version 0.6; `identify`'s `again`
 # and O:watch's count of readings, which the header's read and the name after ◀ and ▶ use, with 0.7;
@@ -52,8 +52,8 @@ optional_dependencies = ["com.platform.vps-avenger-presets"]
 #           name, a fixed role (src/read/drums.luau), nor the strip's under a cover — and a name renamed in
 #           Avenger's editor, read back off a picture (src/handover.luau); the sample editor's
 #           menus' fields, the envelope's preset name, the sample browser's rows and a field typed
-#           into (src/read/sample.luau, src/handover.luau), and DRUM SQ's SPEED
-#           (src/read/drumsq.luau); the expansion browser's header — the open expansion's name, and
+#           into (src/read/sample.luau, src/handover.luau) — never DRUM SQ's, whose SPEED is chosen
+#           with nothing read; the expansion browser's header — the open expansion's name, and
 #           its view's caption only where the view's icon's pixels tell neither state — once per
 #           picture (src/read/browser.luau), never its grid, its
 #           categories, its preset rows or the view list a Close may open on the grid, which its
@@ -70,8 +70,9 @@ optional_dependencies = ["com.platform.vps-avenger-presets"]
 #           knob pressed and held (src/amount.luau); the sample editor's clicks, its menus opened
 #           with the left button and its knobs' double-clicks (src/actions/sample.luau), a field
 #           double-clicked, a browser row and the envelope's Menu and Preset (src/handover.luau);
-#           DRUM SQ's clicks, right clicks, menus, and LENGTH's double-click and drag
-#           (src/actions/drumsq.luau); the sample editor's and DRUM SQ's knobs pressed and held
+#           DRUM SQ's clicks and right clicks, its PATTERN MENU, SEQUENCE MENU and SPEED with their
+#           item 0.08 s after the opener (src/main.luau's pickAtPoint), and LENGTH's double-click and
+#           drag (src/actions/drumsq.luau); the sample editor's and DRUM SQ's knobs pressed and held
 #           (src/amount.luau); the expansion browser's view list opened with the left button, Close,
 #           FAV, a tile, a category and a preset row clicked at their places and their scrollbars at
 #           the tool's points, a row double-clicked, its star clicked (src/actions/browser.luau)
@@ -115,7 +116,9 @@ optional_dependencies = ["com.platform.vps-avenger-presets"]
 #   sound   Open.wav and Close.wav as the page comes and goes, and Slider.wav at a knob's limit
 #           (sounds/, the project's)
 #   timer   DRUM SQ's watcher, at the `drumSqCadence` setting's pace (src/watch.luau); the 0.18 s
-#           between MENU and its Load preset or Save preset as item, the project's own pause and the
-#           maintainer's documented exception to the rule against timers (src/main.luau); the overlay
-#           runtime's own timers are covered by its manifest
+#           between MENU and its Load preset or Save preset as item, and the 0.08 s between DRUM SQ's
+#           PATTERN MENU, SEQUENCE MENU or SPEED and its item, the project's own pauses and the
+#           maintainer's documented exception to the rule against timers (src/main.luau, widened to
+#           DRUM SQ's three menus on 2026-11-13); the overlay runtime's own timers are covered by its
+#           manifest
 require = ["window", "ocr", "input", "speech", "log", "screen", "path", "gui", "settings", "sound", "timer"]

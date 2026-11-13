@@ -6,14 +6,18 @@
 //! What the plan says is pinned here. Nothing is clicked in DRUM SQ unless the read before shows it as
 //! the central tab, whatever the strip shows. PATTERN CHAIN, AUTO FOLLOW, a pattern selected and a
 //! pattern turned on or off with the right button are read after their click, the selection never
-//! written from it. The pattern menu's COPY is kept as a fact the page's PASTE follows, set only once
-//! Avenger's menu took it; PASTE and CLEAR are answered by the change wait on the steps. SPEED opens
-//! with the left button and its field is read; the sequence menu waits for its file dialog and reads
-//! DRUM SQ after it. LENGTH is double-clicked to 64 and dragged to the length asked, which is kept as
-//! set, never read — LENGTH is a knob, and no length is drawn. The
-//! watcher looks only while the page is hidden and the overlay up, is armed by a read and disarmed by
-//! its own, skips a turn while its last read is out, ranks only the patterns read on, and says a
-//! letter only when it changes; its cadence is a setting. No picture is held at the end of any of it.
+//! written from it. The pattern menu, SPEED and the sequence menu are chosen like the original (the
+//! maintainer's decision of 2026-11-13, B1 (a), widening D1's documented exception): the opener
+//! clicked, and 80 ms after that click is made the item ONCE at the tool's row — no menu test, no
+//! change wait, no text read; COPY is kept as a fact the page's PASTE follows, and every item is said
+//! as clicked; the sequence menu waits for its file dialog and reads DRUM SQ after it. Another right
+//! click's menu keeps its drawn test. LENGTH is double-clicked to 64 and dragged to the length asked,
+//! which is kept as set, never read — LENGTH is a knob, and no length is drawn. The watcher looks
+//! whenever the overlay is up on Avenger, also with the page left open behind the DAW (B2 (a)), is
+//! armed by a read and disarmed by its own, skips a turn while its last read is out, ranks only the
+//! patterns read on, says a letter only when it changes, and logs why it stops and a run of reads
+//! with no pattern standing out once; its cadence is a setting. No picture is held at the end of any
+//! of it.
 
 use super::avenger_drums_tests::OPEN;
 use super::overlay_avenger_tests::{run, run_mac};
@@ -226,39 +230,43 @@ fn b_c_and_d_are_toggled_with_the_right_button_and_a_is_refused() {
     "##));
 }
 
-/// The pattern menu, right-clicked at (489, 259) — (880, 498): a COPY whose popup never comes keeps
-/// no fact. COPY at (489, 269) — (880, 514) — chosen in the painted popup: nothing read after it, and
-/// `drum_sq_pattern_copied` posted from then on. PASTE at (880, 533) with the steps redrawn: said;
-/// CLEAR at (880, 625) with nothing redrawn: "nothing changed".
+/// The pattern menu, right-clicked at (489, 259) — (880, 498) — and its item clicked at the tool's
+/// row 80 ms after that click is made, with no menu test and no popup painted: COPY at (489, 269) —
+/// (880, 514) — said as clicked, with nothing read after it, and `drum_sq_pattern_copied` posted from
+/// then on, as the tool's page set it at the click. PASTE at (880, 533) and CLEAR at (880, 625) said as
+/// clicked too, with no change wait on the steps — the popup itself lies over them; the fact kept.
 #[test]
-fn copy_in_the_pattern_menu_is_kept_as_a_fact_and_paste_reads_the_steps() {
+fn copy_in_the_pattern_menu_is_kept_as_a_fact_and_paste_and_clear_are_said_as_clicked() {
     run_mac(&scenario(r##"
-        S.honourMinPixels = true
         local _, _, W = T.pageOn(T.sq())
         T.ok(T.lastPost("state").state.osc_panel.drum_sq_pattern_copied == nil, "no COPY yet")
-        T.tripFrom({ action = "central_drum_sq_pattern_menu_item", args = { item = "copy" }, focused = true }, W)
-        T.run(8400)
-        T.ok(T.lastPost("error").text == "The DRUM SQ pattern menu: no menu was seen; nothing was chosen"
-          and T.lastPost("state").state.osc_panel.drum_sq_pattern_copied == nil, T.lastPost("error").text)
-        T.event()
-        local POPUP = { 489, 262, 570, 345 }
-        local item = T.rightMenu({ action = "central_drum_sq_pattern_menu_item", args = { item = "COPY" }, focused = true },
-          W, POPUP, "880,498", T.sq())
-        T.ok(item == "880,514", "COPY's row: " .. item)
+        local asked = T.recordSnapshots()
+        local function item(name)
+          local clicks = #S.clicks
+          T.tripFrom({ action = "central_drum_sq_pattern_menu_item", args = { item = name }, focused = true }, W)
+          T.ok(#S.clicks == clicks + 1 and T.clickAt() == "880,498" and S.clicks[#S.clicks].button == "right",
+            name .. ", the right click: " .. T.clickAt())
+          T.ok(T.untilClicks(clicks + 2, 3), name .. ": its item")
+          local at = T.clickAt()
+          T.settle()
+          T.ok(#S.clicks == clicks + 2, name .. ": the item once, nothing more")
+          return at
+        end
+        T.ok(item("COPY") == "880,514", "COPY's row: " .. T.clickAt())
         T.ok(T.lastPost("state").state.osc_panel.drum_sq_pattern_copied == true and T.lastPost().id == "central-drum-sq-pattern-menu"
-          and T.count("[avenger] [act] 'The DRUM SQ pattern menu': chosen — COPY chosen") == 1, T.dump())
+          and T.count("[avenger] [act] 'The DRUM SQ pattern menu': clicked — COPY clicked") == 1, T.dump())
         T.event()
-        item = T.rightMenu({ action = "central_drum_sq_pattern_menu_item", args = { item = "paste" }, focused = true },
-          W, POPUP, "880,498", T.sq(nil, { steps = 160 }))
-        T.ok(item == "880,533" and T.count("changed — PASTE chosen; VPS Avenger redrew the pattern") == 1, item .. " " .. T.dump())
+        T.ok(item("paste") == "880,533" and T.count("[avenger] [act] 'The DRUM SQ pattern menu': clicked — PASTE clicked") == 1,
+          T.dump())
         T.ok(T.lastPost("state").state.osc_panel.drum_sq_pattern_copied == true, "the fact kept")
         T.event()
-        item = T.rightMenu({ action = "central_drum_sq_pattern_menu_item", args = { item = "clear" }, focused = true },
-          W, POPUP, "880,498", T.sq(nil, { steps = 160 }))
-        T.ok(item == "880,625", "CLEAR's row: " .. item)
-        T.tick(16)
-        T.ok(T.lastPost("error").text == "The DRUM SQ pattern menu: CLEAR chosen; nothing VPS Avenger shows changed",
+        T.ok(item("clear") == "880,625" and T.lastPost("error").text == "" and T.lastPost().id == "central-drum-sq-pattern-menu",
           T.lastPost("error").text)
+        T.ok(T.count("— CLEAR clicked") == 1, T.dump())
+        local waits = 0
+        for _, a in ipairs(asked) do if a.change then waits += 1 end end
+        T.ok(waits == 0, "no change wait on the steps: " .. waits)
+        T.ok(T.count("drawn: armed") == 0 and T.count("[menu item]") == 0, "no menu test: " .. T.dump())
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
@@ -267,45 +275,65 @@ fn copy_in_the_pattern_menu_is_kept_as_a_fact_and_paste_reads_the_steps() {
 // SPEED, the sequence menu, LENGTH.
 // ---------------------------------------------------------------------------------------------
 
-/// SPEED, opened with the LEFT button on its field at (593, 416) — (1047, 750) — its popup painted
-/// below it and 1/8 at (601, 437.5) — (1060, 784) — chosen; the field read before and after as text:
-/// "SPEED 1/8"; "1l8" read for it is 1/8; no word read and the field redrawn: "redrew SPEED".
+/// SPEED, opened with the LEFT button on its field at (593, 416) — (1047, 750) — and its item clicked
+/// at the tool's row 80 ms after that click is made, with no popup seen first: 1/8 at (601, 437.5) —
+/// (1060, 784) — 1/16T at (601, 449) — (1060, 802) — and 1/4T at (601, 506.5) — (1060, 894); each said
+/// as clicked, the focus back on SPEED.
 #[test]
-fn speed_opens_with_the_left_button_and_reads_its_field() {
+fn speed_opens_with_the_left_button_and_clicks_its_item_at_the_tools_row() {
     run_mac(&scenario(r##"
-        S.honourMinPixels = true
-        local _, _, W = T.pageOn(T.sq(), { ["sq speed"] = "1/16" })
-        local function speed(item, words, shade)
+        local _, _, W = T.pageOn(T.sq())
+        local function speed(item)
+          local clicks = #S.clicks
           T.tripFrom({ action = "central_drum_sq_speed", args = { item = item }, focused = true }, W)
-          T.ok(T.clickAt() == "1047,750" and S.clicks[#S.clicks].button ~= "right", "SPEED's field: " .. T.clickAt())
-          local spec = table.clone(S.painted.spec)
-          spec.popup = { 590, 422, 650, 512 }
-          T.paintAvenger(98, 84, 1.6, spec)
-          T.tick(3)
+          T.ok(#S.clicks == clicks + 1 and T.clickAt() == "1047,750" and S.clicks[#S.clicks].button == "left",
+            "SPEED's field, the left button: " .. T.clickAt())
+          T.ok(T.untilClicks(clicks + 2, 3), item .. ": its item")
           local at = T.clickAt()
-          T.words(words)
-          T.repaint(T.sq(nil, { fields = { sq_speed = shade } }))
-          T.settle(5)
+          T.settle()
+          T.ok(#S.clicks == clicks + 2 and T.lastPost().id == "central-drum-sq-speed", item .. ": once, the focus on SPEED")
+          T.event()
           return at
         end
-        T.ok(speed("1/8", { ["sq speed"] = "1/8" }, 100) == "1060,784", "1/8's row")
-        T.ok(T.count("[avenger] [act] 'The DRUM SQ speed': changed — SPEED 1/8") == 1 and T.lastPost().id == "central-drum-sq-speed",
-          T.dump())
-        T.event()
-        T.words({ ["sq speed"] = "1/16" })
-        speed("1/8", { ["sq speed"] = "1l8" }, 120)
-        T.ok(T.count("changed — SPEED 1/8") == 2, T.dump())
-        T.event()
-        speed("1/16T", {}, 140)
-        T.ok(T.count("changed — 1/16T chosen; VPS Avenger redrew SPEED") == 1, T.dump())
+        T.ok(speed("1/8") == "1060,784", "1/8's row")
+        T.ok(T.count("[avenger] [act] 'The DRUM SQ speed': clicked — SPEED 1/8 clicked") == 1, T.dump())
+        T.ok(speed("1/16T") == "1060,802" and T.count("— SPEED 1/16T clicked") == 1, T.dump())
+        T.ok(speed("1_4t") == "1060,894" and T.count("— SPEED 1/4T clicked") == 1, T.dump())
+        T.ok(T.count("[avenger] 'The DRUM SQ speed': clicking SPEED (1047,750) with the left button, and 80 ms after that "
+          .. "click is made its item at (1060,784), the project's (601,437.5) — the original's way, no menu test") == 1, T.dump())
+        T.ok(T.count("drawn: armed") == 0, "no menu test: " .. T.dump())
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
 
-/// The sequence menu right-clicked at (245, 256) — (490, 494) — IMPORT MIDI at (275, 289) — (538, 546)
-/// — chosen; its file dialog, a window of the DAW's, comes and goes; once Avenger is in front again
-/// DRUM SQ is read once more, its patterns posted as they are drawn now. No dialog within the bound:
-/// "no file dialog was seen", DRUM SQ read all the same.
+/// SPEED reads no text, before or after its item (the developer's Mac test of 2026-11-11: no
+/// recognition his tool does not have): no read of the field is asked, though its words are there to
+/// be read, the read before asks DRUM SQ's pixels only, and the answer is the item as clicked — never
+/// a speed read off the screen.
+#[test]
+fn speed_is_chosen_without_reading_its_field() {
+    run_mac(&scenario(r##"
+        local _, _, W = T.pageOn(T.sq(), { ["sq speed"] = "1/16" })
+        local reads = #S.recognized
+        T.tripFrom({ action = "central_drum_sq_speed", args = { item = "1/8" }, focused = true }, W)
+        T.ok(T.untilClicks(#S.clicks + 1, 3) and T.clickAt() == "1060,784", "1/8: " .. T.clickAt())
+        T.words({ ["sq speed"] = "1/8" })
+        T.settle(4)
+        T.ok(not T.asked("sq speed", reads) and #S.recognized == reads, "no text read: " .. (#S.recognized - reads))
+        T.ok(T.count("drum sq: sq speed") == 0 and T.count("not asked — DRUM SQ") == 0, T.dump())
+        local said = T.count("[avenger] [page] 'The DRUM SQ speed': answered — said 'SPEED 1/8 clicked', focus central-drum-sq-speed")
+        T.ok(said == 1 and T.lastPost("error").text == "", T.dump())
+        local o = T.lastPost("state").state.osc_panel
+        T.ok(o.drum_sq_speed == nil and o.drum_sq_pattern_chain == true, "nothing of a speed posted, DRUM SQ as read before")
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// The sequence menu right-clicked at (245, 256) — (490, 494) — and IMPORT MIDI clicked at (275, 289)
+/// — (538, 546) — 80 ms after that click is made, with no menu test; its file dialog, a window of the
+/// DAW's, comes and goes; once Avenger is in front again DRUM SQ is read once more, its patterns
+/// posted as they are drawn now. No dialog within the bound: "no file dialog was seen", DRUM SQ read
+/// all the same.
 #[test]
 fn the_sequence_menu_waits_for_its_dialog_and_reads_drum_sq_after() {
     run_mac(&scenario(r##"
@@ -318,6 +346,7 @@ fn the_sequence_menu_waits_for_its_dialog_and_reads_drum_sq_after() {
         T.paintAvenger(98, 84, 1.6, T.sq(nil, { popup = POPUP }))
         T.tick(3)
         T.ok(T.clickAt() == "538,546", "IMPORT MIDI: " .. T.clickAt())
+        T.ok(T.count("drawn: armed") == 0, "no menu test: " .. T.dump())
         T.repaint(T.sq())
         T.tick(3)
         S.listed = { W, dialog }
@@ -345,6 +374,146 @@ fn the_sequence_menu_waits_for_its_dialog_and_reads_drum_sq_after() {
         T.settle(3)
         T.ok(T.lastPost("error").text == "The DRUM SQ sequence menu: no file dialog was seen"
           and T.lastPost("state").state.osc_panel.drum_sq_pattern_states[1] == false, T.lastPost("error").text)
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// DRUM SQ's three menus like the original (the maintainer's decision of 2026-11-13, B1 (a)): for the
+/// pattern menu's COPY, SPEED's 1/8 and the sequence menu's IMPORT MIDI, the opener at its point with
+/// its button, and the item's 80 ms armed in the opener's click's callback — once that click is made —
+/// then exactly one item click at the tool's row; no drawn test armed for any of them, and each said
+/// in the log as the original's way. An OSC tab's menu, another right click's, still waits for its
+/// drawn test: armed, and with no popup, given up with nothing chosen.
+#[test]
+fn drum_sq_menus_are_clicked_like_the_original_and_another_menu_keeps_its_drawn_test() {
+    run_mac(&scenario(r##"
+        local _, _, W = T.pageOn(T.sq())
+        local armed, made = {}, {}
+        local after = rawget(T.host.timer, "after")
+        rawset(T.host.timer, "after", function(ms, fn)
+          armed[#armed + 1] = { ms = ms, at = S.now, clicks = #S.clicks }
+          return after(ms, fn)
+        end)
+        S.onClick = function(n) made[n] = S.now end
+        local function menu(m, opener, button, item, line)
+          local clicks, from = #S.clicks, #armed
+          T.tripFrom(m, W)
+          T.ok(#S.clicks == clicks + 1 and T.clickAt() == opener and S.clicks[#S.clicks].button == button,
+            m.action .. ", the opener: " .. T.clickAt())
+          T.ok(T.untilClicks(clicks + 2, 3) and T.clickAt() == item and S.clicks[#S.clicks].button == nil,
+            m.action .. ", the item: " .. T.clickAt())
+          local delay = nil
+          for i = from + 1, #armed do
+            if armed[i].ms == 80 then delay = armed[i] end
+          end
+          T.ok(delay ~= nil and delay.clicks == clicks + 1 and delay.at == made[clicks + 1] and made[clicks + 2] >= delay.at + 80,
+            m.action .. ": 80 ms from the opener's click made")
+          T.ok(T.count(line) == 1, T.dump())
+        end
+        menu({ action = "central_drum_sq_pattern_menu_item", args = { item = "copy" }, focused = true }, "880,498", "right",
+          "880,514", "[avenger] 'The DRUM SQ pattern menu': clicking PATTERN MENU (880,498) with the right button, and 80 ms "
+          .. "after that click is made its item at (880,514), the project's (489,269) — the original's way, no menu test "
+          .. "(the maintainer's decision of 2026-11-13)")
+        T.settle()
+        T.event()
+        menu({ action = "central_drum_sq_speed", args = { item = "1/8" }, focused = true }, "1047,750", "left", "1060,784",
+          "[avenger] 'The DRUM SQ speed': clicking SPEED (1047,750) with the left button, and 80 ms after that click is made "
+          .. "its item at (1060,784), the project's (601,437.5)")
+        T.settle()
+        T.event()
+        menu({ action = "central_drum_sq_sequence_menu_item", args = { item = "import_midi" }, focused = true }, "490,494",
+          "right", "538,546", "[avenger] 'The DRUM SQ sequence menu': clicking SEQUENCE MENU (490,494) with the right "
+          .. "button, and 80 ms after that click is made its item at (538,546), the project's (275,289)")
+        T.run(8400)
+        T.settle(3)
+        T.ok(T.lastPost("error").text == "The DRUM SQ sequence menu: no file dialog was seen", T.lastPost("error").text)
+        T.ok(T.count("drawn: armed") == 0 and T.count("[menu item]") == 0, "no menu test: " .. T.dump())
+        -- An OSC tab's menu: its drawn test, as before.
+        T.event()
+        local clicks = #S.clicks
+        T.tripFrom({ action = "osc_menu_item", args = { index = 1, item = "Copy" }, focused = true }, W)
+        T.ok(#S.clicks == clicks + 1 and S.clicks[#S.clicks].button == "right", "the tab's menu point, right: " .. T.clickAt())
+        T.ok(T.count("drawn: armed on 'An oscillator's menu'") == 1, T.dump())
+        T.run(8400)
+        T.ok(#S.clicks == clicks + 1 and T.lastPost("error").text == "An oscillator's menu: no menu was seen; nothing was chosen",
+          T.lastPost("error").text)
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// On Windows the opener's click may be held on the host's gesture thread (D4: here 450 ms): CLEAR is
+/// clicked 80 ms after the pattern menu's right click is MADE, not after the call — nothing before
+/// the opener goes out, the item on the turn after it, at the tool's row through the factor 2.4.
+#[test]
+fn a_drum_sq_menu_item_waits_80_ms_from_the_openers_click_made() {
+    run(&scenario(r##"
+        local j = T.onWindows(80, 1.5)
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 2.4, 80))
+        T.event()
+        T.ok(header.active, "identified")
+        T.run(400)
+        T.pageReady()
+        T.paintAvenger(248, 60, 2.4, T.sq())
+        T.words({})
+        T.openPage()
+        T.event()
+        local made = {}
+        S.onClick = function(n) made[n] = S.now end
+        local clicks, t0 = #S.clicks, S.now
+        S.holdClick = 450
+        S.focusAtOnce = false
+        S.focusLands = function() S.front, S.chain = T.WFX, { j, T.WFX } end
+        T.pageMsg({ action = "central_drum_sq_pattern_menu_item", args = { item = "clear" }, focused = true })
+        T.land()
+        T.runDue()
+        T.ok(#S.clicks == clicks, "the opener held: nothing made yet")
+        T.tick(2)
+        T.ok(#S.clicks == clicks, "nothing before the opener's click is made: " .. T.clickAt())
+        T.tick(1)
+        -- PATTERN MENU: 248 + 2.4 * 489 = 1421.6 -> 1422, 60 + 2.4 * 259 = 681.6 -> 682, made 450 ms after.
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "1422,682" and S.clicks[#S.clicks].button == "right"
+          and made[clicks + 1] == t0 + 450, "the opener first: " .. T.clickAt())
+        T.tick(1)
+        -- CLEAR at the tool's (489, 338): 60 + 2.4 * 338 = 871.2 -> 871.
+        T.ok(#S.clicks == clicks + 2 and T.clickAt() == "1422,871" and made[clicks + 2] >= made[clicks + 1] + 80,
+          "CLEAR 80 ms after the opener's click: " .. T.clickAt())
+        T.settle()
+        T.ok(#S.clicks == clicks + 2 and T.count("— CLEAR clicked") == 1, T.dump())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// An item whose time comes after VPS Avenger left the front is not clicked: the trip's own check
+/// says no, the log says why, and the trip's give-up says the rest; the next menu is not refused as
+/// still waiting for it.
+#[test]
+fn a_drum_sq_menu_item_is_not_clicked_once_avenger_left_the_front() {
+    run_mac(&scenario(r##"
+        local header, _, W = T.pageOn(T.sq())
+        local clicks = #S.clicks
+        T.tripFrom({ action = "central_drum_sq_pattern_menu_item", args = { item = "clear" }, focused = true }, W)
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "880,498", "the opener: " .. T.clickAt())
+        S.listed = { W, T.OTHER }
+        T.show(T.OTHER)
+        T.tick(3)
+        T.ok(#S.clicks == clicks + 1, "no item: " .. T.clickAt())
+        T.ok(T.count("[avenger] 'The DRUM SQ pattern menu': its item is not clicked — the overlay is no longer in front "
+          .. "on the window PATTERN MENU was clicked in") == 1, T.dump())
+        -- Back in Avenger, the page opened again: the next menu goes out.
+        S.listed = { W }
+        T.show(W)
+        local r = T.lastRead("vps-avenger header")
+        if r and not r.answered then T.answer(r, T.header(98, 84, 1.6, 80)) end
+        T.event()
+        T.run(400)
+        T.ok(header.active, "the overlay up again")
+        T.openPage()
+        T.event()
+        clicks = #S.clicks
+        T.tripFrom({ action = "central_drum_sq_pattern_menu_item", args = { item = "copy" }, focused = true }, W)
+        T.ok(T.untilClicks(clicks + 2, 3) and T.clickAt() == "880,514", "COPY: " .. T.clickAt())
+        T.ok(T.count("item is still to be clicked") == 0, T.dump())
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
@@ -625,25 +794,30 @@ fn the_watcher_says_nothing_of_a_pattern_the_page_chose() {
     "##));
 }
 
-/// No picture while the page is in front, while the page is shown beside Avenger, while a trip is
-/// out, while the overlay is not in front, while a menu is open over Avenger, or while an action of
-/// the ring's is out.
+/// No picture while the page is in front, while a trip is out, while the overlay is not in front,
+/// while a menu is open over Avenger, or while an action of the ring's is out. With Avenger in front
+/// and the page still shown beside it, a picture: the page does not silence the watcher since the
+/// maintainer's decision of 2026-11-13 (B2 (a)) — the tool's panel floats over the DAW, the page
+/// does not.
 #[test]
-fn the_watcher_does_not_look_while_the_page_is_shown_away_in_a_menu_or_inactive() {
+fn the_watcher_does_not_look_while_away_in_a_menu_or_inactive() {
     run_mac(&scenario(r##"
         local header, _, W = T.pageOn(T.sq())
         local asked = T.recordKeyed()
         local function none(what)
+          local before = T.watchPictures(asked)
           T.ok(T.call("timer", S.polls[250]) == "Ran", what .. ": the turn ran")
           T.tick()
-          T.ok(T.watchPictures(asked) == 0, what .. ": no picture")
+          T.ok(T.watchPictures(asked) == before, what .. ": no picture")
         end
         none("the page in front")
-        -- Avenger in front with the page still shown beside it.
+        -- Avenger in front with the page still shown beside it: it looks.
         T.show(W)
         T.tick(2)
-        T.ok(T.page().shown, "the page still shown")
-        none("the page shown beside Avenger")
+        T.ok(T.page().shown and header.active and not header.away, "the page still shown, the overlay up")
+        T.ok(T.call("timer", S.polls[250]) == "Ran", "the turn ran")
+        T.tick()
+        T.ok(T.watchPictures(asked) == 1, "the page shown beside Avenger: a picture")
         T.openPage()
         T.event()
         T.back(W)
@@ -684,10 +858,119 @@ fn the_watcher_does_not_look_while_the_page_is_shown_away_in_a_menu_or_inactive(
         T.ok(T.clickAt() == "994,183", "Drum pattern from the ring: " .. T.clickAt())
         none("the ring's action out")
         T.tick(16)
+        local before = T.watchPictures(asked)
         T.ok(T.call("timer", S.polls[250]) == "Ran", "the turn ran")
         T.tick()
-        T.ok(T.watchPictures(asked) == 1, "and with none of them, a picture")
+        T.ok(T.watchPictures(asked) == before + 1, "and with none of them, a picture")
         T.ok(T.held() == 0 and #S.heldButtons == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// The developer's Mac test of 2026-11-11: the page left with Command-Tab, not its key, stayed on
+/// screen behind the DAW, and the watcher said nothing for 87 s in the plug-in. Now: the page shown,
+/// another application in front, then Avenger again with the page still shown — the watcher is armed,
+/// looks, and says B; with the page in front again it takes no picture.
+#[test]
+fn the_watcher_speaks_after_the_page_was_left_for_another_application() {
+    run_mac(&scenario(r##"
+        local function sq(sel) return T.sq({ chain = true, follow = true, on = { b = true }, selected = sel }) end
+        local header, _, W = T.pageOn(sq("a"))
+        local asked = T.recordKeyed()
+        S.listed = { W, T.OTHER }
+        T.show(T.OTHER)
+        T.tick(2)
+        T.ok(T.page().shown and not header.away, "the page still shown, away over")
+        S.listed = { W }
+        T.show(W)
+        local r = T.lastRead("vps-avenger header")
+        if r and not r.answered then T.answer(r, T.header(98, 84, 1.6, 80)) end
+        T.event()
+        T.run(400)
+        T.ok(header.active and not header.away and T.page().shown, "the overlay up, the page still shown")
+        local said = #S.speech
+        T.watch()
+        T.ok(T.watchPictures(asked) == 1 and T.count("[avenger] [watch] armed — DRUM SQ, PATTERN CHAIN and AUTO FOLLOW "
+          .. "read on, pattern A selected") == 1, T.dump())
+        T.repaint(sq("b"))
+        T.watch()
+        T.ok(#S.speech == said + 1 and T.lastSaid() == "B", T.said(said + 1))
+        -- The page in front again: away, no picture.
+        T.openPage()
+        T.event()
+        local n = T.watchPictures(asked)
+        T.watch()
+        T.ok(header.away and T.watchPictures(asked) == n, "the page in front: no picture")
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// Why the watcher does not look is logged once at each change of the reason, and that it looks again
+/// once: the page in front (away), then Avenger, then a menu open over it and closed, then another
+/// application — each line once, however many turns.
+#[test]
+fn the_watcher_logs_once_when_it_stops_and_starts_looking() {
+    run_mac(&scenario(r##"
+        local header, _, W = T.pageOn(T.sq())
+        local function turns(n)
+          for _ = 1, n do
+            T.ok(T.call("timer", S.polls[250]) == "Ran", "the turn ran")
+            T.tick()
+          end
+        end
+        turns(3)
+        T.ok(T.count("[avenger] [watch] not looking — the page or a trip has the overlay (away)") == 1, T.dump())
+        T.back(W)
+        T.run(400)
+        turns(3)
+        T.ok(T.count("[avenger] [watch] looking again (until now: the page or a trip has the overlay (away))") == 1
+          and T.count("[avenger] [watch] armed — ") == 1, T.dump())
+        header.menuOpen = function() return true end
+        turns(3)
+        T.ok(T.count("[avenger] [watch] not looking — a menu is open over VPS Avenger") == 1, T.dump())
+        header.menuOpen = nil
+        turns(2)
+        T.ok(T.count("[avenger] [watch] looking again (until now: a menu is open over VPS Avenger)") == 1, T.dump())
+        S.listed = { W, T.OTHER }
+        T.show(T.OTHER)
+        T.tick(2)
+        turns(3)
+        T.ok(T.count("[avenger] [watch] not looking — the overlay is not in front") == 1, T.dump())
+        T.ok(T.count("[avenger] [watch] not looking — ") == 3 and T.count("[avenger] [watch] looking again") == 2, T.dump())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
+/// A read with no pattern standing out says nothing and keeps the watcher armed; the first of a run
+/// of them is logged with its leads, once, and a new run after a pattern stood out once more; the
+/// minute summary counts the reads with a pattern standing out, with none, and those not read.
+#[test]
+fn the_watcher_logs_a_run_of_reads_with_no_pattern_standing_out_once_and_counts_them() {
+    run_mac(&scenario(r##"
+        local function sq(sel) return T.sq({ chain = true, follow = true, on = { b = true }, selected = sel }) end
+        local _, _, W = T.pageOn(sq("a"))
+        T.back(W)
+        T.run(400)
+        local said = #S.speech
+        T.watch()
+        T.repaint(sq(nil))
+        T.watch()
+        T.watch()
+        T.watch()
+        T.ok(#S.speech == said and T.count("[avenger] [watch] no pattern stands out — nothing said, still armed: ") == 1,
+          T.dump())
+        T.ok(T.count("the patterns' leads") >= 1, "its leads in the line: " .. T.dump())
+        T.repaint(sq("b"))
+        T.watch()
+        T.ok(#S.speech == said + 1 and T.lastSaid() == "B", T.said(said + 1))
+        T.repaint(sq(nil))
+        T.watch()
+        T.ok(T.count("[avenger] [watch] no pattern stands out — ") == 2, "a new run, logged once more: " .. T.dump())
+        T.repaint(T.sq({ chain = true, follow = true, on = { b = true } }, { sqDark = true }))
+        T.watch()
+        S.now += 60000
+        T.watch()
+        T.ok(T.count("1 changes said; read: 2 with a pattern standing out, 4 with none, 1 not read") == 1, T.dump())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
 
@@ -963,7 +1246,8 @@ fn the_rings_drum_sq_group_shows_on_drum_sq_and_acts_as_the_page() {
         T.tab()
         T.ok(T.starts(T.lastSaid(), "Central tab, EDITOR"), T.said())
         T.tab()
-        T.ok(T.starts(T.lastSaid(), "Level"), "the group hidden on EDITOR: " .. T.said())
+        -- Neither DRUM SQ's group nor the oscillator's knobs, which leave the ring on the Drums tab.
+        T.ok(T.starts(T.lastSaid(), "Macro tab"), "the group hidden on EDITOR: " .. T.said())
         T.stepAt(header, at("Central tab"), 1)
         T.ok(T.clickAt() == "578,474", "ARP: " .. T.clickAt())
         T.repaint(T.drums({ central = "arp", sq = SQ }))

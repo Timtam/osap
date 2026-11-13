@@ -1,6 +1,8 @@
 -- DRUM SQ, read off the page's picture while it is the central tab: whether PATTERN CHAIN and AUTO
--- FOLLOW are on, which of the patterns B, C and D are on, and which pattern is selected; and where
--- an action names it, its SPEED as text, which the project never read (it wrote no speed).
+-- FOLLOW are on, which of the patterns B, C and D are on, and which pattern is selected — pixels
+-- only. No text: SPEED, which the project never read (it wrote no speed), was read as text after a
+-- SPEED choice until 0.18; the developer asked for no recognition his tool does not have (his Mac test
+-- of 2026-11-11), and LENGTH draws no value (src/actions/drumsq.luau).
 --
 -- SOURCE: the avenger_control project's detect_central_drum_sq_pattern_states and
 -- detect_central_drum_sq_selected_pattern (its clicker/__init__.py), and its check that the
@@ -11,7 +13,6 @@
 local P = host.include("src/read/picture.luau")
 local C = host.include("src/tables/centre.luau")
 local S = host.include("src/read/strip.luau")
-local R = host.include("src/read/ocr.luau")
 
 local Q = {}
 
@@ -73,33 +74,6 @@ local function leadOf(prof)
   local n = #means
   local median = n % 2 == 1 and means[(n + 1) // 2] or (means[n // 2] + means[n // 2 + 1]) / 2
   return (means[n] + means[n - 1]) / 2 - median
-end
-
--- DRUM SQ's SPEED, read as text where an action names it (read/open.luau's `fields`): its key,
--- and its name in the text read. LENGTH is a knob with its caption right of it, and no length is
--- drawn anywhere (measured on `Drum SQ/Pattern Chain/01 …`): it is not read
--- (src/actions/drumsq.luau, Sq.length; TODO.md, D10).
-Q.FIELDS = { sq_speed = "sq speed" }
-Q.FIELD_KEYS = { sq_speed = "sqSpeed" }
-
--- The fields asked (`fields`, Q.FIELDS' keys) off the text read (`byName`): `v.sqSpeed` as the
--- page's key ("1_8"), nil where it was not read. Only where DRUM SQ is the central tab read.
-function Q.fields(byName, v, log, fields)
-  local words = {}
-  for _, key in ipairs(fields) do
-    local r = byName and byName[Q.FIELDS[key]]
-    local t = r and r.status == "text" and R.tidy(r.text) or ""
-    local value, how = nil, nil
-    if t ~= "" then
-      local ratio
-      value, ratio = R.noteValue(t, C.VALUE_WORDS.sq_speed)
-      how = string.format(" (%.2f alike)", ratio or 0)
-    end
-    v[Q.FIELD_KEYS[key]] = value
-    words[#words + 1] = string.format("%s %s%s", Q.FIELDS[key], t ~= "" and ("'" .. R.forLog(t) .. "' -> "
-      .. tostring(value or "not taken")) or (r and r.status or "not answered"), how or "")
-  end
-  log("drum sq: " .. table.concat(words, "; "))
 end
 
 -- DRUM SQ's state into `v.drumSq`, when the central tab read is DRUM SQ. With `opts.onlyOn`, the

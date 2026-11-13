@@ -80,14 +80,16 @@ S.ownsAsked = {}
 S.marked = {}
 
 -- The ring's controls of the oscillator strip, the Drums tab and the macros, after Zoom
--- (src/ring.luau): the Drums tab's group shown only while the strip reads the Drums tab, and DRUM
--- SQ's in it only while the central tab reads DRUM SQ; each knob followed by its reset, the tool's.
-T.RING_LABELS = "Oscillator|Mute|Solo|Add oscillator|Drum pattern|Drum mode|Drum lock|Drum slot|Slot mute|"
-  .. "Slot solo|Central tab|Pattern chain|Auto follow|Pattern|Pattern B|Pattern C|Pattern D|Level|Reset level|"
-  .. "Pan|Reset pan|Transpose|Reset transpose|Fine tune|Reset fine tune|Random pitch|Reset random pitch|"
-  .. "Macro tab|Add macro tab|Delete last macro tab|Macro 1|Reset macro 1|Macro 2|Reset macro 2|Macro 3|"
-  .. "Reset macro 3|Macro button 1|Macro button 2"
-T.RING_CONTROLS = 38
+-- (src/ring.luau): the Drums tab's group shown only while the strip reads the Drums tab — the
+-- drumkit's Back and Next in it after Drum lock, as the developer's panel has them (VPS Avenger
+-- 0.18) — and DRUM SQ's in it only while the central tab reads DRUM SQ; each knob followed by its
+-- reset, the tool's, all ten left out while the tab read is Drums or Trig.
+T.RING_LABELS = "Oscillator|Mute|Solo|Add oscillator|Drum pattern|Drum mode|Drum lock|Back|Next|Drum slot|"
+  .. "Slot mute|Slot solo|Central tab|Pattern chain|Auto follow|Pattern|Pattern B|Pattern C|Pattern D|Level|"
+  .. "Reset level|Pan|Reset pan|Transpose|Reset transpose|Fine tune|Reset fine tune|Random pitch|"
+  .. "Reset random pitch|Macro tab|Add macro tab|Delete last macro tab|Macro 1|Reset macro 1|Macro 2|"
+  .. "Reset macro 2|Macro 3|Reset macro 3|Macro button 1|Macro button 2"
+T.RING_CONTROLS = 40
 
 -- The arbiter is the shared one with the rule a module with a dialog layer needs
 -- (`overlay_host_panel_tests::SPECIFICITY_ARBITER`), its claims Avenger's.
@@ -456,7 +458,8 @@ end
 -- Avenger as a picture shows it, for the page's reads: shapes at the points of the module's own
 -- tables (src/tables), from Avenger's corner (cx, cy) at factor k, over a dark background. What
 -- is drawn is `spec`'s:
---   osc = n            n OSC tabs, each with its green dot
+--   osc = n            n OSC tabs, each with its coloured rule and its green dot
+--   measured           the dots as the developer's pictures of 2026-11-11 measure them (larger)
 --   dots               { { x, w, colour }, … } at 50 %: the dots as listed, in place of the green ones
 --   selected, index    the tab whose bottom strip is dark: "osc" (and which), "drums" or "trig"
 --   strips             { [i] = shade, drums = shade, trig = shade }: those bottom strips in shades of
@@ -501,8 +504,10 @@ function T.paintAvenger(cx, cy, k, spec)
   local function tables(name) return T.source("modules/vps-avenger/src/tables/" .. name .. ".luau")(T.host) end
   local ST, DR, CE, MA, EX = tables("strip"), tables("drums"), tables("centre"), tables("macros"), tables("expansion")
   local shapes = {}
-  local function rect(x1, y1, x2, y2, c)
-    shapes[#shapes + 1] = { kind = "rect", x1 = cx + k * x1, y1 = cy + k * y1, x2 = cx + k * x2, y2 = cy + k * y2, c = c }
+  -- `what`, where a scenario looks for a shape by it: "rule" and "dot" (the OSC tabs').
+  local function rect(x1, y1, x2, y2, c, what)
+    shapes[#shapes + 1] = { kind = "rect", x1 = cx + k * x1, y1 = cy + k * y1, x2 = cx + k * x2, y2 = cy + k * y2,
+      c = c, what = what }
   end
   local function box(p, w, h, c) rect(p[1] - w / 2, p[2] - h / 2, p[1] + w / 2, p[2] + h / 2, c) end
   -- Round a point half a pixel right of and below the knob's middle as placed: there its pixels lie
@@ -549,7 +554,18 @@ function T.paintAvenger(cx, cy, k, spec)
   end
   for i = 1, n or 0 do
     local t = ST.tabSpan(i, n, 0, 0)
-    if not spec.dots then rect(t[1] + 2, 34.5, t[1] + 5, 37.5, { 100, 220, 180 }) end
+    -- The tab's coloured rule above its name, where the developer's pictures of his Mac test of
+    -- 2026-11-11 draw it at 80 % (src/tables/strip.luau, the names' bounds): from 31.25 to 32.5
+    -- across the tab. And its dot: with `measured`, where those pictures draw it — from the tab's
+    -- left + 1.0 to + 5.4 and 34.4 to 38.1 — and otherwise the smaller one the reads' budgets were
+    -- measured with (avenger_page_tests.rs, the_open_reads_loop_over_no_pixels_in_luau: every pixel
+    -- of a dot is counted).
+    rect(t[1], 31.25, t[3], 32.5, { 113, 208, 161 }, "rule")
+    if spec.measured then
+      rect(t[1] + 1, 34.4, t[1] + 5.4, 38.1, { 100, 220, 180 }, "dot")
+    elseif not spec.dots then
+      rect(t[1] + 2, 34.5, t[1] + 5, 37.5, { 100, 220, 180 }, "dot")
+    end
     local x = ST.tabX(i, n)
     if spec.mute and spec.mute[i] then box({ x + ST.MUTE_X_OFFSET, ST.MUTE_Y }, 13, 8, RED) end
     if spec.solo and spec.solo[i] then box({ x + ST.SOLO_X_OFFSET, ST.MUTE_Y }, 13, 8, RED) end
@@ -1501,6 +1517,29 @@ function T.presets(files)
   PH.json = { decode = T.jsonDecode }
   S.presets = T.source("modules/vps-avenger-presets/src/main.luau")(PH)
   return S.presets
+end
+
+-- A catalog in the data module's format for T.presets, of the expansions `list` names, in its order:
+-- { { expansion, { { preset, { its OSC tabs' names }? }, … }, category? }, … } — each expansion's
+-- presets in one category (default "Arp"), a preset with no tabs given one with Avenger's own name,
+-- every macro Avenger's own. For scenarios on a few of the shipped catalog's names, where its facts
+-- matter (a name in two expansions, the place a step leads to); NOT the shipped data.
+function T.catalogOf(list)
+  local files = {}
+  local index = { format = 1, exported = "2026-11-13 10:00", factoryStandard = { list[1][1] }, expansions = {} }
+  for e, x in ipairs(list) do
+    local file = "data/expansions/c" .. e .. ".json"
+    local presets, names = {}, {}
+    for i, p in ipairs(x[2]) do
+      names[i] = p[1]
+      presets[i] = { name = p[1], osc = p[2] or { "" }, macros = { { "", "", "", "", "" } } }
+    end
+    index.expansions[e] = { name = x[1], file = file, presets = names }
+    files[file] = T.jsonEncode({ format = 1, name = x[1],
+      categories = { { name = x[3] or "Arp", start = 1, count = #presets } }, presets = presets })
+  end
+  files["data/index.json"] = T.jsonEncode(index)
+  return files
 end
 
 -- REAPER's floating window at 80 % with Avenger identified, the name reading `name` on the event
@@ -2769,8 +2808,9 @@ fn every_click_lands_where_the_table_puts_it_at_50_80_and_200_percent() {
 
 /// ▶ is clicked, and then nothing is said until the preset's name READ on screen differs from the
 /// one read just before the click: a read that still shows the old name is not said, the new one
-/// is. ◀ that changes nothing is said as it is, "unchanged", when the watch gives up. Something
-/// drawn over ▶ is not clicked.
+/// is. ◀ that changes nothing is said as it is, "<name>, still in VPS Avenger", when the watch gives
+/// up — only what was read, never "unchanged" or that Avenger did not step (the maintainer's decision
+/// of 2026-11-13, A13). Something drawn over ▶ is not clicked.
 #[test]
 fn previous_and_next_say_the_new_name_once_it_is_on_screen() {
     run_mac(r##"
@@ -2815,7 +2855,7 @@ fn previous_and_next_say_the_new_name_once_it_is_on_screen() {
           local r = T.lastRead("vps-avenger name")
           if r and not r.answered then T.answer(r, name("BA Deep Sub")) end
         end
-        T.ok(T.lastSaid() == "BA Deep Sub, unchanged", T.said())
+        T.ok(T.lastSaid() == "BA Deep Sub, still in VPS Avenger", T.said())
         -- Something drawn over ▶: not clicked, and said.
         S.owns = function(id) return id ~= 31 end
         local clicks = #S.clicks
@@ -3831,7 +3871,7 @@ fn previous_and_next_say_what_was_read_and_the_databases_neighbour_marked_when_i
         T.ok(T.count("the database's neighbour: none, BA Deep Sub is at the start of its expansion") == 1, T.dump())
         -- Unchanged on screen: said so, and the neighbour the database expected.
         T.ok(T.step(header, 3, "AR Band Pass Slide", "AR Band Pass Slide")
-          == "AR Band Pass Slide, unchanged; AR Deep Arp, from the database", T.said())
+          == "AR Band Pass Slide, still in VPS Avenger; AR Deep Arp, from the database", T.said())
         -- A name the catalog does not have: as read, and the neighbour.
         T.ok(T.step(header, 3, "AR Band Pass Slide", "Zzz Custom Thing") == "Zzz Custom Thing; AR Deep Arp, from the database", T.said())
         -- ... and with no position after it, the next step has no neighbour to add.
@@ -3859,12 +3899,14 @@ fn a_step_says_the_screens_words_where_they_disagree_with_the_databases_neighbou
         -- A swallowed click, the name read poorly the same way before and after: placed on LD Lead 1
         -- before the click, and the screen then says it did not move — LD Lead 2, as like the read
         -- as it is, is only what the database expected.
-        T.ok(T.step(header, 3, "LD Laed 1", "LD Laed 1") == "LD Laed 1, unchanged; LD Lead 2, from the database", T.said())
+        T.ok(T.step(header, 3, "LD Laed 1", "LD Laed 1") == "LD Laed 1, still in VPS Avenger; LD Lead 2, from the database",
+          T.said())
         T.ok(T.count("[avenger] 'Next preset': read 'LD Laed 1', as before the click — Delta 1 of 3 (by similarity "
           .. "0.89, said as read); not the database's neighbour 'LD Lead 2'") == 1, T.dump())
         -- Even when the unchanged read is as like the neighbour as like the name it was placed on
         -- (in the known expansion the first of equals, LD Lead 1).
-        T.ok(T.step(header, 3, "LD Lead 4", "LD Lead 4") == "LD Lead 4, unchanged; LD Lead 2, from the database", T.said())
+        T.ok(T.step(header, 3, "LD Lead 4", "LD Lead 4") == "LD Lead 4, still in VPS Avenger; LD Lead 2, from the database",
+          T.said())
         -- The name after the neighbour, read poorly: closer to LD Lead 3 than to the expected LD Lead
         -- 1 — as read, then the neighbour; and no position after it.
         T.ok(T.step(header, 2, "LD Lead 2", "LD Laed 3") == "LD Laed 3; LD Lead 1, from the database", T.said())
@@ -3877,9 +3919,53 @@ fn a_step_says_the_screens_words_where_they_disagree_with_the_databases_neighbou
         T.ok(T.count("the database's neighbour: none, LD Palm's Lead 1 is at the end of its expansion") == 1, T.dump())
         T.ok(T.step(header, 2, nil, nil) == "the preset name cannot be read now", T.said())
         -- Read unchanged there, it stays where it was: the step back has its neighbour.
-        T.ok(T.step(header, 3, "LD Palm's Lead 1", "LD Palm's Lead 1") == "LD Palm's Lead 1, unchanged", T.said())
+        T.ok(T.step(header, 3, "LD Palm's Lead 1", "LD Palm's Lead 1") == "LD Palm's Lead 1, still in VPS Avenger",
+          T.said())
         T.ok(T.step(header, 2, nil, "PD Warm Pad") == "PD Warm Pad", T.said())
         T.ok(T.count("read 'PD Warm Pad', the database's neighbour exactly") == 1, T.dump())
+    "##);
+}
+
+/// The ring's ▶ from a name read in another case than the catalog's (the Windows session of
+/// 2026-11-11: 'VC find Me (female)', Euro Rave 90s 1's 137th): the name read after the click in the
+/// catalog's case, 'VC Find Me (female)', is the name before it — no change, though it is a catalog
+/// name, which counts at its first reading — and the watch goes on until Avenger shows the next one,
+/// the database's neighbour, said as it is and nothing else (the maintainer's decision of 2026-11-13,
+/// A7: until 0.18 that read was taken for the step's, and the preset Avenger had left was said).
+/// Without the database the same text alone is no change: the stage-1 watch as it was.
+#[test]
+fn the_rings_step_takes_the_name_before_read_in_another_case_for_no_change() {
+    run_mac(r##"
+        local S = T.S
+        T.presets(T.catalogOf({ { "Euro Rave 90s 1", { { "VC Find A Reason (female)" }, { "VC Find Me (female)" },
+          { "VC Itopia Pads" } }, "Voice" } }))
+        local header = T.avengerAt80("VC find Me (female)")
+        local function step(before, answers)
+          T.nameIs(before)
+          local said = #S.speech
+          T.pressAt(header, 3)
+          local i = 0
+          for _ = 1, 25 do
+            T.run(150)
+            local r = T.lastRead("vps-avenger name")
+            if r and not r.answered then
+              i += 1
+              T.answer(r, T.nameRead(answers[math.min(i, #answers)]))
+            end
+          end
+          T.ok(#S.speech == said + 1, "one thing said per step: " .. T.said(said + 1))
+          return T.lastSaid()
+        end
+        T.ok(step("VC find Me (female)", { "VC Find Me (female)", "VC Find Me (female)", "VC Itopia Pads" })
+          == "VC Itopia Pads", T.said())
+        T.ok(T.count("read 'VC Itopia Pads', the database's neighbour exactly") == 1, T.dump())
+        -- Read again in another case to the watch's bound: the name, still in VPS Avenger.
+        T.ok(step("VC Itopia Pads", { "VC itopia pads" }) == "VC Itopia Pads, still in VPS Avenger", T.said())
+    "##);
+    run_mac(r##"
+        local S = T.S
+        local header = T.avengerAt80("VC find Me (female)")
+        T.ok(T.step(header, 3, "VC find Me (female)", "VC Find Me (female)") == "VC Find Me (female)", T.said())
     "##);
 }
 
@@ -3888,7 +3974,8 @@ fn a_step_says_the_screens_words_where_they_disagree_with_the_databases_neighbou
 /// by another press decides nothing: its neighbour is never said, and the position is the later
 /// step's — and a press made before the step before it has seen its name change has no neighbour
 /// when it reads the name that step started from. After Save preset as and Load preset the name
-/// is the user's own until a step shows another, and is not looked for by similarity.
+/// is the user's own until a step shows another, and is not looked for by similarity; ▶ on it is
+/// clicked all the same, and a name that stays is said "<name>, still in VPS Avenger".
 #[test]
 fn the_databases_position_is_forgotten_when_the_preset_may_have_changed() {
     run_mac(r##"
@@ -3968,7 +4055,12 @@ fn the_databases_position_is_forgotten_when_the_preset_may_have_changed() {
         T.ok(T.info(header, "AR Bond Pess Slide") == "AR Bond Pess Slide, not in the database", T.said())
         T.ok(T.count("read 'AR Bond Pess Slide' — not in the catalog as it stands — after Load or Save as, not "
           .. "looked for by similarity") == 1, T.dump())
-        T.ok(T.step(header, 3, "AR Bond Pess Slide", "AR Bond Pess Slide") == "AR Bond Pess Slide, unchanged", T.said())
+        -- ▶ on it is clicked — the module refuses nothing after a Save as (the developer's Mac test of
+        -- 2026-11-11, where Avenger did not step from the file just saved) — and what was read said.
+        local clicks = #S.clicks
+        T.ok(T.step(header, 3, "AR Bond Pess Slide", "AR Bond Pess Slide") == "AR Bond Pess Slide, still in VPS Avenger",
+          T.said())
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "469,106", "▶ clicked once: " .. T.clickAt())
         T.ok(T.step(header, 3, "AR Bond Pess Slide", "AR Deap Arp") == "AR Deep Arp, from the database", T.said())
         T.ok(T.starts(T.info(header, "AR Bond Pess Slide"), "AR Band Pass Slide, from the database. Expansion Alpha, "), T.said())
         -- Load preset alike.

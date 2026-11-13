@@ -189,13 +189,15 @@ function Am.macro(args, label, known)
 end
 
 -- An oscillator's knob or filter band: refused before anything is pressed unless the strip read
--- first shows an oscillator selected.
+-- first shows an oscillator selected. The same words are what the ring's knobs say on the Drums
+-- and the Trig tab before they leave the ring (ring.luau, oscKnob).
 local function oscRefusal(vb)
   if vb.selectedType == "drums" then return "the Drums tab is selected; it has no oscillator controls", NO_OSC_FOCUS end
   if vb.selectedType == "trig" then return "the Trig tab is selected; it has no oscillator controls", NO_OSC_FOCUS end
   if vb.selectedType ~= "osc" then return "the selected tab cannot be read now" end
   return nil
 end
+Am.oscRefusal = oscRefusal
 
 function Am.osc(args, label, known)
   local key = args.control

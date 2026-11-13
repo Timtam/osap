@@ -23,8 +23,8 @@
 -- — and with EDITOR the sample editor's tab shown, the editor or the browser in
 -- its place and the tab's switch for the slot selected (read/sample.luau); DRUM SQ's length where an
 -- action or the page key read it; the macro tabs, the tab shown, its names, buttons and knobs. A
--- value read that the page has no place for — a menu's field, DRUM SQ's speed, the envelope's
--- preset name — stays in the values, for the module's answers and the ring; so do what the OSC
+-- value read that the page has no place for — a menu's field, the envelope's preset name — stays
+-- in the values, for the module's answers and the ring; so do what the OSC
 -- tabs' names were read under (`oscNamesOf`: the preset's name, the count and S.changes(),
 -- read/open.luau's Open.keptNames) and a strip read's words for its tabs (`oscWords`, and
 -- `oscWordsOf` the name they were taken for), which are never posted — the words are the read's

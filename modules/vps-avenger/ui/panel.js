@@ -376,9 +376,12 @@
       // The name posted, as it is also where only its place in the database's list named it (the
       // maintainer's decision of 2026-10-26): the module's answer to Open said the header did not
       // read it.
+      // Written only where it changed, as the preset's heading is: the heading is a live region,
+      // and a text node written again with the same words may be said again after every state.
       const name = $('open-expansion-name');
       if (name) {
-        name.textContent = selected || (currentExpansionOpen ? unknownOpenExpansionText : '');
+        const text = selected || (currentExpansionOpen ? unknownOpenExpansionText : '');
+        if (name.textContent !== text) name.textContent = text;
       }
     }
     if (s.reset_browser_searches) {
@@ -2864,7 +2867,11 @@
   // (docs/building-a-page.md, Step 3). So the error region is the target's description for as long as
   // it keeps the focus, read with it where the focus lands; its own description back at its first
   // blur — the page going away again is one — or at the next focus described, or an error cleared.
-  let described = null; // { el, own }: the element whose description is the error region, and its own
+  // A name read with nothing to say (`describedBy`: ◀ and ▶, Undo, Load, Save as, Initialize, the
+  // browser's Load) makes the preset's heading the description the same way, so that the name the
+  // heading shows is read with the button pressed as the page comes back (the developer's Mac test of
+  // 2026-11-11 heard no name after Next).
+  let described = null; // { el, own }: the element whose description was set, and its own
   function undescribe() {
     if (!described) return;
     const { el, own } = described;
@@ -2872,17 +2879,22 @@
     if (own) el.setAttribute('aria-describedby', own);
     else el.removeAttribute('aria-describedby');
   }
-  function focusDescribed(id) {
+  // `target` focused, and `by` (an element's id) its description until it leaves; an element is no
+  // description of itself.
+  function focusTargetDescribed(target, by) {
     undescribe();
-    const target = $(id);
     if (!focusTarget(target)) return false;
+    if (target.id === by) return true;
     const own = target.getAttribute('aria-describedby');
     described = { el: target, own: own };
-    target.setAttribute('aria-describedby', own ? `${own} error-text` : 'error-text');
+    target.setAttribute('aria-describedby', own ? `${own} ${by}` : by);
     target.addEventListener('blur', () => {
       if (described && described.el === target) undescribe();
     }, { once: true });
     return true;
+  }
+  function focusDescribed(id, by = 'error-text') {
+    return focusTargetDescribed($(id), by);
   }
 
   function menuOptionId(itemsId, option) {
@@ -3519,8 +3531,9 @@
 
   // Restore focus to whatever the user last interacted with. Falls back
   // to the preset name if the tracked element is no longer in the DOM
-  // (to the browser's group, for something in the browser).
-  function restoreFocus() {
+  // (to the browser's group, for something in the browser). `describedBy`:
+  // an element's id, its description until it leaves (focusTargetDescribed).
+  function restoreFocus(describedBy) {
     const el = lastFocusedId ? $(lastFocusedId) : lastFocusedEl;
     const contentFallback = $('content-browser-group');
     const presetFallback = $('preset-name');
@@ -3530,6 +3543,7 @@
     ) ? contentFallback : presetFallback;
     const target = (el && document.contains(el) && !el.disabled &&
                     el.offsetParent !== null) ? el : fallback;
+    if (describedBy) return focusTargetDescribed(target, describedBy);
     return focusTarget(target);
   }
 
@@ -3541,14 +3555,22 @@
     // What the heading shows of the state last applied, echoed to the module's log by its number —
     // once applied, and again when the page is shown — so that a log says whether the page showed
     // what was posted, and whether it was hidden then (the developer's Mac test of 2026-10-31: the
-    // heading heard after Next was not in the log; mt-verified, finding 3).
+    // heading heard after Next was not in the log; mt-verified, finding 3); and the browser's
+    // heading, whether its section is shown, and whether the page had the keyboard as it applied it
+    // (the developer's Mac test of 2026-11-11: the expansion missing from the browser's heading, and
+    // the name after Next not heard).
     let appliedSeq = null;
     const echoApplied = () => {
       if (appliedSeq == null) return;
+      const browser = $('open-expansion-name');
+      const browserSection = $('open-expansion-section');
       post({
         kind: 'applied',
         seq: appliedSeq,
         heading: $('preset-name') ? $('preset-name').textContent : '',
+        browser: browser ? browser.textContent : '',
+        browserShown: browserSection ? !browserSection.hidden : false,
+        focused: document.hasFocus(),
         visible: document.visibilityState === 'visible'
       });
     };
@@ -3565,9 +3587,10 @@
       else if (message.kind === 'error') showError(message.text, message.focus === true);
       else if (message.kind === 'focus') {
         if (message.described === true) focusDescribed(message.id);
+        else if (message.describedBy) focusDescribed(message.id, message.describedBy);
         else focusElementById(message.id);
       }
-      else if (message.kind === 'restoreFocus') restoreFocus();
+      else if (message.kind === 'restoreFocus') restoreFocus(message.describedBy);
       else if (message.kind === 'settings') applySettings(message);
     };
     post({ action: 'ready' });

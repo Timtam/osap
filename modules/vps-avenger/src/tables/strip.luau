@@ -22,11 +22,30 @@ local T = {}
 -- [37.875, 38.625) at 200 %: 38.3 fits all four, and the tests place it at factors 1 to 4 with
 -- Avenger's corner half a pixel either way. The project's OSC_TAB_NAME_OCR_TOP and _BOTTOM are 28
 -- and 42: this module's own departure from them.
+--
+-- Since 0.18 from 33, past the dot and at most 130 wide (T.nameSpan). Measured at 80 % on the
+-- developer's pictures of his Mac test of 2026-11-11 (`strip-80pct.png` and the name crops the
+-- recogniser was handed), the dots on both platforms the same: the tab's coloured rule lies in rows
+-- 50 and 51 below Avenger's corner, 31.25 to 32.5 — not 30.6 to 31.9 as above — the caption in rows
+-- 54 to 60, 33.75 to 38.125, and the dot from the tab's left + 1.0 to + 5.4, 34.4 to 38.1. From 32
+-- the crop's first row was the rule's, in the tab's colour across its width, and its first columns
+-- the dot: the host crops a small region to its content by the colour of its corners (docs/api/
+-- ocr.md), and with two corners on the rule nothing was cut away — the recogniser was handed a strip
+-- with a line over it and a dot before the name, and read 'Pers ,', 'PArE' and '0501' on the Mac and
+-- 'ecal', 'a' or nothing on Windows (t11-verified, A1 to A3; the maintainer's decision of 2026-11-13,
+-- A4). NAME_INSET leaves the dot out by 1.6 units at 50 % and more above it; one or two tabs, wider
+-- than the host's small region at 80 %, are read about their middle, NAME_HALF either way — the
+-- catalog's longest name of a single tab is about 96 units. Whether a long name Avenger draws over
+-- the dot of one of eight narrow tabs loses a letter to the inset is unmeasured. The strip's whole
+-- text read (read/strip.luau, S.namesFromWords) keeps the tab's span: it shares words out by their
+-- middles, and a dot read as '•' is dropped from a name (read/ocr.luau, R.cleanOscName).
 T.PANEL_LEFT = 244
 T.NAME_RIGHT = 536
 T.NAME_RIGHT_WITH_ADD = 548
-T.NAME_TOP = 32
+T.NAME_TOP = 33
 T.NAME_BOTTOM = 38.3
+T.NAME_INSET = 7
+T.NAME_HALF = 65
 
 -- Where a tab's selection shows: y 30 to 40, across the tab — the OSC tabs as the count shares
 -- the strip out, Drums from 551 to 601 and Trig from 602 to 631.
@@ -121,6 +140,19 @@ function T.tabSpan(index, count, top, bottom)
   local w = (T.namesRight(count) - T.PANEL_LEFT) / count
   local x1 = T.PANEL_LEFT + (index - 1) * w
   return { x1, top, x1 + w, bottom }
+end
+
+-- OSC tab `index` of `count`'s name region (above): its tab from NAME_TOP to NAME_BOTTOM, from
+-- NAME_INSET past its left — past the dot — to its right, and no wider than twice NAME_HALF about
+-- the tab's middle.
+function T.nameSpan(index, count)
+  local r = T.tabSpan(index, count, T.NAME_TOP, T.NAME_BOTTOM)
+  local x1 = r[1] + T.NAME_INSET
+  if r[3] - x1 > 2 * T.NAME_HALF then
+    local mid = (r[1] + r[3]) / 2
+    return { mid - T.NAME_HALF, r[2], mid + T.NAME_HALF, r[4] }
+  end
+  return { x1, r[2], r[3], r[4] }
 end
 
 return T

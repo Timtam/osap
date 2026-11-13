@@ -16,7 +16,9 @@
 --      host.input.click's `clicks = 2` — on a Mac the second press marked as click 2 — with its
 --      button, and its callback once both clicks are out or the second was not sent), or an item of
 --      the right click's menu, chosen once a menu test sees the popup (O:chooseMenuItem; popups.luau
---      places the item).
+--      places the item) — but DRUM SQ's PATTERN MENU, SEQUENCE MENU and SPEED, whose item is clicked
+--      at its point a fixed time after the opener's click is made, with no menu test (`likeOriginal`,
+--      below).
 --   5. CHANGE. A change wait from the picture of step 1 — after the double-click's second click,
 --      after the menu took its item — on the part's rectangle or the watched boxes in it, at most
 --      Act.CHANGE_WITHIN (host.screen.snapshot's `change`); then the part read again off the picture
@@ -37,10 +39,15 @@
 -- as) waits for the dialog, which is the user's (trip:afterDialog), in the place of the change wait,
 -- and with `dialog = "read"` (DRUM SQ's sequence menu) reads the part once more after it. A menu
 -- opened with the LEFT button (`menu.button`: the sample editor's Grid, Play Mode, an EQ band's
--- type, Loop-Stretch, DRUM SQ's SPEED) is a field with its popup attached, as the zoom field's is:
--- a failed choice that leaves it open is closed by clicking that field again, a right click's with
--- Escape (main.luau, closeLeftOpen). `fields` names what the part reads as text besides, where it is
--- shown (read/open.luau): a menu's field, DRUM SQ's LENGTH and SPEED, the envelope's name.
+-- type, Loop-Stretch; DRUM SQ's SPEED, chosen as below) is a field with its popup attached, as the
+-- zoom field's is: a failed choice that leaves it open is closed by clicking that field again, a
+-- right click's with Escape (main.luau, closeLeftOpen). A menu chosen LIKE THE ORIGINAL
+-- (`menu.likeOriginal`, the ms the project waits: DRUM SQ's three menus, the maintainer's decision
+-- of 2026-11-13) goes through main.luau's pickAtPoint, the way MENU's Load and Save as go — the
+-- documented exception to the rule against timers: no menu test, no change wait, nothing closed or
+-- tried again; it says its item as clicked, and one with a file dialog waits for it as above.
+-- `fields` names what the part reads as text besides, where it is shown (read/open.luau): a menu's
+-- field of the sample editor's, the envelope's name.
 -- Nothing is ever flipped from memory: the tool turned a macro button's state over when its read
 -- was unsure; here an unsure read is "cannot be read now". And where nothing reads what the action
 -- changes — a drum knob's reset — `same` is left out, and the change wait's own verdict on the
@@ -190,12 +197,14 @@ end
 --             `focus` the page's element the refusal leaves the focus on. A click is
 --             { at = {x, y}, button = "right"?, double = true?, menu = { item = {x, y},
 --             button = "left"?, retries = n?, read = false?, submenu = { x, below, row, first }?,
---             dialog = true | "read"? }? }, points at 50 % from Avenger's corner — a menu's
---             `button`: its opener's, the right one unless it says "left"; `read = false`: nothing
---             to read after it; `submenu`: the item opens a submenu, its item chosen there, at x
---             from Avenger's corner and `below` from the submenu's own top (popups.luau,
---             Pp.submenuRow); `dialog`: the item opens a file dialog, waited for in a trip, nothing
---             read after it — with "read", the part read once more when Avenger is in front again
+--             dialog = true | "read"?, likeOriginal = ms?, opener = words? }? }, points at 50 % from
+--             Avenger's corner — a menu's `button`: its opener's, the right one unless it says
+--             "left"; `read = false`: nothing to read after it; `submenu`: the item opens a submenu,
+--             its item chosen there, at x from Avenger's corner and `below` from the submenu's own
+--             top (popups.luau, Pp.submenuRow); `dialog`: the item opens a file dialog, waited for in
+--             a trip, nothing read after it — with "read", the part read once more when Avenger is
+--             in front again; `likeOriginal`: the item clicked that many ms after the opener's click
+--             is made, with no menu test (above), `opener` the opener's words in the log
 --   macroCount   the macro tabs counted before, where the part's text is not read (the tab shown)
 --   readCount    the macro tabs' captions read for the count before and after the click, the
 --             preset database's count only where they read none — what Add and Delete macro tab
@@ -222,7 +231,8 @@ end
 --             and a read of it may not decide (a Mute's or a Solo's selected tab: avw2-verified, A8)
 --   answer(vb, va, how) -> result   how: "changed", "unchanged" (at the bound), "chosen" (a menu
 --             that changes nothing shown, or a file dialog seen), "no dialog" (none within the
---             runtime's bound), "unread" (no picture after the click) or "unheld" (`sentAnyway`)
+--             runtime's bound), "clicked" (a `likeOriginal` item, nothing read after it), "unread"
+--             (no picture after the click) or "unheld" (`sentAnyway`)
 -- A read before the click whose strip is COVERED — a menu of Avenger's over it (read/strip.luau, A
 -- COVERED STRIP) — clicks nothing, for every part that reads the strip: the popup would take the
 -- click (mt-verified, finding 4A).
@@ -439,8 +449,61 @@ function Act.run(o, spec, done, trip)
       log("nothing chosen — overlay '%s' has no menu tests", tostring(o.label))
       return done({ part = before, error = Act.NO_MENU_HERE })
     end
-    local pick = {}
     local left = menu.button == "left"
+    -- The dialog is the user's: the trip goes on once Avenger is in front again, and with "read" the
+    -- part is read once more there, for what the dialog did to it. The picture before is let go.
+    local function afterDialog()
+      return trip:afterDialog(function(_, t2, seen)
+        log("%s", seen and "its file dialog came and went" or "no file dialog came within the bound")
+        if menu.dialog == "read" then
+          local okS, s, whyS2 = pcall(host.screen.snapshot, { region = region })
+          if not t2:inFront() then
+            if okS and s then s:release() end
+            return
+          end
+          if okS and s then
+            local okR, va, keys = pcall(Open.part, s, spec.part, afterOpts)
+            s:release()
+            if okR then
+              last = { keys = keys, values = va }
+            else
+              log("the read after the dialog failed: %s", tostring(va))
+            end
+            if not t2:inFront() then return end
+          else
+            log("no picture after the dialog: %s", tostring(okS and whyS2 or s))
+          end
+        end
+        finish(seen and "chosen" or "no dialog")
+      end)
+    end
+    if menu.likeOriginal then
+      -- LIKE THE ORIGINAL (main.luau, pickAtPoint: the maintainer's documented exception to the rule
+      -- against timers, widened to DRUM SQ's three menus on 2026-11-13): the opener clicked once, the
+      -- item ONCE at its point `likeOriginal` ms after that click is made, no menu test, nothing
+      -- closed or tried again. Nothing waits from the picture before: the item is said as clicked
+      -- (how "clicked"), or its file dialog is waited for.
+      snap:release()
+      local clicked, said = R.pickAtPoint(o, label, { at = click.at, name = menu.opener or label,
+        button = left and "left" or "right", decided = "2026-11-13" }, menu.item, menu.likeOriginal, true,
+        function() return here("at the item") end, function(_, ok, why)
+          if not ok then
+            if why then return done({ part = before, sentence = why }) end
+            return movedOn()
+          end
+          if menu.dialog then return afterDialog() end
+          finish("clicked")
+        end)
+      if clicked then
+        H.popup(origin)
+      elseif said then
+        done({ part = before, sentence = said })
+      else
+        done({ part = before, error = NOT_CHOSEN.busy })
+      end
+      return
+    end
+    local pick = {}
     local opened = o:chooseMenuItem({
       label = label,
       at = click.at,
@@ -458,31 +521,7 @@ function Act.run(o, spec, done, trip)
         end
         if menu.dialog then
           snap:release()
-          -- The dialog is the user's: the trip goes on once Avenger is in front again, and with
-          -- "read" the part is read once more there, for what the dialog did to it.
-          return trip:afterDialog(function(_, t2, seen)
-            log("%s", seen and "its file dialog came and went" or "no file dialog came within the bound")
-            if menu.dialog == "read" then
-              local okS, s, whyS2 = pcall(host.screen.snapshot, { region = region })
-              if not t2:inFront() then
-                if okS and s then s:release() end
-                return
-              end
-              if okS and s then
-                local okR, va, keys = pcall(Open.part, s, spec.part, afterOpts)
-                s:release()
-                if okR then
-                  last = { keys = keys, values = va }
-                else
-                  log("the read after the dialog failed: %s", tostring(va))
-                end
-                if not t2:inFront() then return end
-              else
-                log("no picture after the dialog: %s", tostring(okS and whyS2 or s))
-              end
-            end
-            finish(seen and "chosen" or "no dialog")
-          end)
+          return afterDialog()
         end
         if menu.read == false then
           snap:release()

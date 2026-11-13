@@ -46,8 +46,13 @@
 -- of a catalog name with one to three errors are still found in 92 % (98 without it) and none of
 -- them for the wrong name (3 without it). In the known expansion, where the catalog's order makes
 -- a poor read's name likely, THRESHOLD alone decides, as in the tool. And after Load preset or
--- Save preset as, where Avenger most likely shows the user's own file, a read is looked up by 1
--- and 2 only until a step shows another name (DB.forget; the tool's skip_db_snap).
+-- Save preset as, where Avenger most likely shows the user's own file — the name read after the
+-- file dialog another than the one before it, case ignored (DB.afterFileDialog: the maintainer's
+-- decision of 2026-11-13, B5; a name read unchanged, the dialog cancelled most likely, or none read
+-- after it, which says no more that a file came, leaves the rule as it was before the item) — a
+-- read is looked up by 1 and 2 only until another name is read: after a step, the ring's or the page's, or a Load or a Select of the page's browser
+-- (DB.leftOwnName, the same decisions' A5; the tool's skip_db_snap covers the one read after the
+-- dialog).
 --
 -- WHERE. A name the catalog has once is one position: an expansion and a place in its list. 597
 -- names are in several expansions (one in 26), and 19 differ from another only in case: such a
@@ -89,7 +94,9 @@
 --   * a name read that is not N: the read-back name — in the catalog's spelling when it is a
 --     catalog name as it stands, otherwise AS READ, because the database has just been wrong
 --     about this step and its reading of a poor read would make both halves its own — then
---     ", unchanged" when it is the name from before the click, then "; <N>, from the database";
+--     ", still in VPS Avenger" when it is the name from before the click (case ignored,
+--     DB.sameName; the words only what was read, the maintainer's decision of 2026-11-13, A13),
+--     then "; <N>, from the database";
 --     the screen wins, so the anchor is where the read name is placed (unchanged: where it was),
 --     and none for a name that changed and is in the catalog only by similarity;
 --   * a name read with no N: as without the database, the name snapped (marked when by
@@ -445,16 +452,103 @@ end
 -- ── What the overlay asks ────────────────────────────────────────────────────
 
 -- The preset may have changed in a way this module does not read: the anchor goes. `own`: true
--- when Avenger most likely shows the user's own file now (Load preset, Save preset as — SNAPPING),
--- false when it does not (Initialize preset), nil to leave that as it was (Undo, the redo list,
--- the overlay leaving the front).
+-- when Avenger most likely shows the user's own file now (SNAPPING), false when it does not
+-- (Initialize preset), nil to leave that as it was (Undo, the redo list, the overlay leaving the
+-- front). Load preset and Save preset as set it at their item's click, so that the name read after
+-- the dialog is looked up by its words, and DB.afterFileDialog keeps it only where that name is
+-- another than the one before. What it was before.
 function DB.forget(why, own)
   if anchor and cat then
     host.log.info(string.format("[avenger] the database's position (%s) is forgotten: %s", where(anchor), tostring(why)))
   end
   anchor = nil
   from = nil
+  local was = ownName
   if own ~= nil then ownName = own end
+  return was
+end
+
+-- Whether names `a` and `b`, read off the screen, are one name: the same ignoring case and runs of
+-- space, as SNAPPING's 1 and 2 compare — the rule wherever "unchanged" is decided and wherever a
+-- watch takes a name for a change (main.luau, actions.luau, src/actions/browser.luau; the
+-- maintainer's decision of 2026-11-13, A7: the Windows session of 2026-11-11 took the name before
+-- a step, read again in another case, for the step's, and posted the preset Avenger had left).
+-- Without the database, the same text as it stands: the module is stage 1 exactly there. nil is
+-- the same only as nil.
+function DB.sameName(a, b)
+  if a == nil or b == nil then return a == b end
+  if not P then return a == b end
+  return fold(tostring(a)) == fold(tostring(b))
+end
+
+-- Another name than the one Load or Save as brought is on screen (SNAPPING): reads are looked for
+-- by similarity again. Asked where a step — the ring's (DB.after) or the page's — or a Load or a
+-- Select of the page's browser has read another name than the one before it, case ignored
+-- (DB.sameName); until 0.18 only the ring's step asked it, and a session that stepped from the page
+-- kept the rule (the maintainer's decision of 2026-11-13, A5). `why` for the log, where it held.
+function DB.leftOwnName(why)
+  if ownName then
+    host.log.info("[avenger] reads are looked up by similarity again: " .. tostring(why))
+  end
+  ownName = false
+end
+
+-- After Load preset's or Save preset as's file dialog (`label`), whose item's click set SNAPPING's
+-- rule (DB.forget with `own` true, which answered `ownWas`, the rule before it): `before` the name
+-- read before the item was chosen, `now` the one read after the dialog (nil: none read, also where
+-- the dialog's wait or the trip ended before a read). Avenger most likely shows the user's own file
+-- only where `now` is another name than `before`, case ignored, and the rule holds on; a name read
+-- unchanged, the dialog cancelled most likely, or no name to compare, says no more that a file came,
+-- and the rule is as it was before the click (the maintainer's decision of 2026-11-13, B5: until
+-- 0.18 it held from the click whatever came, and the Windows session of 2026-11-11 had the
+-- database's names off the page after a Save as whose name stayed). A step meanwhile that read
+-- another name has ended it already (DB.leftOwnName), and that stands. Whether the rule holds now.
+function DB.afterFileDialog(label, before, now, ownWas)
+  if now ~= nil and before ~= nil and not DB.sameName(now, before) then
+    if ownName and P then
+      host.log.info(string.format("[avenger] '%s': another name after the dialog — a read is looked up as the same "
+        .. "words only, until another name is read", tostring(label)))
+    end
+    return ownName
+  end
+  if ownName and ownWas == false then
+    ownName = false
+    if P then
+      local seen = now == nil and "no name was read after the dialog"
+        or before == nil and "no name was read before the item"
+        or "the name after the dialog is the one before it"
+      host.log.info(string.format("[avenger] '%s': %s — reads are looked up by similarity again, as before the item",
+        tostring(label), seen))
+    end
+  end
+  return ownName
+end
+
+-- The page's browser has loaded or selected row `index` (from 1) of expansion `expansion`, and the
+-- name read after it is that row's, `name`, case ignored: the anchor is set at that place, as the
+-- tool sets its anchor at the row it double-clicked (its actions.py, its load from the expansion's
+-- list) — so that a name the catalog has in several places is placed at the row clicked (pick),
+-- while the name read still decides: another name is placed by what was read (the maintainer's
+-- decision of 2026-11-13, A6: the Windows session of 2026-11-11 loaded AR Blue Sky in Chillout
+-- Lounge 2, which Synthwave lists too, and was told a false error). True where it is set; false,
+-- the anchor as it was, where the catalog has no such place or another name at it.
+function DB.anchorAt(expansion, index, name)
+  if not catalog() then return false end
+  for e, x in ipairs(cat.idx.expansions) do
+    if x.name == expansion then
+      if type(index) == "number" and index >= 1 and index <= #x.presets and fold(x.presets[index]) == fold(name) then
+        anchor = e * SPAN + index
+        from = nil
+        host.log.info(string.format("[avenger] the database's position is the row the page's browser clicked: %s",
+          where(anchor)))
+        return true
+      end
+      break
+    end
+  end
+  host.log.info(string.format("[avenger] the database's position is not set at row %s of %s: the catalog has not '%s' "
+    .. "there", tostring(index), tostring(expansion), tostring(name)))
+  return false
 end
 
 -- A step of ◀ (dir -1) or ▶ (dir 1): `read` is the name read just before its click, or nil;
@@ -504,7 +598,7 @@ function DB.after(step, now, unchanged)
   -- first, unless the name has not changed.
   if step.edge and not unchanged then anchor = nil end
   -- A name that changed on screen is no longer the one Load or Save as brought.
-  if now ~= nil and not unchanged then ownName = false end
+  if now ~= nil and not unchanged then DB.leftOwnName("'" .. label .. "' read another name") end
   local nName = n and tidy(nameAt(n))
   if now == nil then
     if not n then return nil end
@@ -548,7 +642,7 @@ function DB.after(step, now, unchanged)
     said = tidy(now)
     if not unchanged then p = nil end
   end
-  if unchanged then said = said .. ", unchanged" end
+  if unchanged then said = said .. ", still in VPS Avenger" end
   anchor = p
   host.log.info(string.format("[avenger] '%s': read '%s'%s — %s (%s%s)%s", label, now,
     unchanged and ", as before the click" or "", p and where(p) or "not placed",

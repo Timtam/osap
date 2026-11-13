@@ -3,6 +3,256 @@
 Project backlog for the cross-platform automation platform.
 Architecture and feasibility foundation: [docs/architecture-feasibility-study.md](docs/architecture-feasibility-study.md).
 
+## The developer's Mac test and the Windows session (2026-11-11)
+
+Two sessions of 2026-11-11 on build 25a8a98 (VPS Avenger 0.17.0, overlay runtime 0.16.3): the
+avenger_control developer's Mac test (Logic on macOS 27.2, Avenger at 80 %, calibration pictures
+sent after it) and the Windows tester's session (REAPER, the VST3 at 80 %, JAWS; the same log holds
+a session of 2026-11-10). Analysed and adversarially verified (t11-steps, t11-heading, t11-ring,
+t11-drumsq, t11-winosc-health and t11-verified, in the session's notes; the logs stay local). Built
+on wip/avenger-1113 as VPS Avenger 0.18.0, with the host's part; the overlay runtime is unchanged
+(0.16.3). Tested headless, not yet run on either platform.
+
+What went wrong, in short (the developer's notes 1 to 7, then the trace):
+
+- **1. The drumkit's Back and Next were not in the ring.** The ring left them out by its own
+  comment, written when a step had nothing short to say; he searched for them for 23 s between Drum
+  lock and Drum slot.
+- **2. The ring offered Level, Pan, Transpose, Fine tune and Random pitch on the Drums and the Trig
+  tab**, where Avenger, the tool and the page show none.
+- **3. After a Save as, Next and Back did not load the next preset.** The module refused nothing:
+  all four ▶ presses were clicked, at the point that stepped 19 times later, and Avenger's name
+  stayed, without its loading bar — Avenger did not step from the file it had just saved (why is
+  not known). The module said "<name>, unchanged", which he heard as a refusal: there was nothing to
+  take out. And a Save as kept the database's names off until a ring step: on Windows a Save as
+  whose name stayed had the next page key read every tab's name off the screen.
+- **4. On the Mac the page's heading lacked the name and the XP after Next and Back, the browser's
+  heading the XP.** The state posted and the heading the page echoed both had them: the name reached
+  only the heading's live region, which changed while the page was away. Whether the name was not
+  announced or the heading was read stale is open (question 2). On Windows three real losses: the name before a step, read again in another case,
+  was taken for the step's ('VC find Me (female)', 137 posted where Avenger was on 138); a Load of a
+  name the catalog has twice (AR Blue Sky) lost its XP and said a false error; and 'AR forsaken o'
+  (2026-11-10) was not placed.
+- **5. DRUM SQ's menus**: he asked for no recognition his tool does not have. The drawn test saw
+  the pattern menu's popup and rejected it as not filled, so nothing was chosen; SPEED read its
+  field by OCR, which his tool never does.
+- **6. Auto Follow was sometimes silent.** The watcher looked only while the page was hidden, and
+  the page left open behind Logic — left for another application rather than with the page key —
+  kept it quiet for 87 s. His panel is quiet while it is shown too, but it floats over Logic; the
+  page does not.
+- **7. The Windows tester's OSC names were misread.** Every name crop held the tab's coloured rule
+  in its first row and the dot in its first columns, so the host cropped nothing and the recogniser
+  read a strip ('ecal', 'a', nothing; 'Pers ,', 'PArE' and '0501' on the Mac). That PC reads with
+  German only (de-DE), which may add to it.
+- **N1. The Mac event tap's trace logged every key no module claimed, system-wide** — the text typed
+  into another application among them, and a password would have gone the same way into a log that
+  travels. Nothing of it is quoted or kept anywhere but the local log.
+- Also, on the Mac: two stalls of 966 and 1012 ms, an accessibility frontmost-window question asked
+  of Logic while the host held its mouse button down for an amount gesture (M6).
+
+The maintainer's decisions of 2026-11-13:
+
+- **A1 to A12 and A14** built as t11-verified describes them; of A8 only the description on the
+  focus and H6's diagnostics, with the browser heading's equality guard — no fresh heading node
+  before the developer's answer.
+- **A13.** ◀ and ▶ whose name stays say "<name>, still in VPS Avenger" in the ring and "VPS Avenger
+  still shows <name>" on the page: no "unchanged", no "did not step".
+- **B1 (a).** DRUM SQ's pattern menu, sequence menu and SPEED like the original: the opener clicked,
+  80 ms from that click made (`host.timer.after`, through the generalised `pickFileItem`), the item
+  clicked once at the project's point, no drawn-menu test; the sequence menu keeps its dialog wait;
+  COPY, PASTE and CLEAR are said as clicked. D1's exception to the rule against timers widened to
+  exactly these three menus; every other right-click menu keeps the drawn test. CLEAR's point
+  unchanged (B7).
+- **B2 (a).** Auto Follow speaks whenever the plug-in is in front (`o.active and not o.away`), also
+  with the page open behind the DAW: a documented departure from the tool.
+- **B4.** The ring keeps its shape (`cache.tab`) across a page trip that loads nothing, and forgets
+  it only on the unseen paths (◀ and ▶, MENU, Undo, Load).
+- **B5.** The rule for the user's own file holds after Load's or Save as's dialog only where the
+  name after it differs from the one before it, case ignored.
+- **B8.** The host asks an application no accessibility frontmost-window question while it holds
+  that application's mouse button down.
+- Not built: B3 (b) and (c), B6 (a log after A4 first), B7 (CLEAR's point, the developer's to
+  agree), B9 (a signing identity, the maintainer's), B10 (the tester's answer first).
+
+Built (one line each, and the tests in `crates/host/src` below it):
+
+- [x] **A1, the tap's trace names no typed character** (host, macOS): a key held with Command or
+      Control and the keys that type nothing are named; the others counted, the count at most every
+      ten seconds so that it gives no field's length, `tap: N unclaimed character key(s) since the
+      last count, not named (a count at most every 10 s)` — Option and Option-Shift counted too,
+      since they type. The lines about late keys, written with trace off too, name a key by the same
+      rule on both systems (`a character key, not named`; the review of 2026-11-14):
+      `the_trace_names_no_typed_character`; `the_late_line_names_no_typed_character`;
+      `a_key_down_that_reached_the_hook_late_is_said_once_with_how_many_more`;
+      `the_mac_tap_writes_its_lines_from_the_observer`.
+- [x] **B8, no frontmost-window question while the host holds a button in the application** (host,
+      macOS: the window it last described served, one line per press; a focus chain read short of
+      its window during the press is read again once the press is let go):
+      `a_press_is_held_in_its_application_until_it_is_let_go`;
+      `a_focus_read_short_of_its_window_during_a_press_is_read_again_once_it_is_let_go`;
+      `while_the_host_holds_a_press_in_an_application_its_window_comes_from_memory`;
+      `the_amount_gesture_stalls_no_iteration_against_an_application_that_answers_after_900_ms`;
+      `a_mac_asks_no_frontmost_window_question_while_the_host_holds_a_button_down`.
+- [x] **A14 W8, a declined `host.window.focus` says which input came last** (host):
+      `a_declined_window_focus_says_which_input_came_last`.
+- [x] **A14 W13, a line as Windows ends the session** (host), which tells a shutdown from a WebView2
+      crash: `the_sessions_end_says_what_ends_it`.
+- [x] **A2, the oscillator's knobs leave the ring on Drums and Trig**:
+      `the_rings_oscillator_knobs_leave_the_ring_on_the_drums_and_trig_tabs`.
+- [x] **A3, the drumkit's Back and Next in the ring**, after Drum lock, one click, "Next drumkit
+      sent" (reversing the ring's own exclusion); a lock not read is said so in either mode:
+      `the_rings_back_and_next_send_one_click_and_say_it_sent`.
+- [x] **A12, Drums and Trig Mute and Solo name their tab**:
+      `mute_and_solo_read_their_leds_after_the_click_and_look_past_a_hover`.
+- [x] **B4, the ring's shape across a page trip that loads nothing**; a Select of the page's
+      browser that read another name forgets it, as a Load does:
+      `a_page_trip_that_loads_nothing_keeps_the_rings_drums_group_and_its_place`;
+      `a_select_on_an_avenger_that_loads_posts_the_name_read_after_it_and_says_nothing`.
+- [x] **B1 (a) and A9, DRUM SQ's three menus like the original, SPEED with nothing read**:
+      `copy_in_the_pattern_menu_is_kept_as_a_fact_and_paste_and_clear_are_said_as_clicked`;
+      `speed_opens_with_the_left_button_and_clicks_its_item_at_the_tools_row`;
+      `speed_is_chosen_without_reading_its_field`;
+      `the_sequence_menu_waits_for_its_dialog_and_reads_drum_sq_after`;
+      `drum_sq_menus_are_clicked_like_the_original_and_another_menu_keeps_its_drawn_test`;
+      `a_drum_sq_menu_item_waits_80_ms_from_the_openers_click_made`;
+      `a_drum_sq_menu_item_is_not_clicked_once_avenger_left_the_front`.
+- [x] **B2 (a), Auto Follow whenever the plug-in is in front**:
+      `the_watcher_does_not_look_while_away_in_a_menu_or_inactive`;
+      `the_watcher_speaks_after_the_page_was_left_for_another_application`.
+- [x] **A10, the watcher says why it stops**:
+      `the_watcher_logs_once_when_it_stops_and_starts_looking`;
+      `the_watcher_logs_a_run_of_reads_with_no_pattern_standing_out_once_and_counts_them`.
+- [x] **A4, the OSC name regions from 33, past the dot, at most 130 wide** (tables/strip.luau,
+      `T.nameSpan`: the page key, `Open.part`, a tab rename's read-back; the strip's whole read keeps
+      the tab's span): `the_osc_name_regions_leave_out_the_tabs_rule_and_the_meter`;
+      `the_osc_name_regions_leave_out_the_tabs_dots`;
+      `the_page_keys_name_regions_hold_neither_the_rule_nor_a_dot`.
+- [x] **A7, a name read again in another case is no change** (`DB.sameName`, in the watches and
+      wherever "unchanged" is decided; the catalog's spelling is not posted, fix (b) not built):
+      `a_name_read_again_in_another_case_is_no_change`;
+      `the_rings_step_takes_the_name_before_read_in_another_case_for_no_change`.
+- [x] **A5, the page's step, a Load and a Select of its browser end the rule for the user's own file**
+      where they read another name (`DB.leftOwnName`):
+      `a_page_step_to_another_name_after_a_save_as_takes_the_databases_rules_back`;
+      `a_load_or_a_select_of_another_name_after_a_save_as_takes_the_databases_rules_back`.
+- [x] **B5, the rule kept after Load's or Save as's dialog only where another name is read**
+      (`DB.afterFileDialog`): a name unchanged, or none read — the read failed, the overlay not in
+      front, the wait refused, the page's trip given up — sets it back to what it was before the
+      item, in the ring and on the page:
+      `a_save_as_whose_name_stays_leaves_the_next_page_key_on_the_databases_names`;
+      `the_rings_save_as_whose_name_stays_takes_the_databases_rules_back`.
+- [x] **A6, a loaded row whose name the read confirms is the database's position** (`DB.anchorAt`):
+      `a_loaded_row_whose_name_is_in_the_catalog_twice_keeps_its_expansion`.
+- [x] **A11, a trailing lone bullet word dropped from a preset's name**, logged once:
+      `a_preset_read_with_a_lone_o_after_it_is_placed`.
+- [x] **A13, the words of a step whose name stays**:
+      `previous_and_next_say_the_new_name_once_it_is_on_screen`;
+      `previous_and_next_from_the_page_click_watch_the_name_and_say_what_avenger_still_shows`;
+      `the_databases_position_is_forgotten_when_the_preset_may_have_changed` (▶ after a Save as
+      clicked once).
+- [x] **A8, the focus back with the heading as its description** (◀ and ▶, Undo, the redo list,
+      Load, Save as, Initialize, the browser's Load; a name that stays keeps the error region's
+      path), **and H6's echo and guard**:
+      `a_step_comes_back_on_the_button_with_the_heading_as_its_description`;
+      `a_restored_focus_is_described_by_the_heading_where_the_module_names_it`;
+      `a_focus_told_with_a_sentence_is_described_by_the_error_region_until_it_leaves`;
+      `initialize_from_the_page_reads_the_box_before_yes_and_no_clicks_nothing`;
+      `a_preset_is_loaded_at_its_place_and_confirmed_by_its_name`;
+      `a_step_moves_the_selected_row_of_the_open_expansion`;
+      `the_browsers_page_edits_read_the_new_keys_and_mark_in_aria_labels_only`.
+
+What the logs settled: on the Mac, once Logic was back, ◀ and ▶ walked Vocal Trance in the
+catalog's order (15 ring steps, each the database's neighbour exactly), and Avenger's loading bar
+was seen after 18 of 19 steps; ScreenCaptureKit took 1,405 snapshots, 14.3 ms on average and 30 at
+most.
+
+Open:
+
+- [ ] **For the next logs (host, av18)**: on a Mac, an amount gesture writes one `active_window: not
+      asking … while the host holds a mouse button down in it` line and no `answered the
+      frontmost-window question after …` line, and Page Up moves without bursts (B8), and a focus
+      round runs as the button is let go; with trace on, `tap: N unclaimed character key(s) since
+      the last count, not named (a count at most every 10 s)` stands where typed letters stood, at
+      most every ten seconds (A1), and a late key is `last a character key, not named` unless it
+      types nothing. On Windows, a declined `host.window.focus` says which input came last (W8), a
+      session that Windows ends stops on `[system] Windows is ending the session …` (W13), and a
+      late key-down's line names a letter as `a character key, not named`. The focus chain's
+      system-wide read is still asked during a held press: if a log shows it slow there, it is next.
+- [ ] **For the next logs (VPS Avenger 0.18.0, av18: the ring and DRUM SQ)**: on the Drums or the
+      Trig tab the ring has no Level to Reset random pitch (A2); Back and Next follow Drum lock and
+      say "Next drumkit sent" (A3, which reverses the ring's own exclusion of the drumkit's pair,
+      written when a step had nothing short to say); a page trip that loads nothing leaves the ring on
+      its control (B4); DRUM SQ's pattern menu, sequence menu and SPEED log `clicking … and 80 ms
+      after that click is made its item …` and no `drawn: armed` (B1 (a): D1's exception widened to
+      exactly these three), SPEED with no `sq speed` read (A9); Drums and Trig Mute and Solo say
+      "Drums Mute ON" (A12); the watcher speaks with the page left open behind the DAW (B2 (a), a
+      deliberate departure: the tool's panel floats over Logic, the page does not) and logs `[watch]
+      not looking — …` and `looking again …` once per change, and the first read of a run with no
+      pattern standing out (A10). Only a test settles whether 0.08 s is enough on an Intel Mac and
+      on Windows (KalliGui), and whether an item clicked during a playing sequence is taken. Still
+      lost across a page trip: DRUM SQ's group, kept by the central tab read, which B4 did not cover.
+- [ ] **For the next logs (VPS Avenger 0.18.0, av18: the names and the heading)**: the OSC tabs'
+      name crops cut to their caption, with neither the rule's nor the dot's marks read (A4); a step
+      from a name read in another case going on to the next name (A7); `reads are looked up by
+      similarity again: the page's '…' read another name` after a Save as and a step from the page
+      (A5), also after a Load or a Select of the page's browser; `the name after the dialog is the
+      one before it` after a cancelled Load or Save as, and `no name was read after the dialog` where
+      none was (B5); after a Select that loaded, `the ring's shape is forgotten, as after a Load`;
+      `the database's position is the row the page's browser clicked: …` after a Load row (A6); `ends
+      in a lone 'o'` once per text (A11); `answered — the focus described by preset-name` after each
+      step, and the echo's `the browser's heading '…' (shown|hidden), the page had|had not the
+      keyboard` (A8, H6). Only a test settles whether a description is read as the page comes back.
+- [ ] **B6. A one-letter check read marks a right database name** (winosc A4): wait for a log taken
+      after A4; the clean crops may make it moot.
+- [ ] **B7. CLEAR's point**: the measured label centres (270, 280.5, 294.5, 306.5, 317, 329 and 343
+      at 50 %; the first two the tool's) in place of the tool's 338, which lies about a pixel from
+      Clear's row edge — only if the developer agrees (question 4).
+- [ ] **B10. `aria-live` off the two headings**, only if JAWS says the name twice after A8 (the
+      tester's question 1); the original chose `aria-live`.
+- [ ] **What only a test settles** (t11-verified, §6):
+      - note 3: whether Avenger's own ◀ and ▶ load anything right after a Save as; ◀ after a Save
+        as; both on Windows; what brought AR Beach Mood back while the developer was in another
+        application;
+      - note 4: what VoiceOver says as the page comes back and on the heading; whether it reads a
+        description now (hints on); whether JAWS then says the name twice (B10);
+      - note 7: whether WinRT (de-DE, or en-US once installed) and Vision read the clean crops;
+        descenders ('Aro' for 'Arp'); the meter's rows at 80 % with a note held; the rule's and the
+        caption's rows at 50, 100 and 125 %; whether a long name in one of eight tabs loses a letter
+        to the inset; the trailing 'o' after AR Forsaken;
+      - note 5: whether Avenger's popups close when Logic loses the front; CLEAR at 338; where SPEED's
+        and the sequence menu's popups are drawn, and whether 0.08 s is enough on an Intel Mac and on
+        Windows; whether the other right-click menus pass the drawn test at 80 %;
+      - note 6: after B2, Command-Tab away from the page and back to the plug-in, the letters heard;
+      - health: whether a Screen Recording grant captures without a restart on macOS 27.2; whether
+        the 41 s Vision warm-up comes back with each new build; what covered the macro buttons in the
+        Windows tester's first session.
+- [ ] **For the developer (Mac)** — höchstens fünf Fragen:
+      1. Nach „Save as" hast du geschrieben, in Avenger könne man das nächste oder vorherige Preset
+         laden. Womit genau: mit Avengers eigenen Pfeilen neben dem Preset-Namen, mit den Pfeilen
+         oben im Plug-in-Fenster von Logic oder per Doppelklick in der Liste der Expansion? Und hast
+         du in den Ordner gespeichert, den der Dialog vorgeschlagen hat?
+      2. HTML-Modus nach Next oder Back: Was sagt VoiceOver, wenn die Seite zurückkommt? Und wenn du
+         dann mit Pfeil links auf die Überschrift gehst: Hörst du den neuen Namen, den alten, nur
+         „Überschrift" oder nichts? Wann fehlt die XP im Browser: nach Next/Back, nach dem Öffnen
+         einer Expansion oder nach einem Schritt in eine andere Expansion?
+      3. Drums: Meinst du Back und Next unter DRUMKIT / LOCKED / SEQUENCE (Drumkit bzw. Sequenz
+         wechseln) oder auch Back und Next eines einzelnen Slots?
+      4. Pattern-Menü, Sequence-Menü und SPEED werden jetzt wie in deinem Tool ohne Prüfung geklickt:
+         öffnen, 0,08 Sekunden warten, Eintrag klicken. Ist das für dich in Ordnung? Klappt „Clear"
+         in deinem Tool zuverlässig?
+      5. Auto Follow: Als VoiceOver still blieb, hattest du die Seite vorher mit Cmd+Tab verlassen
+         statt mit der Seitentaste? Auto Follow spricht jetzt auch, während die Seite offen hinter
+         Logic liegt: Ist das so richtig für dich?
+- [ ] **For the tester (Windows)** — höchstens drei Fragen:
+      1. Nach Weiter oder Zurück auf der Seite: Was sagt JAWS genau? Nur den Namen, den Namen mit
+         der Expansion, oder danach noch einmal den Namen der geöffneten Expansion?
+      2. Wärst du einverstanden, in Windows Englisch (USA) als zusätzliche Sprache hinzuzufügen? Die
+         Anzeigesprache bleibt Deutsch, aber die Texterkennung kann die englischen Namen in Avenger
+         dann mit dem englischen Modell lesen.
+      3. Kannst du beim nächsten Test die Kalibrierung einschalten (JAWS-Bildschirmvorhang aus), ein
+         Preset mit mindestens fünf Oszillatoren öffnen und danach Log und den Ordner „calibration"
+         schicken?
+
 ## The third Windows session (2026-11-01)
 
 One session of 2026-11-01 on build 19e8f37 (VPS Avenger 0.16.0, overlay runtime 0.16.2): REAPER,
@@ -275,7 +525,9 @@ Open:
 - [ ] **D1's wait dropped with a disabled module** (the review of 2026-10-31): unticked during the
       0.2-0.7 s between MENU's click and its item, the host drops the module's timer and callbacks,
       so the busy flag stays and later Load / Save as presses are refused with a log line only, until
-      a reload. 0.15.1's timer had the same gap. A flag kept per epoch or cleared at activation would
+      a reload. Since 0.18 the flag (`itemOut`, main.luau) is shared with DRUM SQ's pattern menu,
+      sequence menu and SPEED, whose 80 ms wait has the same gap and whose presses it then refuses
+      too (the review of 2026-11-14). 0.15.1's timer had the same gap. A flag kept per epoch or cleared at activation would
       close it; a headless test that drops the timer and presses again.
 - [ ] **Unmeasured**: a KalliGui popup as a window of its own (D1's guard logs what it decided);
       the loading bar on Windows; a popup that takes the front; the meter at 50 %, 100 % and 200 %;
@@ -9390,7 +9642,9 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       says so since 1.8.0: every step then disagrees, which is what it should say). If that turns
       out to be too much to hear, the review's suggestion: after a step whose read is another
       catalog name, stop saying the neighbour (log it) until a read equals it again — state, no
-      timer; not built, because the decision is to say the neighbour when the read disagrees.
+      timer; not built, because the decision is to say the neighbour when the read disagrees. In
+      part answered by the developer's Mac test of 2026-11-11: 15 ring steps in Vocal Trance, each
+      the database's neighbour exactly; Avenger's own search and Windows not tried.
 - [ ] **What the database costs on a real machine.** Measured only in a debug test build against
       the real data: the index read and indexed at the first ◀, ▶ or Preset info in 130 to 160 ms
       (a first Preset info 150 to 190 in all), a name compared with the whole catalog — one it does
@@ -9410,8 +9664,9 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       expansions the user has stays open: a roster of the user's own would do it, never a read of
       the grid. The user's own presets and expansions are not in the catalog either: said as
       read, unless one stands out as like a catalog name (then marked, as a new expansion's above);
-      after Load and Save as, as read until a step shows another name, as the tool skips its snap
-      there.
+      after a Load or a Save as whose name after the dialog changed, as read until another name is
+      read — a step, the ring's or the page's, or a Load or a Select of the page's browser (0.18) —
+      as the tool skips its snap there.
 - [ ] **The Preset read-out says what the recogniser read**, not the catalog's spelling: it is the
       runtime's OCR read-out, which has no hook to change its text, and Preset info, ◀ and ▶ are
       where the catalog's spelling is said. A general `format` for an OCR read-out would do it;
@@ -10060,10 +10315,10 @@ Built and tested against the scripted host only (`overlay_avenger_tests.rs`,
       boxes and the region below a left opener are starting values (D7, D8), and an EQ type drawn as a
       shape is never read, only seen changed; LENGTH's text, the double-click's 64, the 6.6 points and
       one Dragged event on a Mac (D10); a playing sequence animates DRUM SQ's steps under the pattern
-      and sequence menus' popups, and drawn takes only a change that stands still — a popup beside a
-      moving playhead is unmeasured; the watcher stays quiet while the page is shown beside Avenger,
-      speaks while the user is in the ring, ranks only patterns read on and is armed only by a read in
-      this window; PASTE is the module's fact, not Avenger's (D9); the knobs read nothing after Return
+      and sequence menus' popups, which since 0.18 are chosen with no menu test (whether an item
+      clicked over a moving playhead is taken is unmeasured); the watcher speaks whenever the plug-in
+      is in front, also with the page left open behind the DAW (B2 of 2026-11-13), speaks while the
+      user is in the ring, ranks only patterns read on and is armed only by a read in this window; PASTE is the module's fact, not Avenger's (D9); the knobs read nothing after Return
       (D12); Escape after a typed field reads back what Avenger shows, which may not be the old value,
       and "did not open" says "nothing was renamed" (the renames' words); `host.input.drag` holds the
       event loop for about 60 ms on Windows; the sample editor is the page's only, the ring has none of

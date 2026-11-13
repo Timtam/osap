@@ -31,8 +31,9 @@
 --                 S.expansions); an expansion opened from the page is the one at its place in
 --                 the list last posted, which is where it is clicked in Avenger's grid
 --                 (src/actions/browser.luau, B.byPlace)
---   the watcher   while the page is hidden, DRUM SQ's selected pattern said as AUTO FOLLOW moves it
---                 (watch.luau), paced by the `drumSqCadence` setting
+--   the watcher   while VPS Avenger is in front — also with the page left open behind the DAW —
+--                 DRUM SQ's selected pattern said as AUTO FOLLOW moves it (watch.luau), paced by
+--                 the `drumSqCadence` setting
 --   the settings  six (P.SETTINGS), which the module's settings dialog shows and the page's own
 --                 Settings section — the tool's Windows-only block made general — writes with
 --                 set_setting and reset_settings, no trip; whichever wrote, the settings are posted
@@ -572,10 +573,14 @@ local function onMessage(o, m)
     host.log.info("[avenger] [page] the page reports: " .. tostring(m.text))
     return
   end
-  -- The page's echo of the state it applied (noteState): its heading, and whether it was shown.
+  -- The page's echo of the state it applied (noteState): its heading, the browser's heading and
+  -- whether its section is shown, whether the page had the keyboard then (the developer's Mac test of
+  -- 2026-11-11: did a state apply while the page was away?), and whether it was shown.
   if m.kind == "applied" then
-    host.log.info(string.format("[avenger] [page] the page shows state %s: the heading '%s', %s", tostring(m.seq),
-      tostring(m.heading), m.visible == true and "shown" or "while hidden"))
+    host.log.info(string.format("[avenger] [page] the page shows state %s: the heading '%s', the browser's heading "
+      .. "'%s' (%s), the page %s the keyboard, %s", tostring(m.seq), tostring(m.heading), tostring(m.browser or ""),
+      m.browserShown == true and "shown" or "hidden", m.focused == true and "had" or "had not",
+      m.visible == true and "shown" or "while hidden"))
     return
   end
   if m.action == "ready" then
@@ -909,11 +914,10 @@ function P.start(env)
     closedWords = closedWords,
     sound = sound,
   })
-  -- DRUM SQ's watcher, once its cadence is defined: on the header overlay, quiet while the page is
-  -- shown.
+  -- DRUM SQ's watcher, once its cadence is defined: on the header overlay, while it is up on
+  -- Avenger — also with the page left open behind the DAW (watch.luau, LOOKING).
   Watch.start({
     header = env.header,
-    page = function() return env.header.page end,
     ringBusy = env.ring.ringBusy,
     ringValues = env.ring.ringValues,
     ringSeen = env.ring.ringSeen,

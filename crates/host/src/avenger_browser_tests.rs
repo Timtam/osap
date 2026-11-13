@@ -1676,6 +1676,8 @@ fn a_preset_selected_is_a_preview_with_no_name_watched_and_nothing_forgotten() {
         T.ok(T.err() == "" and T.st().preset == nil and T.count("where the lists stand is forgotten") == lists,
           "no error from the name: '" .. tostring(T.err()) .. "'")
         T.ok(T.count("'Selecting a preset': the preset's name not read after it — nothing posted of it") == 1, T.dump())
+        -- A preview's name stays: the ring's shape is kept, as across any trip that loads nothing (B4).
+        T.ok(T.count("the ring's shape is forgotten") == 0, T.dump())
         T.nothingBelowTheHeader(reads)
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
@@ -1713,6 +1715,8 @@ fn a_preset_is_loaded_at_its_place_and_confirmed_by_its_name() {
         T.ok(T.count("[avenger] [browser] 'Loading a preset': double-clicking X17 Arp Line 02 at (325,200), the tool's row 2 "
           .. "of page 1 of Arp") == 1 and T.count("'Loading a preset': the name read is X17 Arp Line 02 — confirmed") == 1,
           T.dump())
+        -- Nothing said: the focus back with the heading as its description (actions.luau, HEADING).
+        T.ok(T.lastPost().kind == "restoreFocus" and T.lastPost().describedBy == "preset-name", tostring(T.lastPost().kind))
         -- The first: Arp left shown — only the row, both clicks of one double-click.
         T.event()
         local clicks = #S.clicks
@@ -1759,6 +1763,123 @@ fn a_preset_is_loaded_at_its_place_and_confirmed_by_its_name() {
           T.dump())
         T.nothingBelowTheHeader(reads)
     "##));
+}
+
+/// Load of a row whose name the catalog has in two expansions (the Windows session of 2026-11-11: AR
+/// Blue Sky, Chillout Lounge 2's 1st and Synthwave's 5th, loaded with Chillout Lounge 2 open, and said
+/// as a false error with no expansion): the name read after the double-click is the row's, so the
+/// database's position is set at the row clicked, as the tool sets its anchor there, and the preset
+/// is placed in the expansion open — no error, its row loaded, its tabs' names the database's (the
+/// maintainer's decision of 2026-11-13, A6). A name read that is not the row's sets nothing: placed by
+/// what was read, which here places nothing.
+#[test]
+fn a_loaded_row_whose_name_is_in_the_catalog_twice_keeps_its_expansion() {
+    run_mac(&scenario(r##"
+        local files = T.catalogOf({
+          { "Chillout Lounge 2", {
+            { "AR Blue Sky", { "Pad", "Square Pluck", "Saw Pluck", "808 Toms", "Bandpass Pad", "Bass" } },
+            { "AR Calm Mind", { "Arp", "Atmo 1", "Atmo 2", "Bass", "Piano" } } } },
+          { "Synthwave", { { "AR Bass Arp 1" }, { "AR Bass Arp 2" }, { "AR Bass Arp 3" }, { "AR Beverly Hills" },
+            { "AR Blue Sky", { "Pluck", "Bass", "Pad", "BassPad" } } } },
+        })
+        local _, _, W = T.browserPage({ mode = "open", open = T.openOf("Chillout Lounge 2", nil, files) },
+          { files = files, words = { preset = "AR Calm Mind" }, spec = { osc = 6 } })
+        T.ok(T.st().loaded_expansion_preset_index == 1, "the key placed the preset")
+        local function row(i)
+          return { action = "load_expansion_preset", args = { preset_index = i, visible_index = i, category_preset_index = i,
+            category_count = 2, category_index = 0, category_total = 1, keep_preset_category = "Arp" }, focused = true }
+        end
+        T.tripFrom(row(0), W)
+        T.tick(3)
+        T.ok(S.browser.clicked[#S.browser.clicked] == "preset AR Blue Sky", T.clicksSince(0))
+        T.nameReads("AR Blue Sky")
+        local st = T.st()
+        T.ok(T.err() == "" and st.preset == "AR Blue Sky" and st.expansion == "Chillout Lounge 2"
+          and st.loaded_expansion_preset_index == 0, "'" .. T.err() .. "' " .. tostring(st.expansion) .. " "
+          .. tostring(st.loaded_expansion_preset_index))
+        T.ok(table.concat(st.osc_panel.names or {}, ", ") == "Pad, Square Pluck, Saw Pluck, 808 Toms, Bandpass Pad, Bass",
+          T.jsonEncode(st.osc_panel))
+        T.ok(T.count("[avenger] the database's position is the row the page's browser clicked: Chillout Lounge 2 1 "
+          .. "of 2") == 1 and T.count("'Loading a preset': the name read is AR Blue Sky — confirmed") == 1, T.dump())
+        T.ok(T.lastPost().kind == "restoreFocus" and T.lastPost().describedBy == "preset-name", tostring(T.lastPost().kind))
+        -- AR Calm Mind's row, confirmed; then again, and AR Blue Sky read after it: no position set,
+        -- and the name placed by what was read — in both expansions, so nowhere.
+        T.event()
+        T.tripFrom(row(1), W)
+        T.tick(3)
+        T.nameReads("AR Calm Mind")
+        T.ok(T.err() == "" and T.st().loaded_expansion_preset_index == 1, T.err())
+        T.event()
+        T.tripFrom(row(1), W)
+        T.tick(3)
+        T.nameReads("AR Blue Sky")
+        T.ok(T.err() == "Loading a preset: VPS Avenger shows AR Blue Sky where AR Calm Mind lies by its place in Arp"
+          and T.count("the row the page's browser clicked") == 2, T.err())
+    "##));
+}
+
+/// After a Save as to a name of the user's own the preset database looks a read up by its words only,
+/// and a Load of the page's browser whose name read is another ends that, as a step does (the
+/// maintainer's decision of 2026-11-13, A5): the next page key places a poor read of a catalog name by
+/// similarity — 'X17 Arp Lne 02' in Synthwave. And a Select that loaded another name (the third Windows
+/// session's Avenger) alike.
+#[test]
+fn a_load_or_a_select_of_another_name_after_a_save_as_takes_the_databases_rules_back() {
+    let save_as = r##"
+        -- Save as from the page, to a name of the user's own: its dialog comes and goes.
+        local function saveAs(W, name)
+          T.event()
+          T.tripFrom({ action = "pick_save_preset_as", args = {}, focused = true }, W)
+          T.tick(3)
+          local dialog = { id = 950, title = "Save", class = "AXWindow/AXDialog/", app = T.MAC_REAPER,
+            bounds = { x = 300, y = 200, w = 700, h = 450 }, client = { x = 300, y = 228, w = 700, h = 422 } }
+          S.listed = { W, dialog }
+          T.show(dialog)
+          T.runDue()
+          S.listed = { W }
+          T.show(W)
+          T.runDue()
+          T.nameReads(name)
+          T.ok(T.st().preset == name and T.count("'Save preset as': another name after the dialog") == 1,
+            tostring(T.st().preset) .. " " .. T.dump())
+        end
+        local function row(action, i)
+          return { action = action, args = { preset_index = i, visible_index = i, category_preset_index = i, category_count = 2,
+            category_index = 0, category_total = 4, keep_preset_category = "Arp" }, focused = true }
+        end
+    "##;
+    run_mac(&scenario(&format!("{save_as}{}", r##"
+        local _, _, W = T.browserPage({ mode = "open", open = T.openOf("Synthwave") }, { words = { preset = "X17 Arp Line 01" },
+          spec = { osc = 1 } })
+        saveAs(W, "X17 Arp Line 01 mine")
+        T.event()
+        T.tripFrom(row("load_expansion_preset", 1), W)
+        T.tick(3)
+        T.nameReads("X17 Arp Line 02")
+        T.ok(T.count("[avenger] reads are looked up by similarity again: the page's 'Loading a preset' read another name") == 1,
+          T.dump())
+        T.back(W)
+        T.browserWords({ preset = "X17 Arp Lne 02" })
+        T.openPage()
+        T.event()
+        T.ok(T.st().expansion == "Synthwave", "placed by similarity: " .. tostring(T.st().preset) .. " "
+          .. tostring(T.st().expansion))
+    "##)));
+    run_mac(&scenario(&format!("{save_as}{}", r##"
+        local open = T.openOf("Synthwave", { loads = { Arp = { name = "X17 Arp Line 01", osc = 2 } } })
+        local _, _, W = T.browserPage({ mode = "open", open = open }, { words = { preset = "X17 Bass Line 01" },
+          spec = { osc = 1 } })
+        saveAs(W, "X17 Bass Line 01 mine")
+        S.nameText = "X17 Bass Line 01 mine"
+        T.event()
+        T.tripFrom({ action = "select_expansion_preset", args = { preset_index = 1, keep_preset_category = "Arp" },
+          focused = true }, W)
+        T.run(4400)
+        T.settle(4)
+        T.ok(T.st().preset == "X17 Arp Line 01", tostring(T.st().preset))
+        T.ok(T.count("[avenger] reads are looked up by similarity again: the page's 'Selecting a preset' read another name")
+          == 1, T.dump())
+    "##)));
 }
 
 /// Cinematic Pads' Strings, thirty presets, the tool's measured pages for thirty: its 21st, page 1,
@@ -2686,6 +2807,7 @@ fn a_scrollbar_verdict_says_whether_it_settled() {
 /// Arp's click the log says how many the strip's dots show, read off its pixels with no text read;
 /// the name read once after the Select — no watch — is posted, the page's heading and its loaded row
 /// the new preset's, and nothing is said of it: not where the page comes back, nor where it does not.
+/// The ring's shape is forgotten, as after a Load: the name read is another than the one before.
 #[test]
 fn a_select_on_an_avenger_that_loads_posts_the_name_read_after_it_and_says_nothing() {
     run_mac(&scenario(r##"
@@ -2705,9 +2827,14 @@ fn a_select_on_an_avenger_that_loads_posts_the_name_read_after_it_and_says_nothi
         T.ok(st.preset == "X17 Arp Line 01" and st.expansion == "Synthwave" and st.loaded_expansion_preset_index == 0
           and T.err() == "", tostring(st.preset) .. " " .. tostring(st.loaded_expansion_preset_index) .. " '" .. T.err() .. "'")
         T.ok(T.count("'Selecting a preset': the preset's name reads X17 Arp Line 01 after it (posted, not said)") == 1, T.dump())
+        -- Another name than the one before: it loaded, and the ring keeps none of its shape (B4 keeps
+        -- the tab only across trips that load nothing).
+        T.ok(T.count("[avenger] [browser] 'Selecting a preset': another name than the one before it — the ring's shape is "
+          .. "forgotten, as after a Load") == 1, T.dump())
         T.ok(T.readsOf("vps-avenger name") == watches and T.readNames(reads)["the name"] == 1, "one read, no watch")
         T.ok(#S.speech == spoken + 1 and T.lastSaid() == "Looking for X17 Arp Line 02 in Arp by its place.",
           "nothing of the name: " .. T.said(spoken + 1))
+        T.ok(T.lastPost("restoreFocus").describedBy == nil, "the name read after a Select describes no focus")
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
     // The same Select whose page does not come back, the show declined and the page hidden again over

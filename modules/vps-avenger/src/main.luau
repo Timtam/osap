@@ -25,10 +25,11 @@
 --                      chosen, and what the zoom field then reads is what is said
 --
 -- and after it the oscillator strip and the macros (ring.luau): the tab selected, its Mute and
--- Solo, Add oscillator, the selected oscillator's knobs reset, the macro tab, its knobs reset and
--- its buttons — and on the Drums tab its pattern, mode and lock, the slot selected and its Mute and
--- Solo, and the central tab, with DRUM SQ's patterns once DRUM SQ reads as the central tab — each
--- saying what was read, and clicked as the page's trips click them (act.luau)
+-- Solo, Add oscillator, the selected oscillator's knobs reset (on an OSC tab), the macro tab, its
+-- knobs reset and its buttons — and on the Drums tab its pattern, mode and lock, the drumkit's Back
+-- and Next, the slot selected and its Mute and Solo, and the central tab, with DRUM SQ's patterns
+-- once DRUM SQ reads as the central tab — each saying what was read, and clicked as the page's
+-- trips click them (act.luau)
 --
 -- at every zoom from 50 to 200 %, in every DAW daw-hosts has an entry for. Turning knobs from the
 -- ring and the browser are later stages (TODO.md, "VPS Avenger"); the sample editor is the page's
@@ -41,8 +42,8 @@
 -- Avenger made with this file's own clicks, reads and choices (actions.luau), the renames and
 -- Browse Presets hand-overs of the keyboard to Avenger (handover.luau), and the knobs turned with
 -- a press held through a hand-over of the keys (amount.luau); the page's other actions come in
--- later stages, and say so until then. While the page is hidden, DRUM SQ's watcher says the pattern
--- AUTO FOLLOW moves to (watch.luau).
+-- later stages, and say so until then. While the plug-in is in front, DRUM SQ's watcher says the
+-- pattern AUTO FOLLOW moves to (watch.luau).
 --
 -- Coordinates are written as the project wrote them, at 50 % from Avenger's corner; the overlay
 -- scales them by the zoom READ off Avenger's zoom field (header.luau), and puts Avenger's corner
@@ -286,9 +287,12 @@ end
 --
 -- NAME_WITHIN bounds the wait, it does not decide anything: the project measured Avenger's redraw
 -- at about 150 ms, up to 500, and a read on a Mac adds up to a quarter of a second. A name that
--- has not changed by then is said as it is, "unchanged" — ◀ at the first preset, or a click the
--- DAW swallowed (Logic takes the first click after activation for itself, by the project's
--- account: unmeasured, TODO.md).
+-- has not changed by then is said as it is, "<name>, still in VPS Avenger" — ◀ at the first preset,
+-- a click the DAW swallowed (Logic takes the first click after activation for itself, by the
+-- project's account: unmeasured, TODO.md), or a step from a file just saved, which Avenger did not
+-- take in the developer's Mac test of 2026-11-11 (the words only what was read, never that the
+-- module refused or that Avenger "did not step": the maintainer's decision of 2026-11-13, A13). The
+-- same name in another case is no change (presets.luau, DB.sameName: the same decisions' A7).
 local NAME_WITHIN = 2000
 
 -- `pending`: the press whose watch is still out, or nil once it has ended (or the overlay has
@@ -525,14 +529,15 @@ end
 
 -- What the watch's bound leaves of reading `now`, read `n` times in a row, after `before`: nil for
 -- a name that changed and never settled — said as not read, not as the preset — and for the loading
--- bar still shown, and `now` otherwise.
+-- bar still shown, and `now` otherwise (the name before, read again in another case, too:
+-- DB.sameName).
 local function keptAtBound(label, now, before, n)
   if now == LOADING then
     host.log.info(string.format("[avenger] '%s': VPS Avenger still shows its loading bar at the bound — no name taken",
       label))
     return nil
   end
-  if now == nil or now == before or settledName(now, n) then return now end
+  if now == nil or DB.sameName(now, before) or settledName(now, n) then return now end
   host.log.info(string.format("[avenger] '%s': '%s' was read once and is no catalog name — not taken", label, now))
   return nil
 end
@@ -605,7 +610,9 @@ local function presetStep(ov, label, at, dir)
       o:watch({
         read = function(w) return nameAfter(w, gen) end,
         was = was,
-        done = function(now, before, n) return before ~= nil and now ~= before and settledName(now, n) end,
+        done = function(now, before, n)
+          return before ~= nil and not DB.sameName(now, before) and settledName(now, n)
+        end,
         within = NAME_WITHIN,
         onDone = function(now)
           settled(gen)
@@ -619,13 +626,14 @@ local function presetStep(ov, label, at, dir)
           -- keep a watch open longer.
           if gen ~= names.gen then return end
           now = keptAtBound(label, now, before, n)
-          local said = decided(step, gen, now, now ~= nil and now == before)
+          local same = now ~= nil and DB.sameName(now, before)
+          local said = decided(step, gen, now, same)
           if said then
             host.speech.output(said, { interrupt = true })
           elseif now == nil then
             host.speech.output("the preset name cannot be read now", { interrupt = true })
-          elseif now == before then
-            host.speech.output(now .. ", unchanged", { interrupt = true })
+          elseif same then
+            host.speech.output(now .. ", still in VPS Avenger", { interrupt = true })
           else
             host.speech.output(now, { interrupt = true })
           end
@@ -636,17 +644,19 @@ local function presetStep(ov, label, at, dir)
 end
 
 -- For a trip of the page's (actions.luau): the name after a click of the module's own, watched as
--- a step's is — read again and again until it differs from `was` and has settled, up to
--- NAME_WITHIN — and `onEnd(now, before, changed)` once, with the last name read (nil: none, or one
--- that never settled). The watch ends unreported where the overlay leaves (O:watch); the trip's own
--- ends cover that. `label` names the action in the log.
+-- a step's is — read again and again until it differs from `was`, case ignored (DB.sameName), and
+-- has settled, up to NAME_WITHIN — and `onEnd(now, before, changed)` once, with the last name read
+-- (nil: none, or one that never settled). The watch ends unreported where the overlay leaves
+-- (O:watch); the trip's own ends cover that. `label` names the action in the log.
 local function watchName(o, was, onEnd, label)
   names.gen += 1
   local gen = names.gen
   o:watch({
     read = function(w) return nameAfter(w, gen) end,
     was = was,
-    done = function(now, before, n) return before ~= nil and now ~= before and settledName(now, n) end,
+    done = function(now, before, n)
+      return before ~= nil and not DB.sameName(now, before) and settledName(now, n)
+    end,
     within = NAME_WITHIN,
     onDone = function(now, before) onEnd(now, before, true) end,
     onGiveUp = function(now, before, n) onEnd(keptAtBound(label or "the page", now, before, n), before, false) end,
@@ -757,8 +767,9 @@ end
 
 -- What each item leaves on screen, for the preset database (presets.luau, DB.forget): after Load
 -- and Save as, most likely the user's own file, whose name is not looked for in the catalog by
--- similarity (the project's tool skips its snap there too); after Initialize, Avenger's blank
--- preset.
+-- similarity (the project's tool skips its snap there too) — set at the item's click, and kept
+-- only where the name read after the dialog is another than the one before it (DB.afterFileDialog,
+-- the maintainer's decision of 2026-11-13, B5); after Initialize, Avenger's blank preset.
 local OWN_NAME = { ["Load preset"] = true, ["Save preset as"] = true, ["Initialize preset"] = false }
 
 -- Initialize: chosen in the popup seen (above), and its warning box looked for once the choice
@@ -827,10 +838,21 @@ end
 -- before and after the click) — saw nothing change in its region, and gave every one of ten such
 -- presses up after 8 s, the keys held for the plug-in meanwhile (mt-verified, finding 1). The
 -- original never asks; its 0.18 s is its "one frame" of Avenger's render, "the same beat we use for
--- the zoom dropdown". Initialize stays on O:chooseMenuItem (above), and every other popup of the
--- module is chosen once a menu test sees it. The same test's pictures settled the points: MENU's
--- popup at 80 % puts Load's row at y 43 to 61 and Save as's at 81 to 99 below Avenger's corner, and
--- the project's points land at 51 and 88 in them (geometry.luau).
+-- the zoom dropdown". The same test's pictures settled the points: MENU's popup at 80 % puts Load's
+-- row at y 43 to 61 and Save as's at 81 to 99 below Avenger's corner, and the project's points land
+-- at 51 and 88 in them (geometry.luau).
+--
+-- THE EXCEPTION WIDENED (the maintainer's decision of 2026-11-13, B1 (a), after the developer's Mac
+-- test of 2026-11-11, where he asked that DRUM SQ's menus be chosen with no recognition his tool does
+-- not have): DRUM SQ's PATTERN MENU, SEQUENCE MENU and SPEED go the same way, through the same
+-- function (pickAtPoint) — their opener clicked once (the right button for the two menus, the left
+-- for SPEED's field), then the original's 0.08 s for exactly these three (its clicker's
+-- time.sleep(0.08)) from that click made, the item ONCE at the project's row, no menu test
+-- (src/actions/drumsq.luau, src/act.luau). That test's drawn test saw the pattern menu's popup and
+-- rejected it as not filled, and nothing was chosen. Exactly these: MENU's two items and DRUM SQ's
+-- three menus. Initialize stays on O:chooseMenuItem (above), and every other popup of the module —
+-- the OSC tabs', the macros', a drum slot's, the zoom list, the redo list — is chosen once a menu
+-- test sees it.
 --
 -- THE CLICK'S CHECKS are a click of the module's own (pointAt): MENU's as any; the item's inside
 -- the plug-in, and with host.window.ownsPoint asked about it — the plug-in's window drawn there.
@@ -855,8 +877,9 @@ end
 -- not (on the tick after the call for one made at it), so the delay is armed there.
 local MENU_OPEN_DELAY = 180
 
--- The label whose item is still to be clicked, or nil: a press meanwhile sends nothing.
-local fileOut = nil
+-- The label whose item is still to be clicked, or nil: a press meanwhile — of MENU's two items or
+-- of DRUM SQ's three menus — sends nothing.
+local itemOut = nil
 
 -- The process of the plug-in's window for overlay `o`, as the runtime's newWindow finds it: its
 -- origin's, or the window in front's.
@@ -879,9 +902,9 @@ local function listing(pid)
 end
 
 -- Whether the item `label` is clicked at screen point (x, y) on overlay `o` (THE CLICK'S CHECKS):
--- true, or false and what was said (or would have been, `quiet`). `before`: the listing at MENU's
--- click.
-local function itemClickable(o, label, x, y, pid, before, quiet)
+-- true, or false and what was said (or would have been, `quiet`). `before`: the listing at the
+-- opener's click; `opener` its words ("MENU").
+local function itemClickable(o, label, x, y, pid, before, quiet, opener)
   local function refuse(said)
     if not quiet then host.speech.output(said, { interrupt = true }) end
     return false, said
@@ -911,33 +934,37 @@ local function itemClickable(o, label, x, y, pid, before, quiet)
     local okP, drawn = pcall(host.window.ownsPoint, popup.id, x, y, { listed = true })
     if okP and drawn ~= false then
       host.log.info(string.format("[avenger] '%s': at its item (%d,%d) another window is drawn — window %s of the "
-        .. "plug-in's process, %dx%d at %d,%d, listed since MENU's click, is taken for MENU's popup as a window of "
+        .. "plug-in's process, %dx%d at %d,%d, listed since %s's click, is taken for %s's popup as a window of "
         .. "its own (ownsPoint %s) — clicking it", label, x, y, tostring(popup.id), popup.w, popup.h, popup.x, popup.y,
-        okP and tostring(drawn) or "raised"))
+        opener, opener, okP and tostring(drawn) or "raised"))
       return true
     end
   end
   host.log.info(string.format("[avenger] '%s': at its item (%d,%d) another window is drawn, %s — not clicking", label,
-    x, y, popup and string.format("over window %s, which came with MENU's click", tostring(popup.id))
-      or "and no window of the plug-in's process came with MENU's click"))
+    x, y, popup and string.format("over window %s, which came with %s's click", tostring(popup.id), opener)
+      or string.format("and no window of the plug-in's process came with %s's click", opener)))
   return refuse("something else is covering " .. label .. ", or its window is gone")
 end
 
--- MENU, then `label`'s item at table point `item`, on overlay `o` (above): true once MENU's click
--- is handed to the host, and `done(o, true)` — as a handler, MENU_OPEN_DELAY after MENU's click was
--- made — once the item is clicked; or `done(o, false, said)` where it was not: `said` what was said
--- (or would have been, `quiet`) — MENU's click not made after all, the item refused, or the overlay
--- no longer where the press was — and nil where `here()` said no, whose trip says the rest. False
--- and what was said where the host refused MENU's click at the call, or nil where nothing is said
--- (a press while an item is still to come). `here()`: whether to go on at the item — a trip's
--- trip:inFront(); by default the overlay in front on the window MENU was clicked in.
-local function pickFileItem(o, label, item, quiet, here, done)
-  if fileOut then
+-- An opener, then `label`'s item at table point `item`, on overlay `o` (above): `opener` = { at =
+-- its table point, name = its words ("MENU"), button = "right" or "left" (nil: the left, unnamed in
+-- the log), decided = the date of the maintainer's decision it is clicked by }; `delay` the ms from
+-- the opener's click made to the item's. True once the opener's click is handed to the host, and
+-- `done(o, true)` — as a handler, `delay` after the opener's click was made — once the item is
+-- clicked; or `done(o, false, said)` where it was not: `said` what was said (or would have been,
+-- `quiet`) — the opener's click not made after all, the item refused, or the overlay no longer where
+-- the press was — and nil where `here()` said no, whose trip says the rest. False and what was said
+-- where the host refused the opener's click at the call, or nil where nothing is said (a press while
+-- an item is still to come). `here()`: whether to go on at the item — a trip's trip:inFront(); by
+-- default the overlay in front on the window the opener was clicked in.
+local function pickAtPoint(o, label, opener, item, delay, quiet, here, done)
+  if itemOut then
     host.log.info(string.format("[avenger] '%s': %s's item is still to be clicked — this press is not sent", label,
-      fileOut))
+      itemOut))
     return false, nil
   end
-  local mx, my = pointOf(o, label, G.MENU, quiet)
+  local name = opener.name
+  local mx, my = pointOf(o, label, opener.at, quiet)
   if not mx then return false, my end
   local ix, iy = o:toScreen(item[1], item[2])
   if not ix then
@@ -953,9 +980,9 @@ local function pickFileItem(o, label, item, quiet, here, done)
     if not quiet then host.speech.output(said, { interrupt = true }) end
     return said
   end
-  -- The item, MENU_OPEN_DELAY after MENU's click was made.
+  -- The item, `delay` after the opener's click was made.
   local function itemNow()
-    fileOut = nil
+    itemOut = nil
     local fine
     if here then
       fine = here()
@@ -964,7 +991,7 @@ local function pickFileItem(o, label, item, quiet, here, done)
     end
     if not fine then
       host.log.info(string.format("[avenger] '%s': its item is not clicked — the overlay is no longer in front on the "
-        .. "window MENU was clicked in", label))
+        .. "window %s was clicked in", label, name))
       -- A trip's own check has ended its trip, whose give-up says why; the ring says it here,
       -- queued: the user is in another window by now, whose own words it does not cut off.
       if here then return done(o, false, nil) end
@@ -972,33 +999,42 @@ local function pickFileItem(o, label, item, quiet, here, done)
       if not quiet then host.speech.output(said, { interrupt = false }) end
       return done(o, false, said)
     end
-    local ok, said = itemClickable(o, label, ix, iy, pid, before, quiet)
+    local ok, said = itemClickable(o, label, ix, iy, pid, before, quiet, name)
     if not ok then return done(o, false, said) end
     host.input.click(ix, iy)
     done(o, true)
   end
-  host.log.info(string.format("[avenger] '%s': clicking MENU (%d,%d), and %d ms after that click is made its item at "
-    .. "(%d,%d), the project's (%g,%g) — the original's way, no menu test (the maintainer's decision of 2026-10-31)",
-    label, mx, my, MENU_OPEN_DELAY, ix, iy, item[1], item[2]))
+  host.log.info(string.format("[avenger] '%s': clicking %s (%d,%d)%s, and %d ms after that click is made its item at "
+    .. "(%d,%d), the project's (%g,%g) — the original's way, no menu test (the maintainer's decision of %s)",
+    label, name, mx, my, opener.button and (" with the " .. opener.button .. " button") or "", delay, ix, iy, item[1],
+    item[2], opener.decided))
   local refused = false
-  local okCall, err = host.input.click(mx, my, nil, function(made, why)
+  local okCall, err = host.input.click(mx, my, opener.button and { button = opener.button } or nil, function(made, why)
     -- Refused at the call: answered there, below.
     if refused then return end
     if not made then
-      fileOut = nil
-      host.log.info(string.format("[avenger] '%s': MENU's click was not made — %s; its item is not clicked", label,
+      itemOut = nil
+      host.log.info(string.format("[avenger] '%s': %s's click was not made — %s; its item is not clicked", label, name,
         tostring(why)))
       return done(o, false, say(label .. " was not clicked: " .. tostring(why)))
     end
-    host.timer.after(MENU_OPEN_DELAY, itemNow)
+    host.timer.after(delay, itemNow)
   end)
   if okCall == false then
     refused = true
-    host.log.info(string.format("[avenger] '%s': MENU's click was refused — %s; nothing clicked", label, tostring(err)))
+    host.log.info(string.format("[avenger] '%s': %s's click was refused — %s; nothing clicked", label, name,
+      tostring(err)))
     return false, say(label .. " was not clicked: " .. tostring(err))
   end
-  fileOut = label
+  itemOut = label
   return true
+end
+
+-- MENU, then `label`'s item at table point `item` (Load or Save as), MENU_OPEN_DELAY after MENU's
+-- click was made: pickAtPoint's answers.
+local function pickFileItem(o, label, item, quiet, here, done)
+  return pickAtPoint(o, label, { at = G.MENU, name = "MENU", decided = "2026-10-31" }, item, MENU_OPEN_DELAY, quiet,
+    here, done)
 end
 
 -- After Load and Save as, the name (the second Mac test's finding 18: the ring said nothing of the
@@ -1010,20 +1046,24 @@ end
 -- that did not change by the watch's bound — the dialog cancelled — "Load preset: <name>,
 -- unchanged" (mt-verified, finding 8: a cancelled Load was said as if it had loaded); or that it
 -- cannot be read. No dialog within the runtime's bound: the name all the same, with that said. A
--- wait the runtime refuses says nothing more than the press did.
-local function nameAfterDialog(w, label, was)
+-- wait the runtime refuses says nothing more than the press did. `ownWas`: SNAPPING's rule before
+-- the item's click (DB.forget's answer), back unless the name read after the dialog is another
+-- (DB.afterFileDialog) — and where none is read: the overlay not in front, or the wait refused.
+local function nameAfterDialog(w, label, was, ownWas)
   local ok, err = w:afterDialog(function(o, seen)
     if not o.active then
+      DB.afterFileDialog(label, was, nil, ownWas)
       host.log.info(string.format("[avenger] '%s': %s, and the overlay is not in front — the name is not read", label,
         seen and "back after the dialog" or "no file dialog came"))
       return
     end
     watchName(o, was, function(now, before, changed)
+      DB.afterFileDialog(label, was, now, ownWas)
       local said
       if now == nil then
         said = label .. ": the preset name cannot be read now"
       else
-        local same = not changed and before ~= nil and now == before
+        local same = not changed and DB.sameName(now, before)
         said = label .. ": " .. now .. (same and ", unchanged" or "") .. (seen and "" or " — no file dialog was seen")
       end
       host.log.info(string.format("[avenger] '%s': the name after the dialog — %s", label, said))
@@ -1031,6 +1071,7 @@ local function nameAfterDialog(w, label, was)
     end, label)
   end)
   if not ok then
+    DB.afterFileDialog(label, was, nil, ownWas)
     host.log.info(string.format("[avenger] '%s': the name is not watched after the dialog — %s", label, tostring(err)))
   end
 end
@@ -1049,9 +1090,9 @@ local function fileEntry(ov, label, item)
       local was = names.last
       local clicked = pickFileItem(o, label, item, false, nil, function(w, ok)
         if not ok then return end
-        DB.forget(label .. " chosen", OWN_NAME[label])
+        local ownWas = DB.forget(label .. " chosen", OWN_NAME[label])
         unseen()
-        nameAfterDialog(w, label, was)
+        nameAfterDialog(w, label, was, ownWas)
       end)
       if clicked then
         H.popup(origin)
@@ -1271,6 +1312,7 @@ Page.start({
     settledName = nameSettles,
     menuItemAt = menuItemAt,
     pickFileItem = pickFileItem,
+    pickAtPoint = pickAtPoint,
     zoomEntry = zoomEntry,
     closeLeftOpen = closeLeftOpen,
     doubleAt = doubleAt,

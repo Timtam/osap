@@ -142,24 +142,42 @@ function R.withoutBullet(text)
   return t, nil
 end
 
+-- `text` (tidied) without such a word AFTER it, and the word dropped, or nil where there was none: a
+-- preset's name only (R.presetName). The Windows session of 2026-11-10 read 'AR forsaken o' for
+-- Hiphop 3's AR Forsaken twice, and the name was not placed (t11-verified, H5); what draws the 'o'
+-- is not known. None of the catalog's 18,446 preset names, nor an OSC tab's or a macro's name of
+-- it, ends in one of these after a space, so only a user's own name "… o" loses it, as R6 has it for
+-- the word before (the maintainer's decision of 2026-11-13, A11).
+function R.withoutTrailingBullet(text)
+  local t = R.tidy(text)
+  local rest, last = string.match(t, "^(.+) (%S+)$")
+  if last and LONE_BULLETS[last] then return rest, last end
+  return t, nil
+end
+
 -- The texts R.presetName has dropped a bullet word from, so that the log says it once per text:
 -- one line a reading would be one line every tenth of a second while a watch is out. At most 64.
 local bulletsSaid, bulletsCount = {}, 0
 
 -- `text` as a preset's name: "Init Preset" for a reading of it (R.isInitPreset), and whether it
--- was taken so; any other text as it is — without a lone bullet word before it (R.withoutBullet),
--- the log saying so once per text, so that the next session's log says whether the factor's
--- correction made it unnecessary.
+-- was taken so; any other text as it is — without a lone bullet word before it (R.withoutBullet) or
+-- after it (R.withoutTrailingBullet), the log saying so once per text, so that the next session's
+-- log says whether the factor's correction made it unnecessary.
 function R.presetName(text)
   if R.isInitPreset(text) then return R.INIT_PRESET, true end
   local name, dropped = R.withoutBullet(text)
-  if not dropped then return text, false end
+  local trailing
+  name, trailing = R.withoutTrailingBullet(name)
+  if not (dropped or trailing) then return text, false end
   local t = tostring(text)
   if not bulletsSaid[t] then
     if bulletsCount >= 64 then bulletsSaid, bulletsCount = {}, 0 end
     bulletsSaid[t], bulletsCount = true, bulletsCount + 1
-    host.log.info(string.format("[avenger] the name read '%s' begins with a lone '%s' — taken as '%s'", R.forLog(t),
-      dropped, name))
+    local how = {}
+    if dropped then how[#how + 1] = string.format("begins with a lone '%s'", dropped) end
+    if trailing then how[#how + 1] = string.format("ends in a lone '%s'", trailing) end
+    host.log.info(string.format("[avenger] the name read '%s' %s — taken as '%s'", R.forLog(t),
+      table.concat(how, " and "), name))
   end
   if R.isInitPreset(name) then return R.INIT_PRESET, true end
   return name, false

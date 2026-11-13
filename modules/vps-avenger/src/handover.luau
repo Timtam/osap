@@ -334,7 +334,9 @@ function Hv.renamePreset(o, trip, forget)
   })
 end
 
--- The shared flow on OSC tab `i` of `n`, `before` the strip as last read before the double-click.
+-- The shared flow on OSC tab `i` of `n`, `before` the strip as last read before the double-click:
+-- the editor looked for over the tab's span, the name read back in its name region, past the dot
+-- and below the tab's rule (src/tables/strip.luau, T.nameSpan).
 local function renameTab(o, trip, i, n, pl, label, before)
   local span = T.tabSpan(i, n, T.NAME_TOP, T.NAME_BOTTOM)
   Hv.rename(o, trip, {
@@ -347,7 +349,7 @@ local function renameTab(o, trip, i, n, pl, label, before)
       local facts = info.key ~= "Escape" and { oscEdited = { preset = preset } } or nil
       if not now then return { part = before, facts = facts, error = Hv.NOT_READ } end
       local va, keys = Open.part(now, "strip", { pl = pl2, preset = preset })
-      local name = textIn(pl2, now, span)
+      local name = textIn(pl2, now, T.nameSpan(i, n))
       log("'osc %d': %s — %s", i, tostring(info.key), name and ("read '" .. name .. "'") or "nothing read")
       local part = { keys = keys, values = va }
       if not name then return { part = part, facts = facts, error = Hv.NOT_READ } end

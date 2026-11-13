@@ -5,7 +5,8 @@
 -- DRUM SQ whatever the central tab showed — over the sample editor's tabs and envelope — and
 -- answered most of them with nothing read. Here nothing is clicked unless the read before shows
 -- DRUM SQ as the central tab, with any tab of the strip selected (the page shows DRUM SQ whatever the
--- strip shows), and every answer is what was read after:
+-- strip shows), and every answer is what was read after — but the three menus', said as clicked, as
+-- the tool chooses them (below):
 --
 --   central_drum_sq_pattern_player, central_drum_sq_auto_follow   PATTERN CHAIN, AUTO FOLLOW;
 --                         read after
@@ -13,12 +14,12 @@
 --                         wrote it)
 --   toggle_central_drum_sq_pattern {pattern}   B, C or D with the right button; its state read after
 --   central_drum_sq_pattern_menu_item {item}   PATTERN MENU with the right button, its item at the
---                         tool's row: a COPY changes nothing Avenger shows, and is kept as a fact of
---                         the session, which the page's PASTE follows (state.luau, `sqCopied`) — the
---                         tool's page set it at the click, before anything was chosen; PASTE and CLEAR
---                         answered by the change wait on the steps, which nothing reads
---   central_drum_sq_speed {item}   SPEED, a menu opened with the LEFT button on its field, the field
---                         read before and after as text
+--                         tool's row, said as clicked; a COPY is kept as a fact of the session, which
+--                         the page's PASTE follows (state.luau, `sqCopied`), as the tool's page set it
+--                         at the click
+--   central_drum_sq_speed {item}   SPEED, a menu opened with the LEFT button on its field, its item
+--                         said as clicked — nothing read, as the tool reads nothing and neither page
+--                         shows a speed
 --   central_drum_sq_sequence_menu_item {item}   SEQUENCE MENU with the right button; its item opens
 --                         a file dialog, waited for, and DRUM SQ read once more after it
 --   central_drum_sq_length {steps}   LENGTH double-clicked, which sets 64, then dragged from there
@@ -29,6 +30,16 @@
 --
 -- VEL AMOUNT and SHUFFLE turned (central_drum_sq_control) are a press held through a hand-over of the
 -- keys (src/amount.luau, Am.drumSq), which refuses as these do (Sq.refusal).
+--
+-- THE THREE MENUS LIKE THE ORIGINAL (the maintainer's decision of 2026-11-13, B1 (a), widening D1's
+-- documented exception to the rule against timers to exactly these three): the opener clicked once,
+-- then, OPEN_DELAY after that click is made, the item clicked ONCE at the tool's row — no menu test,
+-- no change wait, nothing closed or tried again (src/act.luau's `likeOriginal`, main.luau's
+-- pickAtPoint, as MENU's Load and Save as). The developer's Mac test of 2026-11-11: the drawn test
+-- saw the pattern menu's popup and rejected it as not filled, so nothing was chosen, and he asked
+-- that DRUM SQ's menus have no recognition his tool does not have. The risk is the tool's own: an
+-- item clicked before the popup is drawn lands on what lies under it — the step grid, for the
+-- pattern menu.
 
 local H = host.include("src/header.luau")
 local P = host.include("src/read/picture.luau")
@@ -43,11 +54,15 @@ local Sq = {}
 
 local E = nil -- what actions.luau hands over (Sq.start)
 
-local box, verdict, told, itemKey = Drums.box, Drums.verdict, Drums.told, Drums.itemKey
-local one = Sa.one
+local box, told, itemKey = Drums.box, Drums.told, Drums.itemKey
 
 -- How long LENGTH's change is looked for after the double-click and after the drag: as Act.run's.
 local CHANGE_WITHIN = 2000
+
+-- The ms from a menu's opener click made to its item's click: the tool's time.sleep(0.08) before
+-- the item of exactly these three menus (its clicker, the pattern menu's, the sequence menu's and
+-- SPEED's). A timer deciding that the popup is drawn: the documented exception (above).
+local OPEN_DELAY = 80
 
 -- Why nothing is clicked unless DRUM SQ reads as the central tab, and where the focus goes then.
 function Sq.refusal(vb)
@@ -163,21 +178,19 @@ function Sq.central_drum_sq_pattern_menu_item(args, label)
   return {
     label = label,
     part = "drumsq",
-    -- A COPY changes nothing Avenger shows: the menu taking it is all there is to read. PASTE is not
-    -- refused without one — Avenger's own menu decides, and an item it does not take is "untaken".
+    -- PASTE is not refused without a COPY: Avenger's own menu decides. Nothing is read after the
+    -- item — nothing reads a step, and the popup itself lies over the steps, so a change wait from
+    -- the picture before the right click would take a popup still open for a pattern redrawn.
     decide = onDrumSq({ at = C.SQ_PATTERN_MENU, button = "right", menu = {
-      item = { C.SQ_PATTERN_MENU_X, C.SQ_PATTERN_MENU_Y[item] }, retries = 3, read = not copy } }),
-    watch = function() return { C.SQ_STEPS } end,
-    -- No `same`: nothing reads a step, so the change wait's verdict on the steps is the answer.
-    answer = function(vb, _, how)
+      item = { C.SQ_PATTERN_MENU_X, C.SQ_PATTERN_MENU_Y[item] }, likeOriginal = OPEN_DELAY,
+      opener = "PATTERN MENU" } }),
+    answer = function(vb)
       if copy then
         local d = sq(vb)
-        return { facts = { sqCopied = { pattern = d and d.selected, part = copy } }, said = words .. " chosen",
+        return { facts = { sqCopied = { pattern = d and d.selected, part = copy } }, said = words .. " clicked",
           focus = focus }
       end
-      if how == "changed" then return { said = words .. " chosen; VPS Avenger redrew the pattern", focus = focus } end
-      if how == "unchanged" then return { note = words .. " chosen; nothing VPS Avenger shows changed" } end
-      return { error = words .. " chosen; DRUM SQ cannot be read now" }
+      return { said = words .. " clicked", focus = focus }
     end,
   }
 end
@@ -189,13 +202,12 @@ function Sq.central_drum_sq_speed(args, label)
   return {
     label = label,
     part = "drumsq",
-    fields = { "sq_speed" },
+    -- Its field is not read, before or after: the tool reads nothing, and neither page shows a speed
+    -- (the developer's Mac test of 2026-11-11: no recognition his tool does not have).
     decide = onDrumSq({ at = C.SQ_SPEED, menu = { button = "left", item = { C.SQ_SPEED_MENU_X, C.SQ_SPEED_MENU_Y[item] },
-      retries = 3 } }),
-    watch = function() return { C.valueRect("sq_speed") } end,
-    same = function(vb, va) return verdict({ one(vb.sqSpeed, va.sqSpeed) }) end,
-    answer = function(_, va, how)
-      return Sa.menuAnswer("SPEED", words, item, va and va.sqSpeed, how, "central-drum-sq-speed")
+      likeOriginal = OPEN_DELAY, opener = "SPEED" } }),
+    answer = function()
+      return { said = "SPEED " .. words[item] .. " clicked", focus = "central-drum-sq-speed" }
     end,
   }
 end
@@ -213,7 +225,8 @@ function Sq.central_drum_sq_sequence_menu_item(args, label)
     -- Each item opens a file dialog, the user's: waited for, and DRUM SQ read once more after it —
     -- IMPORT MIDI may change the patterns.
     decide = onDrumSq({ at = C.SQ_SEQUENCE_MENU, button = "right", menu = {
-      item = { C.SQ_SEQUENCE_MENU_X, C.SQ_SEQUENCE_MENU_Y[item] }, retries = 3, dialog = "read" } }),
+      item = { C.SQ_SEQUENCE_MENU_X, C.SQ_SEQUENCE_MENU_Y[item] }, likeOriginal = OPEN_DELAY,
+      opener = "SEQUENCE MENU", dialog = "read" } }),
     answer = function(_, _, how)
       if how == "chosen" then return { said = words .. " chosen", focus = "central-drum-sq-sequence-menu" } end
       return { note = "no file dialog was seen" }

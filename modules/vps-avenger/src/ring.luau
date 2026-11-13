@@ -25,18 +25,29 @@
 --     Drum pattern        on or off as read; Return clicks it
 --     Drum mode           a stepper over DRUMKIT and SEQUENCE: the mode read
 --     Drum lock           locked or unlocked as read; Return clicks LOCK
+--     Back, Next          the drumkit's Back and Next, the developer's panel's words and place
+--                         (its pages.py), saying what they step by the mode and the lock read —
+--                         "drumkit", "sequence" in SEQUENCE mode without the lock, "drumkit and its
+--                         sequence" with it; Return sends ONE click, said as sent ("Next drumkit
+--                         sent"), as the page's (src/actions/drums.luau, kitStep) — no text read
+--                         (the developer's Mac test of 2026-11-11: 23 s looked for between Drum lock
+--                         and Drum slot)
 --     Drum slot           a stepper over the twelve slots: the slot read as selected, by its
 --                         role in the kit — the twelve fixed names Avenger draws abbreviated, never
 --                         read (read/drums.luau, THE NAMES)
 --     Slot mute, Slot solo   the selected slot's, on or off as read; Return clicks it
 --     Central tab         a stepper over EDITOR, ARP, DRUM SQ and STEP SQ: the central tab read
 --     and in it DRUM SQ's group (the plan's slice 8, its other half), shown only once a read in this
---     stay reads DRUM SQ as the central tab, through the specs of src/actions/drumsq.luau — the
---     ring reads no text, so not LENGTH or SPEED:
+--     stay reads DRUM SQ as the central tab, through the specs of src/actions/drumsq.luau — not
+--     LENGTH or SPEED, which have no value read:
 --       Pattern chain, Auto follow   on or off as read; Return clicks it
 --       Pattern           a stepper over A and the patterns read on: the pattern read as selected
 --       Pattern B, Pattern C, Pattern D   on or off as read; Return turns it on or off
---   Level, Pan, Transpose, Fine tune, Random pitch   the selected oscillator's knobs as read; Return
+--   Level, Pan, Transpose, Fine tune, Random pitch   the selected oscillator's knobs as read — not
+--                         while the tab the ring's reads show is Drums or Trig, which have no
+--                         oscillator knobs: the developer's panel offers them on an OSC tab only, as
+--                         the page does (his Mac test of 2026-11-11: ten stops that could not act),
+--                         by the rule the Drums group is kept by, the other way round (shownTab); Return
 --                         turns the knob as the tool's knob button does and as the page's knobs are
 --                         turned (src/amount.luau, Am.hold): the knob pressed and held (the right
 --                         button for Pan and Random Pitch), the tool's sentence ("Please press Page Up
@@ -67,7 +78,11 @@
 -- read answered four presses with "cannot be counted now" and no new picture).
 -- Forgotten when the overlay leaves the front, where the preset may have changed with nothing read
 -- since (main.luau's `unseen`, ◀ and ▶), and at every trip of the page's, which acts on Avenger
--- while the ring is away. One action at a time: a press while one is out sends nothing and says so
+-- while the ring is away — but a trip that loads nothing keeps the tab the last decided read
+-- showed, and with it the ring's shape, claiming no value of it (the maintainer's decision of
+-- 2026-11-13, B4: the developer's Mac test of 2026-11-11 lost the Drums group, and his place in it,
+-- at every page trip); a trip that may load a preset forgets it too, as ◀ and ▶ do (actions.luau,
+-- `forget`). One action at a time: a press while one is out sends nothing and says so
 -- once, "<control>: still working on the last press", without cutting into speech — the second Mac
 -- test's three Oscillator presses dropped in silence; the one out says what it read. Everything the
 -- ring says is in the log too ("[avenger] [ring] said: …"), its refusals among it. A knob turned
@@ -80,12 +95,13 @@
 --
 -- The tabs' menus, the macro knobs' reset modes and the macro buttons' menus are the page's only
 -- (the plan's question Q5-2): a stepper over their items would have no value read to say. So are a
--- drum slot's menu for the same reason; the drumkit's Back and Next, which would have nothing short
--- to say after a step, the ring reading no names; and a slot's knobs, Browse and Edit Sample, a
--- trip's hand-overs and the sample editor's. So are DRUM SQ's pattern and sequence menus, SPEED and
--- LENGTH, whose values are text, and its knobs; and the whole sample editor, whose controls lie on
--- four tabs, its menus, fields and browser among them, where a stepper over its tabs would say a tab
--- and offer nothing on it.
+-- drum slot's menu for the same reason; a slot's knobs, Browse and Edit Sample, a trip's hand-overs
+-- and the sample editor's. So are DRUM SQ's pattern and sequence menus and SPEED, whose items are
+-- chosen with nothing read (src/actions/drumsq.luau), LENGTH, whose value is drawn nowhere, and its
+-- knobs; and the whole sample editor, whose controls lie on four tabs, its menus, fields and browser
+-- among them, where a stepper over its tabs would say a tab and offer nothing on it. The drumkit's
+-- Back and Next were left out until 0.18, "with nothing short to say after a step"; since 0.16 they
+-- say "Next drumkit sent", and they are in the Drums group.
 --
 -- The DRUM SQ watcher (src/watch.luau) reads this stay's values (Ring.values), waits while an action
 -- of the ring's is out (Ring.busy), and writes what it read into them (Ring.seen).
@@ -113,13 +129,17 @@ local R = nil -- main.luau's ring helpers (Ring.build)
 -- an action that ends after the cache was forgotten writes nothing into the new one. `centralAt`:
 -- when the central tab was last read into it (host.now). `off`: by part, what a part that lay off
 -- the screen at its last try says (read/open.luau, Open.offScreen). `tab`: the tab the last read
--- that decided one read as selected — the Drums group is kept by it while a later read decides
--- none, and claims nothing of it.
+-- that decided one read as selected — the Drums group and the oscillator's knobs are kept by it
+-- while a later read decides none (shownTab), and it claims nothing of them.
 local cache = { values = {}, parts = {}, seen = {}, gen = 0, off = {} }
 local pending = nil -- the gen of the action out, or nil
 
-function Ring.forget()
-  cache = { values = {}, parts = {}, seen = {}, gen = cache.gen + 1, off = {} }
+-- Everything read in this stay forgotten. `opts.keepShape`: all but `tab` — a trip of the page's
+-- that loads nothing (actions.luau, go) — so that the groups the ring shows stay, and each of their
+-- controls reads its part again at its next announcement or press, as after any forget.
+function Ring.forget(opts)
+  local tab = opts and opts.keepShape and cache.tab or nil
+  cache = { values = {}, parts = {}, seen = {}, gen = cache.gen + 1, off = {}, tab = tab }
   pending = nil
 end
 
@@ -189,18 +209,39 @@ local function merge(name, keys, values)
   end
 end
 
--- Whether the Drums group is shown: the strip read selected the Drums tab, or decided none and the
--- last read that decided one had Drums (cache.tab).
-local function drumsShown()
+-- The tab the ring's reads show selected: the strip's read now, else — while a later read decides
+-- none, or after a trip that loaded nothing — the last read that decided one (cache.tab); nil
+-- before any read in this stay.
+local function shownTab()
   local t = cache.values.selectedType
-  return t == "drums" or (t == nil and cache.tab == "drums")
+  if t ~= nil then return t end
+  return cache.tab
+end
+
+-- Whether the Drums group is shown: the tab shown is the Drums tab.
+local function drumsShown()
+  return shownTab() == "drums"
+end
+
+-- Whether the selected oscillator's knobs and their resets are shown: not while the tab shown is
+-- Drums or Trig, which have none; offered before anything decided a tab in this stay — their own
+-- read decides them, and an undecided read after an OSC tab keeps them, saying "selection not read
+-- now". Hidden only on a read that DECIDED a tab, as the Drums group is shown only on one: the two
+-- move together, so the ring never offers the Drums group and the knobs at once, a shape Avenger
+-- never has, and a covered read does not add ten stops and take them away again.
+local function oscKnobsShown()
+  local t = shownTab()
+  return t ~= "drums" and t ~= "trig"
 end
 
 -- What a Drums group's control says instead of its value where the strip does not read the Drums
--- tab selected now: the strip covered, or the selection not read; nil where it reads Drums.
+-- tab selected now: the strip covered, another tab read selected — the one announcement before the
+-- group leaves the ring, the read that decided it being that control's own (after a page trip that
+-- loaded nothing, B4) — or the selection not read; nil where it reads Drums.
 local function drumsUnread(v)
   if v.selectedType == "drums" then return nil end
   if v.stripCovered then return Strip.COVERED end
+  if v.selectedType ~= nil then return "the Drums tab is not selected now" end
   return "selection not read now"
 end
 
@@ -459,7 +500,9 @@ local function resetButton(ov, label, build, args)
 end
 
 -- A knob of the selected oscillator, its value as read; Return turns it (turn), and the reset after
--- it resets it.
+-- it resets it. Off an OSC tab it says why it has no value — the Drums or the Trig tab read
+-- selected, in the words a press of it is refused with (Am.oscRefusal), for the one announcement
+-- before it leaves the ring (oscKnobsShown); the selection not read, or covered.
 local function oscKnob(ov, label, key)
   local field = Osc.CONTROLS[key].field
   ov:addCustomButton({
@@ -469,7 +512,9 @@ local function oscKnob(ov, label, key)
       local v = ensure(o, "knobs")
       if not v then return unread("knobs") end
       if v.selectedType ~= "osc" then
-        return v.selectedType and "no oscillator selected" or "not read"
+        local why = v.selectedType and Am.oscRefusal(v)
+        if why then return why end
+        return v.stripCovered and Strip.COVERED or "selection not read now"
       end
       local a = v.osc and v.osc[field]
       if a == nil then return "not read" end
@@ -648,6 +693,28 @@ local function slotSwitch(ov, label, button)
   end, true)
 end
 
+-- What the drumkit's Back and Next step, by the mode and the lock read: the developer's panel's help
+-- ("Select the previous drumkit with its corresponding sequence", "… sequence", "… drumkit") and the
+-- page's names (ui/panel.js). The press's own answer comes from kitStep's read before its click
+-- (src/actions/drums.luau). A lock not read is said in either mode: with it on, the pair steps the
+-- drumkit and its sequence.
+local function kitStepWords(v)
+  if v.drumLock then return "drumkit and its sequence" end
+  local unlocked = v.drumLock == false
+  if v.drumMode == "sq" then return unlocked and "sequence" or "sequence, the lock not read" end
+  if v.drumMode == "drum" then return unlocked and "drumkit" or "drumkit, the lock not read" end
+  return "the drum mode not read"
+end
+
+-- The drumkit's Back or Next (`build`, Drums.previous_drumkit or Drums.next_drumkit): one click,
+-- said as sent; nothing clicked unless the strip reads the Drums tab selected now.
+local function kitStepButton(g, label, build)
+  drumButton(g, label, "strip", kitStepWords, function(v)
+    if v.selectedType ~= "drums" then return nil, nil, drumsUnread(v) end
+    return build, {}
+  end, true)
+end
+
 local function drumsGroup(ov)
   ov:group(drumsShown, function(g)
     drumButton(g, "Drum pattern", "strip", function(v)
@@ -663,6 +730,8 @@ local function drumsGroup(ov)
       if v.drumLock == nil then return "not read" end
       return v.drumLock and "locked" or "unlocked"
     end, function() return Drums.select_drum_mode, { mode = "lock" } end, true)
+    kitStepButton(g, "Back", Drums.previous_drumkit)
+    kitStepButton(g, "Next", Drums.next_drumkit)
     drumStepper(g, "Drum slot", "drums", #D.PART_LABELS, selectedSlot, function(v)
       local s = v.kitSelected
       if not s then return "not read" end
@@ -774,11 +843,14 @@ function Ring.build(ov, ring)
   switch(ov, "Solo")
   addOscillator(ov)
   drumsGroup(ov)
-  oscKnob(ov, "Level", "volume")
-  oscKnob(ov, "Pan", "pan")
-  oscKnob(ov, "Transpose", "transpose")
-  oscKnob(ov, "Fine tune", "fine_tune")
-  oscKnob(ov, "Random pitch", "random_pitch")
+  -- The knobs' resets join the group too: oscKnob adds them through the overlay it is handed.
+  ov:group(oscKnobsShown, function(g)
+    oscKnob(g, "Level", "volume")
+    oscKnob(g, "Pan", "pan")
+    oscKnob(g, "Transpose", "transpose")
+    oscKnob(g, "Fine tune", "fine_tune")
+    oscKnob(g, "Random pitch", "random_pitch")
+  end)
   macroTabStepper(ov)
   macroButtonOf(ov, "Add macro tab", Macros.add_macro_tab, {})
   macroButtonOf(ov, "Delete last macro tab", Macros.delete_macro_tab, {})

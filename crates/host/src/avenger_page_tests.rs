@@ -23,7 +23,8 @@
 //! of the open and of each read, which a loop over any box's pixels passes.
 //!
 //! And the header's actions (slice 4, `src/actions.luau`), each a trip from a scripted page message
-//! as the ring's scenarios play Avenger: ◀ and ▶ with the name watched and "unchanged" said — and
+//! as the ring's scenarios play Avenger: ◀ and ▶ with the name watched and "VPS Avenger still shows
+//! <name>" said where it stays — and
 //! on Init Preset, which Avenger steps no preset from, nothing sent and why said — Load
 //! with Escape in its file dialog, Save as, Initialize's Yes — its warning box read before YES is
 //! clicked where it was read, then everything read again — and No, which clicks nothing; UNDO, the
@@ -37,6 +38,55 @@
 //! aria-disabled, set from the state, and stay in the Tab order.
 
 use super::overlay_avenger_tests::{run, run_mac};
+
+/// The page's trips as the scenarios below make them, on Avenger at 80 % in REAPER's floating window
+/// (`W`): `T.trip(W, action, before, after)` — the name reading `before` as the trip reads it before
+/// its click, then `after` (nil: nothing) as the watch reads it — and `T.fileItem(W, action, after)`,
+/// Load or Save as with its dialog come and gone, `after` the name read once Avenger is back. Each
+/// gives back the page's order of things from the trip's start. `T.keyAgain(W, words)`: back in
+/// Avenger with the page key, then the key again with the page's reads reading `words`.
+const TRIPS: &str = r##"
+local S = T.S
+function T.trip(W, action, before, after)
+  T.event()
+  T.nameIs(before)
+  local from = #S.pageOrder
+  T.tripFrom({ action = action, args = {}, focused = true }, W)
+  -- A name that changes ends the watch; one that stays runs it to its bound.
+  T.nameReads(after, after and after ~= before and 600 or nil)
+  return T.pageSince(from)
+end
+function T.fileItem(W, action, after)
+  T.event()
+  local from = #S.pageOrder
+  T.tripFrom({ action = action, args = {}, focused = true }, W)
+  T.tick(3)
+  local dialog = { id = 950, title = "Save", class = "AXWindow/AXDialog/", app = T.MAC_REAPER,
+    bounds = { x = 300, y = 200, w = 700, h = 450 }, client = { x = 300, y = 228, w = 700, h = 422 } }
+  S.listed = { W, dialog }
+  T.show(dialog)
+  T.runDue()
+  S.listed = { W }
+  T.show(W)
+  T.runDue()
+  T.nameReads(after)
+  return T.pageSince(from)
+end
+function T.keyAgain(W, words)
+  T.event()
+  S.focusAtOnce, S.focusLands = true, function() S.front, S.chain = W, { W } end
+  T.pageKey()
+  T.event()
+  T.words(words)
+  T.openPage()
+  T.event()
+  return T.lastPost("state").state
+end
+"##;
+
+fn trips(s: &str) -> String {
+    format!("{TRIPS}\n{s}")
+}
 
 /// The page key on a Mac: the tool's chord, Control-Shift-Command-F1 (`Ctrl` is Command and `Win`
 /// is Control in a key spec there).
@@ -1177,10 +1227,11 @@ fn a_press_a_disable_dropped_shows_nothing_and_the_next_press_reads_again() {
 /// ▶ from the page: Avenger's window asked forward (its id, on a Mac), ▶ clicked where the ring
 /// clicks it, nothing posted until the name is read — and the name watched until it changes; then
 /// the state with the preset heading from it, the error region cleared, the focus back where the
-/// user was, and the page back. ◀ at a name that does not change is said "unchanged", in the error
-/// region the page comes back on.
+/// user was, and the page back. ◀ at a name that does not change is said "VPS Avenger still shows
+/// <name>" — only what was read (the maintainer's decision of 2026-11-13, A13) — in the error region
+/// the page comes back on.
 #[test]
-fn previous_and_next_from_the_page_click_watch_the_name_and_say_unchanged() {
+fn previous_and_next_from_the_page_click_watch_the_name_and_say_what_avenger_still_shows() {
     run_mac(r##"
         local S = T.S
         local header, _, W = T.avengerAt80("Init Preset")
@@ -1202,8 +1253,8 @@ fn previous_and_next_from_the_page_click_watch_the_name_and_say_unchanged() {
         T.tripFrom({ action = "prev_preset", args = {}, focused = true }, W)
         T.ok(T.clickAt() == "450,106", "◀: " .. T.clickAt())
         T.nameReads("LD Lead 2")
-        T.ok(T.lastPost("error").text == "Previous preset: unchanged, LD Lead 2" and T.lastPost("error").focus == true,
-          tostring(T.lastPost("error").text))
+        T.ok(T.lastPost("error").text == "Previous preset: VPS Avenger still shows LD Lead 2"
+          and T.lastPost("error").focus == true, tostring(T.lastPost("error").text))
         T.ok(T.lastPost("state").state.preset == "LD Lead 2" and S.front == T.PAGE_WIN, "the page back on it")
     "##);
 }
@@ -1343,6 +1394,208 @@ fn load_with_escape_in_its_dialog_and_save_as_read_the_name_after_the_dialog() {
     "##);
 }
 
+/// A name read after a trip that has nothing to say comes back on the element pressed with the
+/// heading as its description (the maintainer's decision of 2026-11-13, A8): the developer's Mac test
+/// of 2026-11-11 heard no name after Next or Back, where the state and the heading had it — the
+/// heading is a live region, and it changed while the page was away. ▶, ◀, Undo and Load from the
+/// page each post the state, the error region cleared, then `restoreFocus` with `describedBy`
+/// "preset-name", then the page is shown: the heading holds the name as the focus lands, and the log
+/// says the focus is described. A name that stays keeps the error region's path — its focus, and no
+/// description of the heading's: the developer understood that one.
+#[test]
+fn a_step_comes_back_on_the_button_with_the_heading_as_its_description() {
+    run_mac(&trips(r##"
+        T.presets()
+        local _, _, W = T.avengerAt80("Init Preset")
+        T.pageReady()
+        T.words({ preset = "LD Lead 2", ["expansion name"] = "Delta" })
+        T.openPage()
+        T.event()
+        local order = T.trip(W, "next_preset", "LD Lead 2", "LD Lead 3")
+        T.ok(order == "focus 31,post state,post error,post restoreFocus,show", order)
+        T.ok(T.lastPost("restoreFocus").describedBy == "preset-name", "▶: the heading its description")
+        local st = T.lastPost("state").state
+        T.ok(st.preset == "LD Lead 3" and st.expansion == "Delta" and T.lastPost("error").text == "", tostring(st.preset))
+        T.ok(T.count("[avenger] [page] 'Next preset': answered — the focus described by preset-name") == 1, T.dump())
+        T.trip(W, "prev_preset", "LD Lead 3", "LD Lead 2")
+        T.ok(T.lastPost().kind == "restoreFocus" and T.lastPost().describedBy == "preset-name"
+          and T.lastPost("state").state.preset == "LD Lead 2", "◀")
+        T.trip(W, "undo", "LD Lead 2", "LD Lead 1")
+        T.ok(T.lastPost().kind == "restoreFocus" and T.lastPost().describedBy == "preset-name"
+          and T.lastPost("state").state.preset == "LD Lead 1", "Undo")
+        T.fileItem(W, "pick_load_preset", "LD Lead 3")
+        T.ok(T.lastPost().kind == "restoreFocus" and T.lastPost().describedBy == "preset-name"
+          and T.lastPost("state").state.preset == "LD Lead 3", "Load: " .. tostring(T.lastPost().kind))
+        -- A name that stays: the error region, its focus, and nothing describes the focus by the heading.
+        local posts = #T.page().posts
+        T.trip(W, "next_preset", "LD Lead 3", "LD Lead 3")
+        T.ok(T.lastPost("error").text == "Next preset: VPS Avenger still shows LD Lead 3"
+          and T.lastPost("error").focus == true, tostring(T.lastPost("error").text))
+        for i = posts + 1, #T.page().posts do
+          local p = T.page().posts[i]
+          T.ok(p.kind ~= "restoreFocus" and p.describedBy == nil, "posted after a name that stays: " .. tostring(p.kind))
+        end
+    "##));
+}
+
+/// Save as from the page, its dialog left with the name as it was — a cancel, most likely: nothing on
+/// screen says that a file came — leaves the preset database's rule for a file of the user's own as
+/// it was before the item (the maintainer's decision of 2026-11-13, B5): the next page key places the
+/// name by its words and takes the database's tab names, where until 0.18 the rule held from the
+/// item's click and the key read the tabs off the screen (the Windows session of 2026-11-11). A Save
+/// as after which no name is read sets it back too: only another name read keeps it.
+#[test]
+fn a_save_as_whose_name_stays_leaves_the_next_page_key_on_the_databases_names() {
+    run_mac(&trips(r##"
+        T.presets()
+        local _, _, W = T.avengerAt80("Init Preset")
+        T.pageReady()
+        T.paintAvenger(98, 84, 1.6, { osc = 1, selected = "osc", index = 1 })
+        T.words({ preset = "AR Deep Arp" })
+        T.openPage()
+        T.event()
+        T.ok(T.lastPost("state").state.osc_panel.names[1] == "One Osc", T.jsonEncode(T.lastPost("state").state.osc_panel))
+        T.nameIs("AR Deep Arp")
+        T.fileItem(W, "pick_save_preset_as", "AR Deep Arp")
+        T.ok(T.lastPost("error").text == "Save Preset as: unchanged, AR Deep Arp", tostring(T.lastPost("error").text))
+        T.ok(T.count("[avenger] 'Save preset as': the name after the dialog is the one before it — reads are looked up by "
+          .. "similarity again, as before the item") == 1, T.dump())
+        local st = T.keyAgain(W, { preset = "AR Deep Arp" })
+        T.ok(st.preset == "AR Deep Arp" and st.osc_panel.names[1] == "One Osc", "the database's names: "
+          .. T.jsonEncode(st.osc_panel))
+        T.ok(T.count("strip: the tabs' names 1 'One Osc', the database's (not read)") == 2, T.dump())
+        -- No name read after the dialog: nothing says that a file came, and the rule is as before.
+        T.nameIs("AR Deep Arp")
+        T.fileItem(W, "pick_save_preset_as", nil)
+        T.ok(T.count("[avenger] 'Save preset as': no name was read after the dialog — reads are looked up by similarity "
+          .. "again, as before the item") == 1, T.dump())
+        st = T.keyAgain(W, { preset = "AR Deep Arp" })
+        T.ok(st.osc_panel.names[1] == "One Osc", "the database's names: " .. T.jsonEncode(st.osc_panel))
+        -- Another name after the dialog: the user's own file, its rule held.
+        T.nameIs("AR Deep Arp")
+        T.fileItem(W, "pick_save_preset_as", "AR Deep Arp 2")
+        T.ok(T.count("[avenger] 'Save preset as': another name after the dialog — a read is looked up as the same words "
+          .. "only, until another name is read") == 1, T.dump())
+    "##));
+}
+
+/// After a Save as the preset database looks a name up by its words only — the user's own file — and
+/// a step FROM THE PAGE whose name changed ends that, as the ring's step does (the maintainer's
+/// decision of 2026-11-13, A5; until 0.18 only the ring's step ended it, and a session that stepped
+/// from the page kept it): a page ▶ whose name stays keeps it ("AR Bond Pess Slide" is still not
+/// placed), and one to another name has the read looked for by similarity again — "AR Deap Arp" is
+/// Alpha's 2nd. And a page ▶ to a catalog name after a Save as brings the database's tab names back
+/// to the next page key.
+#[test]
+fn a_page_step_to_another_name_after_a_save_as_takes_the_databases_rules_back() {
+    run_mac(&trips(r##"
+        T.presets()
+        local _, _, W = T.avengerAt80("Init Preset")
+        T.pageReady()
+        T.words({ preset = "AR Band Pass Slide" })
+        T.openPage()
+        T.event()
+        T.nameIs("AR Band Pass Slide")
+        T.fileItem(W, "pick_save_preset_as", "AR Bond Pess Slide")
+        local st = T.lastPost("state").state
+        T.ok(st.preset == "AR Bond Pess Slide" and st.expansion == nil, tostring(st.expansion))
+        local own = "the name read 'AR Bond Pess Slide' is not placed — not in the catalog as it stands — after Load or "
+          .. "Save as, not looked for by similarity"
+        T.ok(T.count(own) == 1, T.dump())
+        T.trip(W, "next_preset", "AR Bond Pess Slide", "AR Bond Pess Slide")
+        T.ok(T.lastPost("error").text == "Next preset: VPS Avenger still shows AR Bond Pess Slide" and T.count(own) == 2,
+          tostring(T.lastPost("error").text))
+        T.ok(T.count("reads are looked up by similarity again") == 0, T.dump())
+        T.trip(W, "next_preset", "AR Bond Pess Slide", "AR Deap Arp")
+        st = T.lastPost("state").state
+        T.ok(st.preset == "AR Deap Arp" and st.expansion == "Alpha", tostring(st.preset) .. " " .. tostring(st.expansion))
+        T.ok(T.count("[avenger] reads are looked up by similarity again: the page's 'Next preset' read another name") == 1
+          and T.count("[avenger] [page] the name read 'AR Deap Arp' — Alpha 2 of 6 (by similarity") == 1, T.dump())
+    "##));
+    run_mac(&trips(r##"
+        T.presets()
+        local _, _, W = T.avengerAt80("Init Preset")
+        T.pageReady()
+        T.paintAvenger(98, 84, 1.6, { osc = 1, selected = "osc", index = 1 })
+        T.words({ preset = "LD Lead 1" })
+        T.openPage()
+        T.event()
+        T.nameIs("LD Lead 1")
+        T.fileItem(W, "pick_save_preset_as", "My Lead")
+        T.ok(T.lastPost("state").state.preset == "My Lead", tostring(T.lastPost("state").state.preset))
+        T.trip(W, "next_preset", "My Lead", "AR Deep Arp")
+        T.ok(T.lastPost("state").state.preset == "AR Deep Arp", tostring(T.lastPost("state").state.preset))
+        local st = T.keyAgain(W, { preset = "AR Deep Arp" })
+        T.ok(st.preset == "AR Deep Arp" and st.expansion == "Alpha" and st.osc_panel.names[1] == "One Osc",
+          "the database's names again: " .. T.jsonEncode(st.osc_panel))
+        T.ok(T.count("strip: the tabs' names 1 'One Osc', the database's (not read)") == 1, T.dump())
+    "##));
+}
+
+/// ▶ from the page on a name read in another case than the catalog's (the Windows session of
+/// 2026-11-11: 'VC find Me (female)', Euro Rave 90s 1's 137th, then 138 in Avenger and 137 posted):
+/// the name read after the click in the catalog's case is the name before it — no change, though a
+/// catalog name counts at its first reading — and the watch goes on to the next name, which alone is
+/// posted, at its row (the maintainer's decision of 2026-11-13, A7). The reads are as slow as on a
+/// Mac.
+#[test]
+fn a_name_read_again_in_another_case_is_no_change() {
+    run_mac(&trips(r##"
+        T.presets(T.catalogOf({ { "Euro Rave 90s 1", { { "VC Find A Reason (female)" }, { "VC Find Me (female)" },
+          { "VC Itopia Pads" } }, "Voice" } }))
+        local _, _, W = T.avengerAt80("Init Preset")
+        T.pageReady()
+        T.words({ preset = "VC find Me (female)", ["expansion name"] = "Euro Rave 90s 1" })
+        T.openPage()
+        T.event()
+        local st = T.lastPost("state").state
+        T.ok(st.expansion == "Euro Rave 90s 1" and st.loaded_expansion_preset_index == 1, "the key: " .. T.jsonEncode(st))
+        T.event()
+        T.nameIs("VC find Me (female)")
+        local posts = #T.page().posts
+        T.tripFrom({ action = "next_preset", args = {}, focused = true }, W)
+        local answers = { "VC Find Me (female)", "VC Find Me (female)", "VC Itopia Pads" }
+        T.slowNameReads(function(i) return answers[math.min(i, #answers)] end)
+        local states = {}
+        for i = posts + 1, #T.page().posts do
+          local p = T.page().posts[i]
+          if p.kind == "state" then states[#states + 1] = tostring(p.state.preset) end
+        end
+        T.ok(#states == 1 and states[1] == "VC Itopia Pads", "one state, the step's: " .. table.concat(states, ", "))
+        st = T.lastPost("state").state
+        T.ok(st.expansion == "Euro Rave 90s 1" and st.loaded_expansion_preset_index == 2 and T.lastPost("error").text == "",
+          T.jsonEncode(st))
+    "##));
+}
+
+/// A preset's name read with a lone bullet word after it — 'AR forsaken o', twice in the Windows
+/// session of 2026-11-10, Hiphop 3's AR Forsaken — is the name without it, the log saying so once, and
+/// placed (the maintainer's decision of 2026-11-13, A11); as a word before it is dropped. No name of
+/// the shipped catalog ends in one.
+#[test]
+fn a_preset_read_with_a_lone_o_after_it_is_placed() {
+    run_mac(r##"
+        local S = T.S
+        T.presets(T.catalogOf({ { "Hiphop 3", { { "AR Bells Arp" }, { "AR Dark Piano" }, { "AR Emerald" },
+          { "AR Flute Trio" },
+          { "AR Forsaken", { "Piano Chords", "Piano Add", "String Chords", "Violin", "Sub", "Atmo", "Choir" } } } } }))
+        T.avengerAt80("Init Preset")
+        T.pageReady()
+        T.words({ preset = "AR forsaken o" })
+        T.openPage()
+        T.event()
+        local st = T.lastPost("state").state
+        T.ok(st.preset == "AR forsaken" and st.expansion == "Hiphop 3", tostring(st.preset) .. " " .. tostring(st.expansion))
+        T.ok(T.count("[avenger] the name read 'AR forsaken o' ends in a lone 'o' — taken as 'AR forsaken'") == 1
+          and T.count("[avenger] [page] the name read 'AR forsaken' — Hiphop 3 5 of 5 (ignoring case)") == 1, T.dump())
+        local R = S.included["modules/vps-avenger/src/read/ocr.luau"][1]
+        T.ok(R.presetName("o AR Forsaken •") == "AR Forsaken" and R.presetName("AR Forsaken") == "AR Forsaken"
+          and R.presetName("0 dB Lead") == "0 dB Lead" and R.presetName("AR Forsaken 0") == "AR Forsaken 0", "the rule")
+        T.ok(T.count("[avenger] the name read 'o AR Forsaken •' begins with a lone 'o' and ends in a lone '•' — taken as "
+          .. "'AR Forsaken'") == 1, T.dump())
+    "##);
+}
+
 /// Load and Save as from the page click their item ONCE at the project's point (actions.luau,
 /// fileItem; main.luau, pickFileItem), as the ring's do: Avenger's popup stays drawn, frozen, while
 /// its file dialog opens — the second Mac test's Load was clicked four times, the clicks after the
@@ -1423,6 +1676,8 @@ fn initialize_from_the_page_reads_the_box_before_yes_and_no_clicks_nothing() {
         T.runDue()
         T.ok(S.front == T.PAGE_WIN and T.lastPost("state").state.preset == "Init Preset"
           and T.lastPost("error").text == "", "the page back with what was read")
+        T.ok(T.lastPost().kind == "restoreFocus" and T.lastPost().describedBy == "preset-name",
+          "the focus back, the heading its description (A8)")
         T.ok(T.count("[avenger] [page] 'Initialize preset': Avenger's warning box is up: \"Are you sure?\"") == 1, T.dump())
         T.ok(not box.active and T.count("Avenger's warning box is looked for") == 0, "the ring's box never armed")
     "##);
@@ -1837,7 +2092,7 @@ fn back_and_next_carry_aria_disabled_and_stay_in_the_tab_order() {
         !js.contains("getAttribute('aria-disabled')") && !js.contains("ariaDisabled"),
         "the script reads aria-disabled somewhere, and could drop a press"
     );
-    let restore = js.find("function restoreFocus() {").expect("panel.js has restoreFocus");
+    let restore = js.find("function restoreFocus(describedBy) {").expect("panel.js has restoreFocus");
     let restore_body = &js[restore..restore + js[restore..].find("\n  }\n").unwrap()];
     assert!(!restore_body.contains("aria-disabled"), "restoreFocus passes over an aria-disabled button");
 }
@@ -1857,17 +2112,23 @@ fn a_focus_told_with_a_sentence_is_described_by_the_error_region_until_it_leaves
     let handler_body = &js[handler..handler + js[handler..].find("\n      }\n").expect("it ends")];
     assert!(
         handler_body.contains("if (message.described === true) focusDescribed(message.id);")
+            && handler_body.contains("else if (message.describedBy) focusDescribed(message.id, message.describedBy);")
             && handler_body.contains("else focusElementById(message.id);"),
         "{handler_body}"
     );
-    let start = js.find("function focusDescribed(id) {").expect("panel.js has focusDescribed");
+    assert!(
+        js.contains("function focusDescribed(id, by = 'error-text') {\n    return focusTargetDescribed($(id), by);\n  }"),
+        "the error region, unless the module names another description"
+    );
+    let start = js.find("function focusTargetDescribed(target, by) {").expect("panel.js has focusTargetDescribed");
     let body = &js[start..start + js[start..].find("\n  }\n").expect("it ends")];
     let first = body.find("undescribe();").expect("the one described before is undone first");
     let focus = body.find("if (!focusTarget(target)) return false;").expect("the focus moved as any other");
+    let itself = body.find("if (target.id === by) return true;").expect("no element describes itself");
     let set = body
-        .find("target.setAttribute('aria-describedby', own ? `${own} error-text` : 'error-text');")
-        .expect("the error region as its description");
-    assert!(first < focus && focus < set, "{body}");
+        .find("target.setAttribute('aria-describedby', own ? `${own} ${by}` : by);")
+        .expect("the element named as its description, after its own");
+    assert!(first < focus && focus < itself && itself < set, "{body}");
     assert!(
         body.contains("target.addEventListener('blur', () => {")
             && body.contains("if (described && described.el === target) undescribe();")
@@ -1886,6 +2147,40 @@ fn a_focus_told_with_a_sentence_is_described_by_the_error_region_until_it_leaves
     let plain = js.find("function focusElementById(id) {").expect("panel.js has focusElementById");
     let plain_body = &js[plain..plain + js[plain..].find("\n  }\n").expect("it ends")];
     assert!(!plain_body.contains("aria-describedby"), "a plain focus describes nothing: {plain_body}");
+}
+
+/// A name read with nothing to say (the maintainer's decision of 2026-11-13, A8: the developer's Mac
+/// test of 2026-11-11 heard no name after Next, which only the heading's live region carried): the
+/// module's restoreFocus names the preset's heading as the description, and the page puts the focus
+/// back where it was and makes the heading its description until it leaves — the heading itself, the
+/// fallback, describes nothing. A plain restoreFocus describes nothing. And the page's echo of a state
+/// carries the browser's heading, whether its section is shown, and whether the page had the keyboard.
+#[test]
+fn a_restored_focus_is_described_by_the_heading_where_the_module_names_it() {
+    let js = PANEL_JS.replace("\r\n", "\n");
+    assert!(
+        js.contains("else if (message.kind === 'restoreFocus') restoreFocus(message.describedBy);"),
+        "the module's description passed on"
+    );
+    let restore = js.find("function restoreFocus(describedBy) {").expect("panel.js has restoreFocus");
+    let body = &js[restore..restore + js[restore..].find("\n  }\n").expect("it ends")];
+    let target = body.find("const target = (el && document.contains(el)").expect("the element it had");
+    let described = body
+        .find("if (describedBy) return focusTargetDescribed(target, describedBy);")
+        .expect("described where the module says so");
+    let plain = body.find("return focusTarget(target);").expect("a plain focus otherwise");
+    assert!(target < described && described < plain, "{body}");
+    let echo = js.find("const echoApplied = () => {").expect("panel.js echoes the state applied");
+    let echo_body = &js[echo..echo + js[echo..].find("\n    };\n").expect("it ends")];
+    for part in [
+        "heading: $('preset-name') ? $('preset-name').textContent : '',",
+        "browser: browser ? browser.textContent : '',",
+        "browserShown: browserSection ? !browserSection.hidden : false,",
+        "focused: document.hasFocus(),",
+        "visible: document.visibilityState === 'visible'",
+    ] {
+        assert!(echo_body.contains(part), "the echo has no '{part}': {echo_body}");
+    }
 }
 
 /// The page claims nothing of DRUM SQ at a click (the plan's slice 8, its other half, the page edits
@@ -1970,8 +2265,9 @@ fn the_browsers_page_edits_read_the_new_keys_and_mark_in_aria_labels_only() {
     );
     assert!(!body.contains("textContent = `${item.name}, "), "the mark in the button's text");
     assert!(
-        js.contains("name.textContent = selected || (currentExpansionOpen ? unknownOpenExpansionText : '');"),
-        "the heading is the name posted"
+        js.contains("const text = selected || (currentExpansionOpen ? unknownOpenExpansionText : '');")
+            && js.contains("if (name.textContent !== text) name.textContent = text;"),
+        "the heading is the name posted, written only where it changed (as the preset's heading)"
     );
     assert!(js.contains("const hasKnownExpansion = currentSelectedExpansion !== '';"), "known by the name posted");
     let at = html.find("id=\"settings-expansion-view-trigger\"").expect("Confirm Expansion View");
@@ -2221,11 +2517,17 @@ fn the_settings_section_is_the_windows_block_made_general() {
 /// (the maintainer's decision B7): that test's Avenger had its browser follow the step. A step whose
 /// name is not read posts the preset as not read and says the name before it as that (B6): "Preset
 /// name not read after Next; before it: …", which the next name read takes away. Every state
-/// posted is in the log, numbered, and the page's echo of the one it applied with its heading.
+/// posted is in the log, numbered, and the page's echo of the one it applied with its heading, the
+/// browser's heading, whether that is shown, and whether the page had the keyboard (H6 of the
+/// developer's Mac test of 2026-11-11).
 #[test]
 fn a_step_moves_the_selected_row_of_the_open_expansion() {
     assert!(PANEL_JS.contains("text = `Preset name not read after ${String(before.after || 'the last action')}; before it: ` +"));
     assert!(PANEL_JS.contains("kind: 'applied',") && PANEL_JS.contains("document.addEventListener('visibilitychange', () => {"));
+    assert!(
+        PANEL_JS.contains("focused: document.hasFocus(),")
+            && PANEL_JS.contains("browserShown: browserSection ? !browserSection.hidden : false,")
+    );
     run_mac(r##"
         local S = T.S
         T.presets()
@@ -2249,9 +2551,10 @@ fn a_step_moves_the_selected_row_of_the_open_expansion() {
         local m = T.lastPost("state")
         T.ok(T.count(string.format("[avenger] [page] state %d posted (trip 'Next preset'): the preset 'LD Lead 3', its "
           .. "expansion Delta; open Delta, the preset loaded at 3", m.seq)) == 1, T.dump())
-        T.pageMsg({ kind = "applied", seq = m.seq, heading = "LD Lead 3, (XP: Delta)", visible = false })
-        T.ok(T.count(string.format("[avenger] [page] the page shows state %d: the heading 'LD Lead 3, (XP: Delta)', while "
-          .. "hidden", m.seq)) == 1, T.dump())
+        T.pageMsg({ kind = "applied", seq = m.seq, heading = "LD Lead 3, (XP: Delta)", browser = "Delta", browserShown = true,
+          focused = false, visible = false })
+        T.ok(T.count(string.format("[avenger] [page] the page shows state %d: the heading 'LD Lead 3, (XP: Delta)', the "
+          .. "browser's heading 'Delta' (shown), the page had not the keyboard, while hidden", m.seq)) == 1, T.dump())
         st = step("prev_preset", "LD Lead 3", "LD Lead 2")
         T.ok(st.preset == "LD Lead 2" and st.loaded_expansion_preset_index == 1, "◀: back a row")
         -- Into Alpha: the row and the open expansion not read.

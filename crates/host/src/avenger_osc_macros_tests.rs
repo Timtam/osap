@@ -248,6 +248,50 @@ fn load_preset_cancelled_says_the_name_unchanged() {
     "##));
 }
 
+/// The ring's Save as whose name stays after its dialog — a cancel, most likely: nothing on screen
+/// says that a file came — leaves the preset database's rule for a file of the user's own as it was
+/// before the item (the maintainer's decision of 2026-11-13, B5): the next read is looked up by
+/// similarity, and 'AR Deap Arp' is AR Deep Arp, from the database. One whose name after the dialog is
+/// another keeps the rule: the same poor read is then taken as the user's own name, not in the
+/// database.
+#[test]
+fn the_rings_save_as_whose_name_stays_takes_the_databases_rules_back() {
+    run_mac(&scenario(r##"
+        T.presets()
+        local header, _, W = T.avengerAt80("AR Deep Arp")
+        T.paintAvenger(98, 84, 1.6, { osc = 1, selected = "osc", index = 1 })
+        local dialog = { id = 951, title = "Save", class = "AXWindow/AXDialog/", app = T.MAC_REAPER,
+          bounds = { x = 300, y = 200, w = 700, h = 450 }, client = { x = 300, y = 228, w = 700, h = 422 } }
+        local function saveAs()
+          T.pressAt(header, T.indexOf(header, "Save preset as"))
+          T.tick(3)
+          S.listed = { W, dialog }
+          T.show(dialog)
+          T.tick(2)
+          S.listed = { W }
+          T.show(W)
+          local r = T.lastRead("vps-avenger header")
+          if r and not r.answered then T.answer(r, T.header(98, 84, 1.6, 80)) end
+          T.event()
+          T.run(400)
+        end
+        saveAs()
+        T.nameReads("AR Deep Arp")
+        T.ok(T.lastSaid() == "Save preset as: AR Deep Arp, unchanged", T.said())
+        T.ok(T.count("[avenger] 'Save preset as': the name after the dialog is the one before it — reads are looked up by "
+          .. "similarity again, as before the item") == 1, T.dump())
+        T.ok(T.starts(T.info(header, "AR Deap Arp"), "AR Deep Arp, from the database. Expansion Alpha, "), T.said())
+        -- Another name after the dialog: the user's own file, its rule held.
+        T.nameIs("AR Deep Arp")
+        saveAs()
+        T.nameReads("AR Deep Arp 2")
+        T.ok(T.lastSaid() == "Save preset as: AR Deep Arp 2", T.said())
+        T.ok(T.count("[avenger] 'Save preset as': another name after the dialog — a read is looked up as the same words "
+          .. "only, until another name is read") == 1, T.dump())
+        T.ok(T.info(header, "AR Deap Arp") == "AR Deap Arp, not in the database", T.said())
+    "##));
+}
+
 /// MENU's Load from the ring, its popup painted below MENU: clicked at the project's point 180 ms
 /// after MENU, whatever is painted (the maintainer's decision of 2026-10-31, D1), and never again;
 /// and the redo list from the page, which holds the trip for as long as it is seen and lets it go on
@@ -383,7 +427,8 @@ fn add_osc_reads_the_new_count_and_none_is_added_at_eight() {
 /// Mute and Solo: the LED clicked, its share of red read after — never flipped from memory: a
 /// click that changes nothing is "unchanged" with the state read; one that lights it reads ON. A
 /// hover drawn first (a picture that changed in nothing the read tells) is looked past within the
-/// same bound. Drums' and Trig's at the tool's points.
+/// same bound. Drums' and Trig's at the tool's points, their answers naming their tab ("Drums Mute
+/// ON": the developer's Mac test of 2026-11-11 heard a bare "Mute ON").
 #[test]
 fn mute_and_solo_read_their_leds_after_the_click_and_look_past_a_hover() {
     run_mac(&scenario(r##"
@@ -407,24 +452,27 @@ fn mute_and_solo_read_their_leds_after_the_click_and_look_past_a_hover() {
         T.ok(T.clickAt() == "1008,126", "Drums' Mute at (569, 26): " .. T.clickAt())
         T.repaint({ osc = 2, selected = "osc", index = 1, mute = { [1] = true }, drumsMute = true })
         T.settle()
-        T.ok(T.lastPost("state").state.osc_panel.drums_mute == true, "Drums' Mute ON")
+        T.ok(T.lastPost("state").state.osc_panel.drums_mute == true and T.count("— Drums Mute ON") == 1, "Drums' Mute ON: "
+          .. T.dump())
         -- And OFF again: a switch read OFF is posted OFF, not as not read.
         T.event()
         T.tripFrom({ action = "toggle_drums_mute", args = {}, focused = true }, W)
         T.repaint({ osc = 2, selected = "osc", index = 1, mute = { [1] = true } })
         T.settle()
-        T.ok(T.lastPost("state").state.osc_panel.drums_mute == false, "Drums' Mute OFF: "
+        T.ok(T.lastPost("state").state.osc_panel.drums_mute == false and T.count("— Drums Mute OFF") == 1, "Drums' Mute OFF: "
           .. tostring(T.lastPost("state").state.osc_panel.drums_mute))
         T.event()
         T.tripFrom({ action = "toggle_drums_solo", args = {}, focused = true }, W)
         T.ok(T.clickAt() == "1031,126", "Drums' Solo at (583, 26): " .. T.clickAt())
         T.repaint({ osc = 2, selected = "osc", index = 1, mute = { [1] = true }, drumsSolo = true })
         T.settle()
-        T.ok(T.lastPost("state").state.osc_panel.drums_solo == true and T.lastPost("error").text == "", "Drums' Solo ON")
+        T.ok(T.lastPost("state").state.osc_panel.drums_solo == true and T.lastPost("error").text == ""
+          and T.count("— Drums Solo ON") == 1, "Drums' Solo ON")
         T.event()
         T.tripFrom({ action = "toggle_trig_solo", args = {}, focused = true }, W)
         T.ok(T.clickAt() == "1095,126", "Trig's Solo at (623, 26): " .. T.clickAt())
         T.tick(16)
+        T.ok(T.lastPost("error").text == "The Trig's Solo: unchanged, Trig Solo OFF", T.lastPost("error").text)
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
@@ -946,8 +994,9 @@ fn the_rings_strip_and_macro_controls_say_what_was_read_and_click_as_the_page_do
 /// Macro 1, its name read, says the tool's macro sentence; Escape with nothing moved says the
 /// amount unchanged and reads nothing after, and after moves that it was let go and not read, which
 /// the knob then says. Leaving the front lets go once and says nothing; back in front a press
-/// works again. On the Drums tab nothing is pressed, and keys the host cannot capture press
-/// nothing. A key of the hold where the overlay has moved on ends the gesture, let go and silent.
+/// works again. Keys the host cannot capture press nothing. A key of the hold where the overlay has
+/// moved on ends the gesture, let go and silent. On the Drums tab nothing is pressed, and the knob
+/// leaves the ring.
 #[test]
 fn the_rings_knobs_turn_with_page_up_and_page_down_and_return_confirms() {
     run_mac(&scenario(r##"
@@ -1068,13 +1117,8 @@ fn the_rings_knobs_turn_with_page_up_and_page_down_and_return_confirms() {
         T.event()
         T.run(400)
         T.ok(header.active, "back in front: " .. T.dump())
-        paint({ selected = "drums" })
         local downs = #T.inputs("down")
-        T.pressAt(header, level)
-        T.ok(#T.inputs("down") == downs and not S.holding["PageUp"], "nothing pressed or held")
-        T.ok(T.lastSaid() == "Level: the Drums tab is selected; it has no oscillator controls", T.said())
         -- Keys the host cannot capture: nothing pressed.
-        paint()
         S.captureRaises = { PageUp = "the event tap could not be created (Accessibility)" }
         T.pressAt(header, level)
         S.captureRaises = nil
@@ -1092,6 +1136,14 @@ fn the_rings_knobs_turn_with_page_up_and_page_down_and_return_confirms() {
         T.ok(T.ups() == ups + 1 and #S.heldButtons == 0 and #S.speech == said, "let go once, nothing said: "
           .. T.said(said + 1))
         T.ok(#T.inputs("move") == moves and not S.holding["PageUp"], "no move, the keys back")
+        -- On the Drums tab nothing is pressed, and Level leaves the ring with the Drums tab read (VPS
+        -- Avenger 0.18).
+        paint({ selected = "drums" })
+        downs = #T.inputs("down")
+        T.pressAt(header, level)
+        T.ok(#T.inputs("down") == downs and not S.holding["PageUp"], "nothing pressed or held")
+        T.ok(T.lastSaid() == "Level: the Drums tab is selected; it has no oscillator controls", T.said())
+        T.ok(header.controls[level].when(header) ~= true, "Level out of the ring on the Drums tab")
         T.ok(T.held() == 0 and #S.heldButtons == 0, "nothing held: " .. T.held())
     "##));
 }
@@ -2309,17 +2361,18 @@ fn a_missing_first_dot_with_the_others_seen_is_covered() {
     "##));
 }
 
-/// The OSC tabs' names are read from 32 to 38.3 units (tables/strip.luau, NAME_TOP and NAME_BOTTOM):
-/// clear of the tab's coloured rule above them (30.6 to 31.9) and of the level meter below them
-/// (38.55 to 39.15), every glyph row in (33.75 to 37.95, the descender of "Arp") — a pixel taken by
-/// its middle, as the picture draws it — at the factors 1, 1.6, 1.589 (the second Windows session's),
-/// 2 and 4, with Avenger's corner placed up to half a pixel either way (mt-verified, finding 11). The
-/// project's 28 to 42 held both; 38.75, as first proposed, takes the meter's row at 1 and at 1.6.
+/// The OSC tabs' names are read from 33 to 38.3 (src/tables/strip.luau): at factors 1, 1.6, 1.589, 2
+/// and 4, with Avenger's corner half a pixel either way, every row of the caption — 33.75 to 38.125,
+/// measured at 80 % on the developer's pictures of his Mac test of 2026-11-11 — is in, and no row of
+/// the tab's coloured rule above it (31.25 to 32.5, the same pictures: one row lower than 0.16's
+/// model put it, which let 32 pass) nor of the level meter below (38.55 to 39.15). The tool's 28 to
+/// 42, 0.16's 32 to 38.3 and the first proposed 32 to 38.75 each fail it (the maintainer's decision
+/// of 2026-11-13, A4).
 #[test]
 fn the_osc_name_regions_leave_out_the_tabs_rule_and_the_meter() {
     run_mac(&scenario(r##"
         local ST = T.source("modules/vps-avenger/src/tables/strip.luau")(T.host)
-        T.ok(ST.NAME_TOP == 32 and ST.NAME_BOTTOM == 38.3, "the bounds")
+        T.ok(ST.NAME_TOP == 33 and ST.NAME_BOTTOM == 38.3, "the bounds")
         local function check(top, bottom)
           local bad = {}
           for _, k in ipairs({ 1, 1.6, 1.589, 2, 4 }) do
@@ -2333,10 +2386,10 @@ fn the_osc_name_regions_leave_out_the_tabs_rule_and_the_meter() {
                 end
                 return out
               end
-              for _, j in ipairs(rows(33.75, 37.95)) do
-                if j < y1 or j >= y2 then bad[#bad + 1] = string.format("%g/%g: glyph row %d out", k, d, j) end
+              for _, j in ipairs(rows(33.75, 38.125)) do
+                if j < y1 or j >= y2 then bad[#bad + 1] = string.format("%g/%g: caption row %d out", k, d, j) end
               end
-              for _, span in ipairs({ { 30.6, 31.9, "rule" }, { 38.55, 39.15, "meter" } }) do
+              for _, span in ipairs({ { 31.25, 32.5, "rule" }, { 38.55, 39.15, "meter" } }) do
                 for _, j in ipairs(rows(span[1], span[2])) do
                   if j >= y1 and j < y2 then bad[#bad + 1] = string.format("%g/%g: %s row %d in", k, d, span[3], j) end
                 end
@@ -2347,8 +2400,90 @@ fn the_osc_name_regions_leave_out_the_tabs_rule_and_the_meter() {
         end
         local bad = check(ST.NAME_TOP, ST.NAME_BOTTOM)
         T.ok(#bad == 0, table.concat(bad, "; "))
-        T.ok(#check(28, 42) > 0 and #check(32, 38.75) > 0, "the old and the first proposed bounds fail it")
+        T.ok(#check(28, 42) > 0 and #check(32, 38.3) > 0 and #check(32, 38.75) > 0,
+          "the tool's, 0.16's and the first proposed bounds fail it")
     "##));
+}
+
+/// The OSC tabs' name regions (src/tables/strip.luau, T.nameSpan) leave out the tab's dot — from the
+/// tab's left + 1.0 to + 5.4, on both platforms' pictures of 2026-11-11 — and the next tab's, for one
+/// to eight tabs, at factors 1, 1.6, 2 and 3 with Avenger's corner half a pixel either way; and up to
+/// factor 3 none is wider than the host's small region, 400 pixels, so that the host crops each to its
+/// text (docs/api/ocr.md): one or two tabs are read about their middle (the maintainer's decision of
+/// 2026-11-13, A4).
+#[test]
+fn the_osc_name_regions_leave_out_the_tabs_dots() {
+    run_mac(&scenario(r##"
+        local ST = T.source("modules/vps-avenger/src/tables/strip.luau")(T.host)
+        T.ok(ST.NAME_INSET == 7 and ST.NAME_HALF == 65, "the inset and the half width")
+        -- The columns a shape from a to b covers: those whose middles lie in it.
+        local function first(a) return math.ceil(a - 0.5) end
+        local function last(b) return math.ceil(b - 0.5) - 1 end
+        local bad = {}
+        for count = 1, 8 do
+          for i = 1, count do
+            local r = ST.nameSpan(i, count)
+            local left = ST.tabSpan(i, count, 0, 0)[1]
+            local nextLeft = i < count and ST.tabSpan(i + 1, count, 0, 0)[1] or nil
+            for _, k in ipairs({ 1, 1.6, 2, 3 }) do
+              for _, d in ipairs({ -0.5, -0.25, 0, 0.25, 0.5 }) do
+                local cx = 100 + d
+                local x1, x2 = math.floor(cx + k * r[1] + 0.5), math.floor(cx + k * r[3] + 0.5)
+                local where = string.format("tab %d of %d at %g/%g", i, count, k, d)
+                if x1 <= last(cx + k * (left + 5.4)) then bad[#bad + 1] = where .. ": its dot in" end
+                if nextLeft and x2 - 1 >= first(cx + k * (nextLeft + 1.0)) then
+                  bad[#bad + 1] = where .. ": the next tab's dot in"
+                end
+                if x2 - x1 > 400 then bad[#bad + 1] = string.format("%s: %d wide", where, x2 - x1) end
+              end
+            end
+          end
+        end
+        T.ok(#bad == 0, table.concat(bad, "; "))
+        -- One tab: about its middle, 130 wide; three: from the inset to the tab's right.
+        local one = ST.nameSpan(1, 1)
+        T.ok(one[1] == 244 + 146 - 65 and one[3] == 244 + 146 + 65 and one[2] == 33 and one[4] == 38.3, T.jsonEncode(one))
+        local three = ST.nameSpan(2, 3)
+        T.ok(math.abs(three[1] - (244 + 292 / 3 + 7)) < 1e-9 and math.abs(three[3] - (244 + 2 * 292 / 3)) < 1e-9,
+          T.jsonEncode(three))
+    "##));
+}
+
+/// The page key's text read of the OSC tabs' names holds neither a tab's coloured rule nor a dot
+/// (T.paintAvenger, with `measured`, draws both where the developer's pictures of 2026-11-11 have
+/// them): for two, five and eight tabs at 80 %, every `osc i` region the key reads meets no rule and
+/// no dot — where 0.16's regions, from 32 across the whole tab, met both (the maintainer's decision
+/// of 2026-11-13, A4).
+#[test]
+fn the_page_keys_name_regions_hold_neither_the_rule_nor_a_dot() {
+    for count in [2, 5, 8] {
+        run_mac(&scenario(&r##"
+            local n = @COUNT@
+            T.pageOn({ osc = n, selected = "osc", index = 1, measured = true }, { preset = "LD Lead 1" })
+            local marks = {}
+            for _, sh in ipairs(S.picture.shapes) do
+              if sh.what == "rule" or sh.what == "dot" then marks[#marks + 1] = sh end
+            end
+            T.ok(#marks == 2 * n, "the rules and the dots painted: " .. #marks)
+            local picture = { shapes = marks }
+            local seen = {}
+            for _, r in ipairs(S.recognized) do
+              local i = r.name and tonumber(string.match(r.name, "^osc (%d)$"))
+              if i then
+                seen[i] = true
+                T.ok(not T.drawnIn(picture, r), string.format("osc %d's region %d,%d-%d,%d meets a rule or a dot", i,
+                  r[1], r[2], r[3], r[4]))
+              end
+            end
+            for i = 1, n do T.ok(seen[i], "osc " .. i .. " read") end
+            -- 0.16's regions met them.
+            local ST = T.source("modules/vps-avenger/src/tables/strip.luau")(T.host)
+            local t = ST.tabSpan(1, n, 32, ST.NAME_BOTTOM)
+            local old = { math.floor(98 + 1.6 * t[1] + 0.5), math.floor(84 + 1.6 * t[2] + 0.5),
+              math.floor(98 + 1.6 * t[3] + 0.5), math.floor(84 + 1.6 * t[4] + 0.5) }
+            T.ok(T.drawnIn(picture, old), "0.16's region meets them")
+        "##.replace("@COUNT@", &count.to_string())));
+    }
 }
 
 /// A Mute or a Solo changes no tab's selection, and its read after the click may decide none — the

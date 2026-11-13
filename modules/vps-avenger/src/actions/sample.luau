@@ -47,7 +47,6 @@ local function one(a, b)
   if a ~= nil or b ~= nil then return "once" end
   return "none"
 end
-Sa.one = one
 
 -- ── Where nothing is clicked ─────────────────────────────────────────────────
 
@@ -230,8 +229,7 @@ end
 -- What a menu's field reads after its item was chosen, in the page's words: `name` the field's
 -- words ("Grid"), `words` its items' (tables/centre.luau, VALUE_WORDS), `item` the item chosen, `a`
 -- the item the field reads after (nil: not read), `how` the change wait's, `focus` the page's
--- element, `extra` words added to what is said ("; Ride Loop ON"). Shared with DRUM SQ's SPEED
--- (actions/drumsq.luau).
+-- element, `extra` words added to what is said ("; Ride Loop ON").
 function Sa.menuAnswer(name, words, item, a, how, focus, extra)
   local w = words[item]
   extra = extra or ""

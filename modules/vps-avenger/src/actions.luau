@@ -5,8 +5,8 @@
 -- clicks:
 --
 --   prev_preset, next_preset   ◀ or ▶, then the name watched until it changes (O:watch), and
---                              "unchanged" said when it has not by the watch's bound; on Init
---                              Preset nothing is sent, and the error region says why
+--                              "VPS Avenger still shows <name>" where it has not by the watch's
+--                              bound; on Init Preset nothing is sent, and the error region says why
 --   pick_load_preset,          MENU, and 0.18 s later its item at the project's fixed point, as the
 --   pick_save_preset_as        ring clicks them (main.luau, "Load preset and Save preset as": the
 --                              maintainer's documented exception to the rule against timers); then
@@ -146,10 +146,12 @@ local notChosen = Act.notChosen
 -- again, src/act.luau), facts = { key -> value }? (state.luau's), error = a reason?, sentence = a
 -- whole sentence?, note = a reason?, focus = an element's id?, said = what was read, in words?,
 -- quiet = true where `set`'s name is no words for a page that does not come back (a Select's name
--- read after it, which nothing says: the maintainer's decision of 2026-11-01, B2) }.
+-- read after it, which nothing says: the maintainer's decision of 2026-11-01, B2), describedBy =
+-- an element's id, the focus's description where nothing is said (HEADING, below) }.
 -- What the page is told of a trip's end, in one log line — the second Windows session (2026-10-31)
 -- left no trace of what the trips told the tester (avw2-verified, A7): the sentence, error or note
--- in the error region, the words said where the page does not come back, the focus; or nothing.
+-- in the error region, the words said where the page does not come back, the focus and what
+-- describes it; or nothing.
 local function answeredLine(label, result)
   local told = {}
   if result.sentence then told[#told + 1] = string.format("sentence '%s'", result.sentence) end
@@ -157,6 +159,9 @@ local function answeredLine(label, result)
   if result.note then told[#told + 1] = string.format("note '%s'", result.note) end
   if result.said then told[#told + 1] = string.format("said '%s'", result.said) end
   if result.focus then told[#told + 1] = "focus " .. tostring(result.focus) end
+  if result.describedBy and not (result.sentence or result.error or result.note) then
+    told[#told + 1] = "the focus described by " .. tostring(result.describedBy)
+  end
   log(string.format("'%s': answered — %s", tostring(label), #told > 0 and table.concat(told, ", ") or "nothing said"))
 end
 
@@ -189,10 +194,17 @@ local function report(label, result)
     return text
   end
   E.post({ kind = "error", text = "" })
+  -- With nothing to say, the focus where the tool leaves it, and `describedBy` its description for
+  -- as long as it keeps it (ui/panel.js, focusDescribed): a name read after ◀ and ▶, Undo, the redo
+  -- list, Load, Save as, Initialize and the browser's Load reaches the heading, a live region that
+  -- changes while the page is away — and the developer's Mac test of 2026-11-11 heard no name after
+  -- Next or Back where the state and the heading had it (the maintainer's decision of 2026-11-13,
+  -- A8). So the heading is read where the focus lands too, after the button's name, as the page comes
+  -- back (docs/building-a-page.md, Step 3).
   if result.focus then
-    E.post({ kind = "focus", id = result.focus })
+    E.post({ kind = "focus", id = result.focus, describedBy = result.describedBy })
   else
-    E.post({ kind = "restoreFocus" })
+    E.post({ kind = "restoreFocus", describedBy = result.describedBy })
   end
   if result.said then return label .. ": " .. result.said end
   local name = not result.quiet and result.set and result.set.preset
@@ -247,17 +259,24 @@ local function afterWords(label)
   return (string.gsub(label, " preset$", ""))
 end
 
+-- The page's heading (ui/index.html, #preset-name): the description of the focus a trip comes back
+-- on where it read a name and has nothing to say (report's `describedBy`) — ◀ and ▶, Undo, the redo
+-- list, Load, Save as, Initialize and the browser's Load (src/actions/browser.luau). Not a Select's
+-- name read after it, which nothing says (B2 of 2026-11-01), nor a name said in the error region:
+-- that is the focus's description already.
+local HEADING = "preset-name"
+
 -- Action `action` as a trip from overlay `o`: `act(o, trip, forget)` in Avenger,
 -- `trip:done(result)` its end (`report`'s result). `forget(why, own, was)` where the trip's click or
 -- choice may have changed the preset: the database's position is forgotten (DB.forget's `why` and
--- `own`), and the ring's latest name read (main.luau, "◀ and ▶ on Init Preset"); and from then on
--- a trip that ends without the name read after it — a watch that read nothing, a give-up — posts
--- the preset as not read, so the page claims nothing of a preset it has not seen since. What it
--- does say is the name before the click — `was`, the name read just before it, else the one the
--- page had when the trip began — and its expansion, as that, never as the preset now: "Preset name
--- not read after Next; before it: …" (the maintainer's decision of 2026-10-31, B6; the developer
--- asked for the last name "not confirmed now", mt-verified finding 3). One log line says why the
--- preset was posted as not read.
+-- `own`; `forget` answers what DB.forget answers), and the ring's latest name read (main.luau, "◀
+-- and ▶ on Init Preset"); and from then on a trip that ends without the name read after it — a
+-- watch that read nothing, a give-up — posts the preset as not read, so the page claims nothing of
+-- a preset it has not seen since. What it does say is the name before the click — `was`, the name
+-- read just before it, else the one the page had when the trip began — and its expansion, as that,
+-- never as the preset now: "Preset name not read after Next; before it: …" (the maintainer's
+-- decision of 2026-10-31, B6; the developer asked for the last name "not confirmed now",
+-- mt-verified finding 3). One log line says why the preset was posted as not read.
 local function go(o, action, act)
   local label = E.LABELS[action]
   local touched = false
@@ -268,14 +287,29 @@ local function go(o, action, act)
     wasAtStart = v and v.preset or nil
   end
   local before = nil
+  -- SNAPPING's rule as it was before a Load's or a Save as's click (`forget` with `own` true), until
+  -- the name after its dialog decides it (`fileRule`); a trip that ends first — given up, or done with
+  -- no name read — sets it back, as a name read unchanged does (the maintainer's decision of
+  -- 2026-11-13, B5: only another name read keeps it).
+  local rule = nil
   local function forget(why, own, was)
     touched = true
     before = was or before
-    E.DB.forget(why, own)
+    local ownWas = E.DB.forget(why, own)
+    if own == true then rule = { was = ownWas } end
     R.unseen()
+    return ownWas
   end
-  -- Whatever the trip does, the ring's reads of this stay are not Avenger's any more (ring.luau).
-  R.forgetRing()
+  local function fileRule(itemLabel, was, now)
+    if not rule or rule.decided then return end
+    rule.decided = true
+    E.DB.afterFileDialog(itemLabel, was, now, rule.was)
+  end
+  -- Whatever the trip does, the ring's reads of this stay are not Avenger's any more (ring.luau) —
+  -- all but the tab the last decided read showed, the ring's shape, which a trip that loads nothing
+  -- leaves as it was (the maintainer's decision of 2026-11-13, B4); `forget` above, where the trip
+  -- may load a preset, forgets that too (main.luau's `unseen`).
+  R.forgetRing({ keepShape = true })
   local function back(result, givenUp)
     if touched and not result.values and not (result.set and result.set.preset ~= nil) then
       result.set = result.set or {}
@@ -292,9 +326,13 @@ local function go(o, action, act)
   end
   local started, err = o:inPlugin({
     label = label,
-    act = function(w, trip) return act(w, trip, forget) end,
-    after = function(_, result) return back(result) end,
+    act = function(w, trip) return act(w, trip, forget, fileRule) end,
+    after = function(_, result)
+      fileRule(label, nil, nil)
+      return back(result)
+    end,
     onGiveUp = function(_, gaveUp)
+      fileRule(label, nil, nil)
       if gaveUp.code == O.errors.GONE then return back({ sentence = E.closedWords() }, tostring(gaveUp.code)) end
       return back({ error = GIVEN_UP[gaveUp.code] or ("nothing more was done (" .. tostring(gaveUp) .. ")") },
         tostring(gaveUp.code))
@@ -317,16 +355,23 @@ local function nameBefore(o)
   return R.nameNow(o) or R.lastName()
 end
 
--- The name watched after a click, then the trip done with it: `unchanged` says a name that has not
--- changed by the watch's bound ("unchanged" in the page), as ◀ and ▶ say it. A name that changed
--- counts once it has settled (main.luau, watchName): one that never did is "cannot be read now",
--- never posted as the preset. `step`: ◀ or ▶ (named's).
+-- The name watched after a click, then the trip done with it, the focus back with the heading as
+-- its description (HEADING): `unchanged` says a name that has not changed by the watch's bound, case
+-- ignored (DB.sameName), as ◀ and ▶ say it — "VPS Avenger still shows <name>", only what was read,
+-- never that the module refused (the developer took "unchanged" for that after a Save as, where
+-- Avenger had stepped from no file: the maintainer's decision of 2026-11-13, A13). A name that
+-- changed counts once it has settled (main.luau, watchName): one that never did is "cannot be read
+-- now", never posted as the preset. `step`: ◀ or ▶ (named's) — whose name read another than the one
+-- before it is no file Load or Save as brought any more (DB.leftOwnName, the same decisions' A5),
+-- as the ring's step has it.
 local function thenName(o, trip, was, unchanged, label, step)
   R.watchName(o, was, function(now, before, changed)
     if now == nil then return trip:done({ error = "the preset name cannot be read now" }) end
+    local same = not changed and E.DB.sameName(now, before)
+    if step and not same then E.DB.leftOwnName("the page's '" .. tostring(label) .. "' read another name") end
     local note = nil
-    if unchanged and not changed and before ~= nil and now == before then note = "unchanged, " .. now end
-    trip:done({ set = named(now, step), note = note })
+    if unchanged and same then note = "VPS Avenger still shows " .. now end
+    trip:done({ set = named(now, step), note = note, describedBy = HEADING })
   end, label)
 end
 
@@ -398,10 +443,11 @@ end
 -- dialog Avenger opens is the user's; the trip waits for it and for Avenger in front again, then
 -- watches the name: "unchanged, <name>" where it did not change by the watch's bound, the dialog
 -- cancelled (mt-verified, finding 8). No dialog within the runtime's bound is said, and the name
--- read all the same. Asked of the header alone, as a choice is (Act.menuHere).
+-- read all the same. Asked of the header alone, as a choice is (Act.menuHere). `fileRule` (go's)
+-- tells SNAPPING's rule the name read after the dialog.
 local function fileItem(action, ringLabel, item)
   return function(o)
-    go(o, action, function(w, trip, forget)
+    go(o, action, function(w, trip, forget, fileRule)
       if not Act.menuHere(w) then return trip:done({ error = Act.NO_MENU_HERE }) end
       local was = nameBefore(w)
       if not trip:inFront() then return end
@@ -412,16 +458,20 @@ local function fileItem(action, ringLabel, item)
             if why then trip:done({ sentence = why }) end
             return
           end
-          -- The item may load or save another preset: the database's position is not Avenger's.
+          -- The item may load or save another preset: the database's position is not Avenger's, and
+          -- SNAPPING's rule holds on only where the name after the dialog is another than the one
+          -- before (DB.afterFileDialog, the maintainer's decision of 2026-11-13, B5).
           forget(ringLabel .. " chosen from the page", R.OWN_NAME[ringLabel], was)
           trip:afterDialog(function(o2, t2, seen)
             if not seen then log(string.format("'%s': no file dialog came within the bound", ringLabel)) end
             R.watchName(o2, was, function(now, before, changed)
+              fileRule(ringLabel, was, now)
               if now == nil then return t2:done({ error = "the preset name cannot be read now" }) end
               local notes = {}
-              if not changed and before ~= nil and now == before then notes[#notes + 1] = "unchanged, " .. now end
+              if not changed and E.DB.sameName(now, before) then notes[#notes + 1] = "unchanged, " .. now end
               if not seen then notes[#notes + 1] = "no file dialog was seen" end
-              t2:done({ set = named(now), note = #notes > 0 and table.concat(notes, "; ") or nil })
+              t2:done({ set = named(now), note = #notes > 0 and table.concat(notes, "; ") or nil,
+                describedBy = HEADING })
             end, ringLabel)
           end)
         end)
@@ -469,7 +519,7 @@ A.HANDLERS.pick_initialize_preset = function(o)
           return t:done({ error = "VPS Avenger cannot be read again now" })
         end
         if values.preset then R.noteName(values.preset) end
-        t:done({ values = values })
+        t:done({ values = values, describedBy = HEADING })
       end)
     end)
   end)
@@ -841,7 +891,7 @@ function A.start(env)
   Hv.start({ ring = env.ring, named = named, plugin = env.plugin })
   Am.start({ ring = env.ring, plugin = env.plugin, sound = env.sound })
   Sq.start({ ring = env.ring, plugin = env.plugin })
-  Bw.start({ ring = env.ring, named = named, plugin = env.plugin, shown = env.shown })
+  Bw.start({ ring = env.ring, named = named, plugin = env.plugin, shown = env.shown, heading = HEADING })
 end
 
 return A
