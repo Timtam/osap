@@ -274,6 +274,21 @@ an application that is not answering is also not moving its window, but a module
 a coordinate far from where the user last saw it has no way to tell. Every served answer is
 in the log, so a session can be explained afterwards.
 
+**Nor is it asked while the host holds a mouse button down in it.** From a
+[`host.input.mouseDown`](./input.md#host-input-mousedown) until the host lets go of that button —
+its `mouseUp`, a click through the system's input, a drag or a double-click of the same button, or the module stopping —
+and for as long as macOS reports the button down, the application the press went to (the owner
+of the window at the point, or the application in front where there is none) is not asked which
+of its windows is in front: it is following the press in its own tracking loop and answers
+late. The developer's Mac test (2026-11-11) had Logic answer after 961 and 985 ms during an
+amount gesture, stalling the event loop, and with it the keys pressed meanwhile. The window
+it last described is the answer then, as during the quarantine and under the same rules: the
+window of that application's last answer, as long as the answer is at most 30 seconds old.
+When nothing of it is remembered, or only something older, it is asked all the same, as before.
+The first answer served for a press writes a line
+(`active_window: not asking Logic Pro (pid 412) while the host holds a mouse button down in it — serving the window it last described, 120 ms ago, until the button is let go`).
+A press in an application other than the frontmost one changes nothing about the frontmost one.
+
 A minimised window reads as `nil` — minimised is this platform's hidden — and the call does not
 go on to another window of the application instead.
 
@@ -394,7 +409,9 @@ call that consults it, for five seconds: `active()` serves its remembered window
 put no accessibility question to that application. Each read is a call into the application on the
 main thread, bounded by the accessibility timeout of one second, so a call against an application
 that has just stopped answering can take that long once; the quarantine makes the calls after it
-free until it ends.
+free until it ends. Nor is the frontmost application asked while the host holds a mouse button
+down in it (see [`active()`](#host-window-active-macos)): the answer is `nil` then, as during the
+quarantine.
 
 ## host.window.focus(id) {#host-window-focus}
 
@@ -489,6 +506,8 @@ None of these is raised. Each comes as the second value, beside `false`.
 | `hidden` | return | A hidden window of this application: the module manager once it is closed, a page hidden, or any window of the application while the application is hidden. Nothing is shown; a line in the log says so. | `the window is hidden` | macOS |
 | `refused` | return | The system declined. On Windows `SetForegroundWindow` refused. On a Mac the activation request was not taken, the window of an active application took neither the raise nor the focus flag, or a page described `activates = false` is not the key window as the call returns. | `declined by the system` | both |
 | `not_supported` | return | The build for other systems, which cannot focus a window. | `not supported on this platform yet` | other |
+
+A `refused` writes one line, with the module's id, as soon as the system has answered: which window is in front now and, on Windows, when the inputs Windows decides by came and which came last — the facts a declined [page](./gui.md#host-gui-webview) `show` or `focus` gives, times only, never which key. `[window] [com.example.synth] host.window.focus(385970) was declined by the system; in front now: window 199244 of process 7712; the last input event 234 ms before (GetLastInputInfo), the host's own last injected input 5100 ms before, a key from the keyboard 234 ms before — a key from the keyboard came last`. On a Mac the line ends after the window in front. No other error writes it.
 
 **Raises** for a mistake in the call: an `id` that is not a number (`bad argument #1: error converting Lua nil to isize (expected number or string coercible to number)`). That is the only mistake it raises for.
 
@@ -602,6 +621,8 @@ The links are **accessibility elements**. Both platforms start at whatever has f
 **An empty chain means the focus could not be read**, and is never "the keyboard is in the window". Several states produce it: the application did not answer within the accessibility timeout, it is in the short quarantine that follows such a timeout, there is no frontmost application, the keyboard is in this application — one of its windows has it, it is the frontmost application, or it has asked for the front and neither the workspace nor AppKit has said where the front went yet, and the read would be answered by this application itself, so it is not made — or the Accessibility permission is not granted at all — in which case every chain is empty for the whole session — or the application answered the read of its focused element with an error, or with none and no window in front. Logic Pro answers so while a plug-in's own drawn view has the keyboard, right after every click into it (the first Mac test of VPS Avenger's page, 2026-10-14; which error it answers was not logged then). The first time an application answers either way, one line says which, once per application and kind for the session: `[macos] accessibility answered <error> reading AXFocusedUIElement in <application> — where the keyboard is cannot be read there (the focus chain is empty)`, or `… answered no focused element and no front window in <application> — …`; the busy and the permission errors have lines of their own. The overlay runtime keeps a plug-in's stay through an empty chain in the same window, and begins none on one ([`O:attachEmbedded`](overlay.md#o-attachembedded-macos)). When the read succeeds and nothing inside the window reports focus (a plug-in view that is not accessible is exactly that), the window alone is returned, and that one-link chain is the honest answer. Until 2026-09-03 a failed read took the same fallback and came out identical to it.
 
 **Read again when the quarantine ends.** While the frontmost application is in the five-second not-answering quarantine (see [`active()`](#host-window-active)) the chain is not asked of it. A call that is answered empty so, or whose read fails into the quarantine, arms one focus round for the moment the quarantine ends: every module's [`onFocus`](#host-window-onfocus) callbacks run then, and a chain read in them is asked of the application again, so where the keyboard went meanwhile is read once it answers. One round, the latest call's. An application that goes on not answering fails the read in that round too, which arms the next one: while something reads the chain in each round, the application is asked every five or six seconds, each read bounded by the accessibility timeout of one second. So does one that answers everything else but fails one read of the chain so each time it is asked — the read of its focused element, or of one link's parent: a focus round, with every module's `onFocus` callbacks, then runs every five or six seconds for as long as the keyboard stays there.
+
+**While the host holds a mouse button down in the frontmost application** (see [`active()`](#host-window-active-macos)), its window in front is not asked for: a chain whose focused element could not be walked up to its window ends without one, and an application that answers with no focused element gives an empty chain, without the `no focused element and no front window` line. The focused element itself is read as at any other time. **Read again when the press is let go:** such a call arms one focus round for the moment the host holds no press in that application any more — its `mouseUp`, or the user's hand letting go of the button — as the quarantine's end does: every module's [`onFocus`](#host-window-onfocus) callbacks run then, and a chain read in them asks for the window again. One round, the latest call's, and none while the press is held.
 
 Depth is still not a fact about the plug-in. A one-link chain says the focus is the window; whether that means "the user is in the plug-in" depends on whether the plug-in exposes anything, which differs per plug-in and per platform.
 

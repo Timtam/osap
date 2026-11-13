@@ -2429,6 +2429,22 @@ pub const MASK_TAP: u8 = 0x10;
 /// modifier. Every chord that holds both is VoiceOver's before it is anybody else's.
 pub const MAC_VOICEOVER_LAYER: u8 = MASK_WIN | MASK_ALT;
 
+/// Whether a key-down of virtual key `vk` types no character, so that a line of the log may name it:
+/// Backspace (a Mac's Delete), Tab, Return and the host's NumpadEnter, Escape, Page Up, Page Down,
+/// End, Home, the four arrows, Delete (a Mac's Forward Delete), F1 to F24, and the modifiers
+/// themselves. Every other key types one, or may on some layout — letters, digits, punctuation,
+/// Space, the keypad's digits and signs — and the log never names it: the keyboard hook and the
+/// event tap see every key typed into every program, and a line per such key is the text typed, a
+/// password's included (the developer's Mac test of 2026-11-11 logged his notes so). Asked by the
+/// Mac tap's trace (`macos/tap_handoff.rs`, `unclaimed_note`) and by both lines about late keys
+/// (`macos/tap.rs`, `hook_watch::late_key_line`).
+pub(crate) const fn types_no_character(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x08 | 0x09 | 0x0D | 0x0E | 0x10..=0x12 | 0x14 | 0x1B | 0x21..=0x28 | 0x2E | 0x5B | 0x5C | 0x70..=0x87 | 0xA0..=0xA5
+    )
+}
+
 /// One capture as the keyboard hook or the event tap holds it: a combination, the module that
 /// captured it, by the index the host numbers modules with, and whether a menu flag lets its key
 /// through.
@@ -4680,7 +4696,7 @@ mod capture_decision_tests {
             .find("if crate::backend::swallow_held_repeat(repeat, held_back(keycode), super::own::has_keyboard()) {")
             .expect("the repeat of a swallowed key is asked about");
         assert!(held < at, "before the decision, which would let it through");
-        for first in ["modifier_changed(keycode, flags)", "take_suppressed(keycode)", "note_lateness(ev, keycode)", "TAP_ARMED.store(0, Ordering::Relaxed);"] {
+        for first in ["modifier_changed(keycode, flags)", "take_suppressed(keycode)", "note_lateness(ev, keycode, mask)", "TAP_ARMED.store(0, Ordering::Relaxed);"] {
             let f = cb.find(first).unwrap_or_else(|| panic!("{first}"));
             assert!(f < held, "{first} comes after where our window is asked");
         }
@@ -4714,7 +4730,7 @@ mod capture_decision_tests {
             "unsafe extern \"C-unwind\" fn tap_callback(",
             "fn decide(vk: u32, mask: u8, front: isize, menu_keys: bool)",
             "fn modifier_changed(keycode: u16, flags: CGEventFlags)",
-            "fn note_lateness(ev: &CGEvent, keycode: u16)",
+            "fn note_lateness(ev: &CGEvent, keycode: u16, mask: u8)",
             "fn note_menu_pass(owner: u32, vk: u32, mask: u8)",
             "fn forget_held_keys()",
             "fn note_on()",
@@ -4726,6 +4742,7 @@ mod capture_decision_tests {
             "fn stamp_shortcut(keycode: u16, mask: u8)",
             "fn shortcut_on(keycode: u16) -> bool",
             "fn trace(note: TraceNote)",
+            "fn trace_unclaimed(vk: u32, mask: u8, note: TraceNote)",
             "fn tap_thread(",
             "fn create_and_attach(",
             "fn install_watchdog(run_loop: &CFRunLoop)",
@@ -4743,6 +4760,30 @@ mod capture_decision_tests {
         assert!(cb.contains("if pinned && front_moved(front) {\n        FRONT_PASSED.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);\n        return let_go();\n    }"));
         // A trace line only while tracing is on, and as values: the words are the main thread's.
         assert!(body("fn trace(note: TraceNote)").contains("if logging::is_trace() {\n        TRACES.push(note);"));
+        // An unclaimed key goes through `trace_unclaimed`, which names only a key that types no
+        // character (`tap_handoff::unclaimed_note`, tested in `macos_tap_handoff`) and counts the
+        // rest; the observer says the count with the batch, and never which keys.
+        let unclaimed = body("fn trace_unclaimed(vk: u32, mask: u8, note: TraceNote)");
+        assert!(unclaimed.contains("if !logging::is_trace() {\n        return;\n    }"));
+        assert!(unclaimed.contains("tap_handoff::Unclaimed::Named => TRACES.push(note),"));
+        assert!(unclaimed.contains("tap_handoff::Unclaimed::Counted => {\n            UNNAMED.fetch_add(1, Ordering::Relaxed);"));
+        assert!(!TAP.contains("trace(TraceNote::Unclaimed") && !TAP.contains("trace(TraceNote::NoVk"), "an unclaimed key traced past the rule");
+        assert!(cb.contains("trace_unclaimed(vk, mask, TraceNote::Unclaimed(vk, mask));"));
+        assert!(cb.contains("trace_unclaimed(tap_handoff::NO_VK, mask, TraceNote::NoVk(keycode));"));
+        let traces = body("fn report_traces() {");
+        assert!(traces.contains("let unnamed = UNNAMED.swap(0, Ordering::Relaxed);"));
+        assert!(traces.contains("\"tap: {unnamed} unclaimed character key(s) since the last count, not named (a count at most every 10 s)\""));
+        // Summed over ten seconds, not said once a turn of the run loop: once a keystroke, that gave
+        // each field's length between the named lines.
+        assert!(traces.contains("if UNNAMED.load(Ordering::Relaxed) > 0 && due(&UNNAMED_SAID_MS, UNNAMED_EVERY_MS) {"));
+        assert!(TAP.contains("const UNNAMED_EVERY_MS: u64 = 10_000;"));
+        assert_eq!(TAP.matches("UNNAMED.").count(), 3, "counted by the callback, looked at and taken by the report");
+        // The line about late keys names the last one only as the trace would: its key and mask kept
+        // in one word, the words the pure rule's (`tap_handoff::late_key_words`).
+        assert!(body("fn note_lateness(ev: &CGEvent, keycode: u16, mask: u8)").contains("LATE_LAST_KEY.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);"));
+        assert!(body("fn report_lateness() {").contains("let key = tap_handoff::late_key_words(LATE_LAST_KEY.load(Ordering::Relaxed));"));
+        assert!(!TAP.contains("last vk {vk"), "a late key named past the rule");
+        assert!(cb.contains("note_lateness(ev, keycode, mask);"));
         // The key table is waited for, never tried: a key that came while the main thread copied a
         // set in would otherwise go through untaken.
         let decide = body("fn decide(vk: u32, mask: u8, front: isize, menu_keys: bool)");
@@ -4780,6 +4821,64 @@ mod capture_decision_tests {
         assert_eq!(TAP.matches("FIRST_SUPPRESSED.").count(), 3);
         assert!(body("fn report_front() {").contains("tap_handoff::unpack(FRONT_PASSED.swap(0, Ordering::Relaxed))"));
         assert_eq!(TAP.matches("FRONT_PASSED.").count(), 4, "stored for a key and a modifier tap, looked at and taken by the report");
+    }
+
+    /// A Mac asks no application which of its windows is in front while the host holds a mouse
+    /// button down in it — the developer's Mac test (2026-11-11) had the event loop stall 966 and
+    /// 1,012 ms on Logic's late answers during an amount gesture: `mouseDown` notes the application
+    /// its press goes to, asked before it goes; every release of that button lets go of it; and the
+    /// four frontmost-window questions look at the note first — `active_window` through
+    /// `front_memory::front_question`, whose rules are tested in `macos_front_memory`, the other three
+    /// by leaving the question unasked. Held where it is written: only a Mac runs it.
+    #[test]
+    fn a_mac_asks_no_frontmost_window_question_while_the_host_holds_a_button_down() {
+        const INPUT: &str = include_str!("macos/input.rs");
+        const AX: &str = include_str!("macos/ax.rs");
+        let body = |src: &'static str, sig: &str| -> &'static str {
+            let at = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = src[at..].find("\n}\n").unwrap();
+            &src[at..at + end]
+        };
+        let down = body(INPUT, "pub fn mouse_down(");
+        let asked = down.find("let pid = pressed_in(x, y);").expect("where the press lands");
+        assert!(asked < down.find("post_all(&built);").unwrap(), "asked before the press goes");
+        assert!(down.contains("PRESSES.pressed(button, pid);"));
+        for sig in ["pub fn mouse_up(", "pub fn mouse_click(", "pub fn mouse_drag("] {
+            assert!(body(INPUT, sig).contains("PRESSES.released(button);"), "{sig} does not let go of the press");
+        }
+        assert!(body(INPUT, "fn release(&mut self, _n: u8)").contains("PRESSES.released(self.button);"), "a double-click's release");
+        assert_eq!(INPUT.matches("PRESSES.released(").count(), 4);
+        assert!(body(INPUT, "pub(super) fn press_held_in(pid: i32)").contains("CGEventSource::button_state(SESSION, cg_button(&b))"));
+        let active = body(AX, "pub fn active_window() -> Option<WinInfo> {");
+        assert!(active.contains("front_question(m, pid, press, Instant::now(), || front_window_of(pid))"));
+        assert_eq!(active.matches("front_window_of(").count(), 1, "asked only through front_question");
+        for sig in ["pub(super) fn frontmost_window_element()", "pub fn foreground_window_id()", "pub fn foreground_window()"] {
+            let f = body(AX, sig);
+            let held = f.find("not_while_held(pid, ").unwrap_or_else(|| panic!("{sig} does not look at the press"));
+            let question = f.find("front_window_of(pid)").or_else(|| f.find("a_focused_window()")).unwrap();
+            assert!(held < question, "{sig} asks before it looks at the press");
+        }
+        // And those are all the frontmost-window questions there are.
+        assert_eq!(AX.matches("front_window_of(pid)").count(), 3);
+        assert_eq!(AX.matches("a_focused_window())").count(), 2, "the fall-back chain's and foreground_window's");
+        // A focus chain read short of its window during a press is read again once the press is let
+        // go: both places the chain asks for the window arm one round (`front_memory::Presses::
+        // focus_skipped`, tested in `macos_front_memory`), and the drain runs it in the ladder's one
+        // round as soon as no press is held there.
+        let chain = body(AX, "pub fn window_focus_chain() -> Vec<ControlInfo> {");
+        assert!(chain.contains("Some(p) => super::input::focus_after_press(p),"), "no focused element");
+        assert!(
+            chain.contains("} else if let Some(p) = front.filter(|&p| super::input::press_held_in(p).is_some()) {"),
+            "a focused element not walked up to its window"
+        );
+        assert_eq!(chain.matches("super::input::focus_after_press(p)").count(), 2);
+        assert!(body(INPUT, "pub(super) fn focus_after_press(pid: i32)").contains("PRESSES.focus_skipped(pid);"));
+        assert!(body(INPUT, "pub(super) fn focus_due_after_press() -> bool")
+            .contains("PRESSES.focus_due(|b| CGEventSource::button_state(SESSION, cg_button(&b)))"));
+        const QUEUE: &str = include_str!("macos/queue.rs");
+        let drain = body(QUEUE, "pub fn drain(events: &mut dyn HostEvents)");
+        let due = drain.find("let after_press = super::input::focus_due_after_press();").expect("asked by the drain");
+        assert!(due < drain.find("if due > 0 || after_busy || after_press {").unwrap());
     }
 
     /// The Mac tap's thread: the tap is created there, on that thread's own run loop, in the default
@@ -6025,7 +6124,15 @@ mod not_known_tests {
         let chain = body(AX, "pub fn window_focus_chain() -> Vec<ControlInfo> {");
         assert!(chain.contains("if skip_busy(p, \"focus_chain\") {\n            focus_after_busy(p);\n            return Vec::new();"), "skipped");
         assert!(chain.contains("note_busy(p);\n                    focus_after_busy(p);"), "the read of the focused element failed into it");
-        assert!(chain.contains("Some(p) => focus_after_busy(p),\n                    None => note_focus_unreadable(front, \"no focused element and no front window\"),"), "the window in front was not asked");
+        assert!(
+            chain.contains(concat!(
+                "Some(p) => focus_after_busy(p),\n",
+                "                    None => match front.filter(|&p| super::input::press_held_in(p).is_some()) {\n",
+                "                        Some(p) => super::input::focus_after_press(p),\n",
+                "                        None => note_focus_unreadable(front, \"no focused element and no front window\"),",
+            )),
+            "the window in front was not asked: for the quarantine, or for a press the host holds"
+        );
         let last = chain.find("for p in front.into_iter().chain([pid]) {\n        focus_after_busy(p);\n    }").expect("a link's read failed into it");
         assert!(chain.find("handles::adopt(&links, window);").unwrap() < last, "after every read of the chain");
         assert_eq!(chain.matches("focus_after_busy(").count(), 4);
@@ -6035,7 +6142,7 @@ mod not_known_tests {
         assert!(body(QUEUE, "pub fn arm_after_busy(until: Instant) {").contains("AFTER_BUSY.with(|a| a.set(Some(until)));"));
         let drain = body(QUEUE, "pub fn drain(events: &mut dyn HostEvents)");
         assert!(drain.contains("Some(at) if at <= now => {\n            a.set(None);\n            true\n        }"), "once, from its instant on");
-        assert!(drain.contains("if due > 0 || after_busy {\n        events.on_focus_change();\n    }"), "in the ladder's one round");
+        assert!(drain.contains("if due > 0 || after_busy || after_press {\n        events.on_focus_change();\n    }"), "in the ladder's one round");
         assert_eq!(QUEUE.matches("AFTER_BUSY.with(").count(), 2, "armed and taken, nowhere else");
     }
 }

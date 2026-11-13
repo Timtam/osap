@@ -538,6 +538,8 @@ The pointer is placed with `SetCursorPos` and then the button-down event is sent
 
 A movement event is posted before the press — or a **drag** event if a button is already held — so the press lands on a control that has been told the pointer is there.
 
+Before the press goes, the host asks which application it lands in: the owner of the window the system's hit test names at the point, or the application in front where it names none — one copy of the window server's list, a few milliseconds on the event loop. Until the host lets go of that button — this `mouseUp`, a `click` through the system's input (not a posted one, `via = "post"`), a `drag` or a double-click of the same button, or the host's release when the module stops — and while macOS reports the button down, that application is not asked which of its windows is in front: it is following the press in its own tracking loop and answers late, and [`host.window.active()`](./window.md#host-window-active-macos) serves the window it last described meanwhile.
+
 ## host.input.mouseUp(x, y, opts?) {#host-input-mouseup}
 
 **Signature:** `host.input.mouseUp(x: number, y: number, opts: { button?: "left" | "right" | "middle" }?) -> (boolean, Error?)`

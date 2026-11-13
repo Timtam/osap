@@ -271,6 +271,16 @@ static WATCHDOG_MISSING: AtomicBool = AtomicBool::new(false);
 /// The trace lines of the callback, for the observer to write while tracing is on
 /// ([`report_traces`]).
 static TRACES: Notes<TraceNote> = Notes::new(64);
+/// The unclaimed keys that type a character, counted while tracing is on and never named, since the
+/// observer last said how many ([`report_traces`]).
+static UNNAMED: AtomicU32 = AtomicU32::new(0);
+/// When the observer last said how many ([`UNNAMED_EVERY_MS`]).
+static UNNAMED_SAID_MS: AtomicU64 = AtomicU64::new(0);
+/// The least time between two counts of unclaimed character keys. Said once a turn of the run loop,
+/// the count came out once a keystroke — the loop turns every few milliseconds while keys come —
+/// and between the named lines (Tab, Return, Backspace) it gave each field's length, a password's
+/// too, and the typing's rhythm. Summed over ten seconds it says only that keys reached the tap.
+const UNNAMED_EVERY_MS: u64 = 10_000;
 
 /// Keycode + 1 of the modifier held with nothing pressed since, 0 when none is.
 static TAP_ARMED: AtomicU32 = AtomicU32::new(0);
@@ -371,9 +381,13 @@ pub(super) const RECHECK_SESSION: u32 = 4;
 /// Recorded in the callback — three relaxed atomic writes and a keycode lookup, nothing that
 /// locks, allocates or logs — and written by the observer on the main run loop, because a log
 /// line from inside the callback is exactly the kind of slowness that gets a tap switched off.
+///
+/// The last late key is kept with its modifiers ([`tap_handoff::pack`]) and named only as the trace
+/// names an unclaimed key ([`tap_handoff::late_key_words`]): a letter typed into any application
+/// on a slow Mac — a password's — is "a character key", never its vk.
 static LATE_KEYS: AtomicU32 = AtomicU32::new(0);
 static LATE_WORST_MS: AtomicU64 = AtomicU64::new(0);
-static LATE_LAST_VK: AtomicU32 = AtomicU32::new(0);
+static LATE_LAST_KEY: AtomicU64 = AtomicU64::new(0);
 static LAST_LATE_REPORT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// A key press this much older than the callback is reported. Well above a normal hand-over
@@ -390,9 +404,10 @@ extern "C" {
 /// `CLOCK_UPTIME_RAW`: `mach_absolute_time` in nanoseconds, not counting sleep.
 const CLOCK_UPTIME_RAW: u32 = 8;
 
-/// Notes a key press that reached the callback late. Called for every key-down; when the key
-/// was on time it costs the event's timestamp, two clock reads and the age arithmetic.
-fn note_lateness(ev: &CGEvent, keycode: u16) {
+/// Notes a key press (`keycode`, held with `mask`) that reached the callback late. Called for every
+/// key-down; when the key was on time it costs the event's timestamp, two clock reads and the age
+/// arithmetic.
+fn note_lateness(ev: &CGEvent, keycode: u16, mask: u8) {
     let ts = CGEvent::timestamp(Some(ev));
     // SAFETY: neither takes arguments that could be wrong; both read a clock.
     let (ticks, ns) = unsafe { (mach_absolute_time(), clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) };
@@ -405,7 +420,8 @@ fn note_lateness(ev: &CGEvent, keycode: u16) {
     }
     LATE_KEYS.fetch_add(1, Ordering::Relaxed);
     LATE_WORST_MS.fetch_max(ms, Ordering::Relaxed);
-    LATE_LAST_VK.store(keys::keycode_to_vk(keycode).unwrap_or(0), Ordering::Relaxed);
+    let vk = keys::keycode_to_vk(keycode).unwrap_or(tap_handoff::NO_VK);
+    LATE_LAST_KEY.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);
 }
 
 /// Writes what `note_lateness` gathered, at most once a second, from the idle main run loop.
@@ -415,7 +431,7 @@ fn report_lateness() {
     }
     let n = LATE_KEYS.swap(0, Ordering::Relaxed);
     let worst = LATE_WORST_MS.swap(0, Ordering::Relaxed);
-    let vk = LATE_LAST_VK.load(Ordering::Relaxed);
+    let key = tap_handoff::late_key_words(LATE_LAST_KEY.load(Ordering::Relaxed));
     if n == 0 {
         return;
     }
@@ -423,7 +439,7 @@ fn report_lateness() {
         "macos",
         &format!(
             "{n} key press(es) reached the event tap late, the worst {worst} ms after it was \
-             pressed (last vk {vk:#04x}) — the tap's own thread was late, which no work of the main \
+             pressed (last {key}) — the tap's own thread was late, which no work of the main \
              thread delays: the system handed the key over late (App Nap, or a Mac too busy to run \
              the tap's thread)"
         ),
@@ -1288,9 +1304,12 @@ unsafe extern "C-unwind" fn tap_callback(
     if etype != CGEventType::KeyDown {
         return pass;
     }
+    // The modifiers first: with Command held a letter is named by the layout's Command table, and
+    // the line about late keys names a key only as the trace would (`tap_handoff::late_key_words`).
+    let mask = mask_of(flags);
     // Every key-down, captured or not: the question is whether the THREAD delays keys, and a
     // key the overlay does not want waits in the same queue as one it does.
-    note_lateness(ev, keycode);
+    note_lateness(ev, keycode, mask);
 
     // Any ordinary key ends a pending modifier tap: "pressed and released with nothing in
     // between" is the whole definition, and this is the "in between".
@@ -1322,8 +1341,6 @@ unsafe extern "C-unwind" fn tap_callback(
         return std::ptr::null_mut();
     }
 
-    // The modifiers first: with Command held a letter is named by the layout's Command table.
-    let mask = mask_of(flags);
     // A shortcut of this application's on this key: its key-down is stamped with the counts once
     // it is counted, for Carbon's delivery to claim (`tap_queue::Shortcuts`). Not a repeat, which
     // Carbon does not deliver. Two relaxed loads for every other key.
@@ -1337,7 +1354,10 @@ unsafe extern "C-unwind" fn tap_callback(
         p
     };
     let Some(vk) = keys::keycode_to_vk_for(keycode, mask) else {
-        trace(TraceNote::NoVk(keycode));
+        // Nothing can claim it either. Named only as an unclaimed key would be: such a keycode
+        // types a character as often as not — the comma where a US keyboard has M, on a French
+        // one, or an ISO keyboard's section key.
+        trace_unclaimed(tap_handoff::NO_VK, mask, TraceNote::NoVk(keycode));
         return let_go();
     };
     let front = FOREGROUND.load(Ordering::Relaxed);
@@ -1350,7 +1370,12 @@ unsafe extern "C-unwind" fn tap_callback(
             // outside: the event never reached this tap, or it reached it and no module had
             // claimed that exact combination. Silence here made them indistinguishable, and the
             // Control-Option experiment turned on precisely that difference.
-            trace(TraceNote::Unclaimed(vk, mask));
+            //
+            // But only a key that types no character, or one held with Command or Control, is
+            // named: this tap sees every key typed into every application, and a line per letter
+            // is the text — the developer's Mac test (2026-11-11) logged his notes so. The rest are
+            // counted, and the count is said (`tap_handoff::unclaimed_note`).
+            trace_unclaimed(vk, mask, TraceNote::Unclaimed(vk, mask));
             return let_go();
         }
         Some(Capture::Pass { why, .. }) => {
@@ -1956,9 +1981,9 @@ fn stamp_shortcut(keycode: u16, mask: u8) {
 enum TraceNote {
     /// A key held since a capture took it repeated into one of our windows, and was swallowed.
     HeldRepeat(u16),
-    /// A keycode with no Win32 key.
+    /// A keycode with no Win32 key, held with Command or Control ([`trace_unclaimed`]).
     NoVk(u16),
-    /// A key nothing had claimed.
+    /// A key nothing had claimed that may be named ([`trace_unclaimed`]).
     Unclaimed(u32, u8),
     /// A key taken for a module.
     Captured(u32, u8, u32),
@@ -1972,6 +1997,21 @@ enum TraceNote {
 fn trace(note: TraceNote) {
     if logging::is_trace() {
         TRACES.push(note);
+    }
+}
+
+/// A key-down nothing claimed (`vk` with `mask`; [`tap_handoff::NO_VK`] for a keycode with no Win32
+/// key) while tracing is on: `note` for the observer when the key may be named, a count when it
+/// types a character ([`tap_handoff::unclaimed_note`]). One relaxed load otherwise.
+fn trace_unclaimed(vk: u32, mask: u8, note: TraceNote) {
+    if !logging::is_trace() {
+        return;
+    }
+    match tap_handoff::unclaimed_note(vk, mask) {
+        tap_handoff::Unclaimed::Named => TRACES.push(note),
+        tap_handoff::Unclaimed::Counted => {
+            UNNAMED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1991,6 +2031,14 @@ fn report_traces() {
     }
     if dropped > 0 {
         logging::trace("macos", || format!("tap: {dropped} more trace line(s) came between two turns of the main run loop than are kept"));
+    }
+    // The keys that type characters: how many, never which, and summed over at least
+    // UNNAMED_EVERY_MS — the first after a quiet spell at once.
+    if UNNAMED.load(Ordering::Relaxed) > 0 && due(&UNNAMED_SAID_MS, UNNAMED_EVERY_MS) {
+        let unnamed = UNNAMED.swap(0, Ordering::Relaxed);
+        logging::trace("macos", || {
+            format!("tap: {unnamed} unclaimed character key(s) since the last count, not named (a count at most every 10 s)")
+        });
     }
 }
 

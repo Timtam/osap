@@ -69,7 +69,7 @@ use crate::errors::{element, HostError};
 
 use super::budget::{may_read, Budget, SlowThisTurn, Walk};
 use super::question::not_known;
-use super::front_memory::{Memory, Recall};
+use super::front_memory::{front_question, Answer, Memory, Recall};
 use super::handles;
 use super::unanswered;
 use crate::backend::{ControlInfo, DumpNode, WinInfo};
@@ -248,6 +248,10 @@ thread_local! {
     /// When a served-from-memory answer was last written to the log, so the note appears
     /// without one line per pump tick.
     static LAST_REMEMBERED: Cell<Option<Instant>> = const { Cell::new(None) };
+
+    /// The press of the host's whose served window was last written to the log
+    /// ([`note_held`]), so the note appears once per press; 0 before the first.
+    static HELD_SAID: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Records what an application answered, so the next question has a fall-back if it stops.
@@ -367,6 +371,44 @@ fn note_remembered(pid: i32, age: Duration) {
             ),
         );
     }
+}
+
+/// Says that an answer came out of memory because the host holds a mouse button down in the
+/// application (press `press`, `input::press_held_in`) — once per press, at line level for the
+/// reason `note_remembered` gives: the window served may since have moved.
+fn note_held(pid: i32, age: Duration, press: u32) {
+    if HELD_SAID.with(|s| s.replace(press)) == press {
+        return;
+    }
+    crate::logging::line(
+        "macos",
+        &format!(
+            "active_window: not asking {} (pid {pid}) while the host holds a mouse button down in \
+             it — serving the window it last described, {} ms ago, until the button is let go",
+            exe_for_pid(pid),
+            age.as_millis()
+        ),
+    );
+}
+
+/// Whether to leave the frontmost-window question unasked of `pid` because the host holds a mouse
+/// button down in it (`input::press_held_in`): the application is following the host's own press in
+/// its tracking loop then, and answers late — 961 and 985 ms on the developer's Mac test
+/// (2026-11-11), Logic during VPS Avenger's amount gesture. Traced, as `skip_busy` is: it is asked
+/// on every tick. For the questions that are never answered from memory; `active_window` serves
+/// the remembered window instead (`front_memory::front_question`).
+fn not_while_held(pid: i32, what: &str) -> bool {
+    let Some(press) = super::input::press_held_in(pid) else {
+        return false;
+    };
+    crate::logging::trace("macos", || {
+        format!(
+            "{what}: not asking {} (pid {pid}) which window is in front while the host holds press \
+             {press} down in it",
+            exe_for_pid(pid)
+        )
+    });
+    true
 }
 
 /// How long an application that failed to answer is left alone.
@@ -2276,6 +2318,10 @@ pub(super) fn frontmost_window_element() -> Option<(CFRetained<AXUIElement>, i32
     if is_ours(pid) {
         return None;
     }
+    // Nor one of an application the host holds a mouse button down in: no answer then.
+    if not_while_held(pid, "frontmost_window_element") {
+        return None;
+    }
     match front_window_of(pid) {
         Front::Fresh(el) => Some((el, pid)),
         Front::Silent | Front::NoWindow => None,
@@ -2306,63 +2352,84 @@ pub fn active_window() -> Option<WinInfo> {
     // because a remembered answer is fast, and a fast line that does not say so reads as a
     // healthy application — which is the opposite of what it means.
     let mut from_memory = false;
-    let info = match front_window_of(pid) {
-        Front::Fresh(el) => {
-            // Interned BEFORE the snapshot, not after. It costs no call into the application
-            // — the handle table is local — and it is the only way to know afterwards WHICH
-            // window the application named, in the case where it named one and then stopped
-            // describing it. `win_info` interns the same element again and gets the same
-            // number back.
-            let named = handles::intern(el.clone(), pid, 0);
-            match win_info(el, false) {
-                Some(w) => {
-                    remember_front(pid, w.hwnd, Some(w.clone()));
-                    // The key tap holds a NUMBER rather than asking this question itself —
-                    // asking an application inside the tap callback is the cross-process call
-                    // that must never happen there. That number is told to it by two
-                    // notifications, and a notification that arrives while the application
-                    // is quarantined tells it nothing, so it can go stale and stay stale:
-                    // no further notification is due while the user works inside one plugin.
-                    // This is the same fact, resolved fresh, on the tick, for free. It costs
-                    // a lock held for a comparison — and a call into the system when the window's
-                    // application changed (`note_foreground`) — and it is what makes the gate
-                    // self-heal.
-                    //
-                    // Only on this arm on purpose: a REMEMBERED window is an answer about
-                    // geometry, not about which window has the keyboard now, and writing it
-                    // here would arm the gate from something nobody has confirmed.
-                    super::tap::note_foreground(w.hwnd);
-                    Some(w)
-                }
-                // `win_info` reads a dozen attributes of its own and any of them can be the
-                // one that times out, so the same rule applies a second time: the quarantine
-                // is what separates "no window" from "no answer".
-                None if is_busy(pid) => {
-                    let got = remembered_info(pid, Some(named));
-                    from_memory = got.is_some();
-                    got
-                }
-                None => {
-                    forget_front(pid);
-                    None
+    // And out of memory without asking, while the host holds a mouse button down in it: the
+    // application is following that press and answers late (`front_memory::front_question`). It
+    // is asked as before when the memory has nothing to stand behind.
+    let press = super::input::press_held_in(pid);
+    let mut held = false;
+    let answer = LAST_FRONT.with(|m| front_question(m, pid, press, Instant::now(), || front_window_of(pid)));
+    let info = match answer {
+        Answer::Held { info, age, press } => {
+            note_held(pid, age, press);
+            held = true;
+            Some(info)
+        }
+        Answer::Asked(front) => match front {
+            Front::Fresh(el) => {
+                // Interned BEFORE the snapshot, not after. It costs no call into the application
+                // — the handle table is local — and it is the only way to know afterwards WHICH
+                // window the application named, in the case where it named one and then stopped
+                // describing it. `win_info` interns the same element again and gets the same
+                // number back.
+                let named = handles::intern(el.clone(), pid, 0);
+                match win_info(el, false) {
+                    Some(w) => {
+                        remember_front(pid, w.hwnd, Some(w.clone()));
+                        // The key tap holds a NUMBER rather than asking this question itself —
+                        // asking an application inside the tap callback is the cross-process call
+                        // that must never happen there. That number is told to it by two
+                        // notifications, and a notification that arrives while the application
+                        // is quarantined tells it nothing, so it can go stale and stay stale:
+                        // no further notification is due while the user works inside one plugin.
+                        // This is the same fact, resolved fresh, on the tick, for free. It costs
+                        // a lock held for a comparison — and a call into the system when the window's
+                        // application changed (`note_foreground`) — and it is what makes the gate
+                        // self-heal.
+                        //
+                        // Only on this arm on purpose: a REMEMBERED window is an answer about
+                        // geometry, not about which window has the keyboard now, and writing it
+                        // here would arm the gate from something nobody has confirmed.
+                        super::tap::note_foreground(w.hwnd);
+                        Some(w)
+                    }
+                    // `win_info` reads a dozen attributes of its own and any of them can be the
+                    // one that times out, so the same rule applies a second time: the quarantine
+                    // is what separates "no window" from "no answer".
+                    None if is_busy(pid) => {
+                        let got = remembered_info(pid, Some(named));
+                        from_memory = got.is_some();
+                        got
+                    }
+                    None => {
+                        forget_front(pid);
+                        None
+                    }
                 }
             }
-        }
-        // Nothing was named here — the application was not asked at all — so there is no
-        // identity to check the memory against, and the memory is the best that exists.
-        Front::Silent => {
-            let got = remembered_info(pid, None);
-            from_memory = got.is_some();
-            got
-        }
-        Front::NoWindow => {
-            forget_front(pid);
-            None
-        }
+            // Nothing was named here — the application was not asked at all — so there is no
+            // identity to check the memory against, and the memory is the best that exists.
+            Front::Silent => {
+                let got = remembered_info(pid, None);
+                from_memory = got.is_some();
+                got
+            }
+            Front::NoWindow => {
+                forget_front(pid);
+                None
+            }
+        },
     };
     let ms = t.elapsed().as_millis();
     crate::logging::trace("macos", || {
-        let how = if from_memory { " (remembered — the application is not answering)" } else { "" };
+        let how = if held {
+            " (remembered — the host holds a mouse button down in the application)"
+        } else if from_memory {
+            " (remembered — the application is not answering)"
+        } else if press.is_some() {
+            " (asked although the host holds a mouse button down in it: nothing remembered to serve)"
+        } else {
+            ""
+        };
         match &info {
             Some(w) => format!(
                 "active_window: id {} '{}' class {} at {},{} {}x{} client {},{} {}x{} in \
@@ -2417,6 +2484,11 @@ pub fn foreground_window_id() -> Option<isize> {
     };
     if is_ours(pid) {
         return Some(super::own::front_id());
+    }
+    // Not asked while the host holds a mouse button down in it, and never from memory (below):
+    // not known then, as for an application that did not answer.
+    if not_while_held(pid, "foreground_window_id") {
+        return None;
     }
     match front_window_of(pid) {
         Front::Fresh(el) => {
@@ -2502,7 +2574,7 @@ pub fn foreground_window() -> Option<crate::backend::Foreground> {
         });
         return None;
     }
-    if skip_busy(pid, "foreground_window") {
+    if skip_busy(pid, "foreground_window") || not_while_held(pid, "foreground_window") {
         return None;
     }
     let app_el = app_element(pid);
@@ -3051,10 +3123,15 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
         Ok(None) => match frontmost_window_element() {
             Some((w, p)) => (Some(w), p),
             None => {
-                // Not while the application is quarantined as busy: that is no answer from it.
+                // Not while the application is quarantined as busy, nor while its window was not
+                // asked for because the host holds a mouse button down in it: neither is an answer
+                // from it, and each is read again when it ends.
                 match front.filter(|&p| is_busy(p)) {
                     Some(p) => focus_after_busy(p),
-                    None => note_focus_unreadable(front, "no focused element and no front window"),
+                    None => match front.filter(|&p| super::input::press_held_in(p).is_some()) {
+                        Some(p) => super::input::focus_after_press(p),
+                        None => note_focus_unreadable(front, "no focused element and no front window"),
+                    },
                 }
                 (None, 0)
             }
@@ -3126,6 +3203,10 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
                 client_w: cw,
                 client_h: ch,
             });
+        } else if let Some(p) = front.filter(|&p| super::input::press_held_in(p).is_some()) {
+            // Its window not asked for while the host holds a press in it: the chain ends short of it
+            // now, and is read again once the press is let go.
+            super::input::focus_after_press(p);
         }
     }
     // The links were interned before their window was reached; they lie in the window at the

@@ -31,6 +31,7 @@ use objc2_core_graphics::{
     CGScrollEventUnit, CGWarpMouseCursorPosition,
 };
 
+use super::front_memory::Presses;
 use super::{click_notes, keys, post_click};
 use crate::backend::{KeyRefusal, MouseButton};
 use crate::errors::{input, HostError};
@@ -51,6 +52,46 @@ const WINDOW_ID_FIELD: CGEventField = CGEventField(51);
 /// receiving application as one the user is holding. Neither is the per-application cached
 /// state that `GetKeyState` was on Windows and that cost a day of debugging there.
 const SESSION: CGEventSourceStateID = CGEventSourceStateID::CombinedSessionState;
+
+/// The mouse buttons the host holds down with `mouse_down`, each with the application its press went
+/// to, until the host lets go of that button ([`press_held_in`]).
+static PRESSES: Presses = Presses::new();
+
+/// The number of the press the host holds down in application `pid`, if it holds one: a button it
+/// pressed there with `mouse_down` and has not let go of since — with `mouse_up`, or a click, a drag
+/// or a double-click of the same button — and that is down in the session now, so that one the
+/// user's own hand let go of is not. The frontmost-window question is not put to that application
+/// meanwhile (`ax::active_window`, `front_memory::front_question`). Three atomic loads, and the
+/// session's button state for a press in `pid`: no call into any application. Any thread.
+pub(super) fn press_held_in(pid: i32) -> Option<u32> {
+    PRESSES.holding(pid, |b| CGEventSource::button_state(SESSION, cg_button(&b)))
+}
+
+/// A read of where the keyboard is in application `pid` went without its window, not asked for while
+/// the host held a press there (`ax::window_focus_chain`): one focus round once the press is let go
+/// ([`focus_due_after_press`], `front_memory::Presses::focus_skipped`).
+pub(super) fn focus_after_press(pid: i32) {
+    PRESSES.focus_skipped(pid);
+}
+
+/// Whether the focus round [`focus_after_press`] wanted is due: once, when the host holds no press in
+/// that application any more, let go of by the host or by the user's hand. Asked by the drain on
+/// every turn (`queue.rs`): one relaxed load while none is wanted, the session's button state while
+/// one is.
+pub(super) fn focus_due_after_press() -> bool {
+    PRESSES.focus_due(|b| CGEventSource::button_state(SESSION, cg_button(&b)))
+}
+
+/// The application a press at (x, y) goes to: the owner of the window the system's hit test names
+/// there, or the application in front where it names none. One copy of the window server's list,
+/// a few milliseconds, on the event loop; 0 for none.
+fn pressed_in(x: i32, y: i32) -> i32 {
+    super::ax::hit_window_at(x, y)
+        .and_then(super::ax::window_owner)
+        .map(|(pid, _)| pid)
+        .or_else(super::ax::frontmost_pid)
+        .unwrap_or(0)
+}
 
 thread_local! {
     /// One event source for the whole session.
@@ -343,6 +384,8 @@ pub fn mouse_click(x: i32, y: i32, button: MouseButton) -> Result<(), HostError>
         mouse_event(up, x, y, cg, Some(1))?,
     ];
     post_all(&built);
+    // Its release lets go of the button, held or not.
+    PRESSES.released(button);
     Ok(())
 }
 
@@ -430,6 +473,8 @@ impl crate::backend::double_click::Hand for Hand {
                 CGEvent::set_timestamp(Some(&up), CGEvent::timestamp(Some(&now)));
             }
             post(&up);
+            // On the `input-gesture` thread; the record is atomics.
+            PRESSES.released(self.button);
         }
         Ok(())
     }
@@ -542,6 +587,7 @@ pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) -> Re
         mouse_event(up, x2, y2, cg, Some(1))?,
     ];
     post_all(&built);
+    PRESSES.released(button);
     Ok(())
 }
 
@@ -551,7 +597,10 @@ pub fn mouse_down(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> 
     });
     let (down, _, _) = button_events(&button);
     let built = [glide_event(x, y)?, mouse_event(down, x, y, cg_button(&button), Some(1))?];
+    // Where it lands, asked before it goes: the press could bring another window over the point.
+    let pid = pressed_in(x, y);
     post_all(&built);
+    PRESSES.pressed(button, pid);
     Ok(())
 }
 
@@ -566,6 +615,7 @@ pub fn mouse_up(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
     // pointer all the way rather than on one that never heard it leave.
     let built = [glide_event(x, y)?, mouse_event(up, x, y, cg_button(&button), Some(1))?];
     post_all(&built);
+    PRESSES.released(button);
     Ok(())
 }
 

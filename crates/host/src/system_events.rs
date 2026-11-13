@@ -410,6 +410,36 @@ pub fn from_setting(spi: u32) -> Option<SystemEvent> {
     }
 }
 
+/// The `[system]` line of `WM_QUERYENDSESSION` (`query`) or `WM_ENDSESSION`, with the message's
+/// `wParam` and `lParam`. Windows ending the session — a shut-down, a restart, a log-off — ends the
+/// application with it, without the way out a Quit takes and without its lines, so a log that stops
+/// after this line ended with the session and not in a crash: both of the Windows tester's sessions
+/// of 2026-11-11 ended on a WebView2 process failing and no quit line, which this tells apart. The
+/// `ENDSESSION_*` flags of `lParam` (WinUser.h) as words; without the log-off flag it is a shut-down
+/// or a restart, which Windows does not tell apart. Nothing is decided by it. Pure.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn end_session_line(query: bool, wparam: usize, lparam: isize) -> String {
+    let flags = lparam as u32;
+    let how = if flags & 0x8000_0000 != 0 { "a log-off" } else { "a shut-down or a restart" }; // ENDSESSION_LOGOFF
+    let mut why = String::new();
+    if flags & 0x0000_0001 != 0 {
+        // ENDSESSION_CLOSEAPP
+        why.push_str(", the application asked to close (a file it uses is to be replaced, or the system serviced)");
+    }
+    if flags & 0x4000_0000 != 0 {
+        // ENDSESSION_CRITICAL
+        why.push_str(", forced");
+    }
+    match (query, wparam != 0) {
+        (true, _) => format!("Windows asks whether the session may end — {how}{why} (WM_QUERYENDSESSION)"),
+        (false, true) => format!(
+            "Windows is ending the session — {how}{why}: the application ends with it, without the lines of a \
+             Quit (WM_ENDSESSION)"
+        ),
+        (false, false) => "Windows is not ending the session after all (WM_ENDSESSION)".to_string(),
+    }
+}
+
 /// What the host does about one batch of events.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -653,6 +683,44 @@ mod tests {
         for spi in [0, 0x14, 0x44] {
             assert_eq!(from_setting(spi), None, "{spi:#x}");
         }
+    }
+
+    /// The session's end is a line of its own, for a shut-down or a restart (no flag), a log-off
+    /// (`ENDSESSION_LOGOFF`), an application asked to close (`ENDSESSION_CLOSEAPP`) and a forced end
+    /// (`ENDSESSION_CRITICAL`): the asking, the ending, and the end called off.
+    #[test]
+    fn the_sessions_end_says_what_ends_it() {
+        assert_eq!(
+            end_session_line(true, 0, 0),
+            "Windows asks whether the session may end — a shut-down or a restart (WM_QUERYENDSESSION)"
+        );
+        assert_eq!(
+            end_session_line(false, 1, 0),
+            "Windows is ending the session — a shut-down or a restart: the application ends with it, without the \
+             lines of a Quit (WM_ENDSESSION)"
+        );
+        // lParam is a sign-extended LPARAM; ENDSESSION_LOGOFF is its top bit.
+        let logoff = 0x8000_0000_u32 as i32 as isize;
+        assert_eq!(end_session_line(true, 0, logoff), "Windows asks whether the session may end — a log-off (WM_QUERYENDSESSION)");
+        assert!(end_session_line(false, 1, 0x8000_0000).starts_with("Windows is ending the session — a log-off: "));
+        let all = (0x8000_0000_u32 | 0x4000_0000 | 1) as i32 as isize;
+        assert_eq!(
+            end_session_line(true, 0, all),
+            "Windows asks whether the session may end — a log-off, the application asked to close (a file it uses is to \
+             be replaced, or the system serviced), forced (WM_QUERYENDSESSION)"
+        );
+        assert!(end_session_line(false, 1, 0x4000_0000).starts_with("Windows is ending the session — a shut-down or a restart, forced: "));
+        assert_eq!(end_session_line(false, 0, logoff), "Windows is not ending the session after all (WM_ENDSESSION)");
+        // Written by the hidden top-level window, which Windows sends both to (a message-only
+        // window gets neither), at once, and answered as any window answers them.
+        const WATCH: &str = include_str!("backend/hook_watch_thread.rs");
+        let at = WATCH.find("unsafe extern \"system\" fn broadcast_wndproc(").unwrap();
+        let wndproc = &WATCH[at..at + WATCH[at..].find("\n}\n").unwrap()];
+        assert!(wndproc.contains(
+            "WM_QUERYENDSESSION | WM_ENDSESSION => crate::logging::line(\n                \"system\",\n                \
+             &system_events::end_session_line(msg == WM_QUERYENDSESSION, wparam, lparam),"
+        ));
+        assert!(wndproc.ends_with("DefWindowProcW(hwnd, msg, wparam, lparam)"));
     }
 
     /// What the host and the backends do after each event, as a table: only the moments

@@ -112,9 +112,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     InternalGetWindowText, IsWindowVisible, KillTimer, PostMessageW, PostThreadMessageW,
     RegisterClassW, RegisterWindowMessageW, SetTimer, DEVICE_NOTIFY_CALLBACK, EVENT_OBJECT_FOCUS,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GA_ROOTOWNER,
-    HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_INPUT, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::hook_watch::{self, Change, HookAt, Move, Outcome, Place, Reason, Verdict, Witness};
@@ -1230,7 +1230,8 @@ unsafe extern "system" fn watch_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     }
 }
 
-/// The hidden top-level window's procedure: the broadcasts a message-only window does not get.
+/// The hidden top-level window's procedure: the broadcasts a message-only window does not get, and
+/// the session's end, which Windows sends to every top-level window and to no message-only one.
 /// Everything goes on to `DefWindowProcW` as well, which answers each as any window would.
 unsafe extern "system" fn broadcast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let caught = std::panic::catch_unwind(|| {
@@ -1240,6 +1241,13 @@ unsafe extern "system" fn broadcast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM
             WM_DPICHANGED => system(Some(SystemEvent::Scale)),
             WM_SETTINGCHANGE => system(system_events::from_setting(wparam as u32)),
             m if taskbar != 0 && m == taskbar => system(Some(SystemEvent::TaskbarCreated)),
+            // Only told to the log, here and at once: after `WM_ENDSESSION` the process can be
+            // ended at any moment, before the event loop takes anything. Answered by
+            // `DefWindowProcW` below, which objects to nothing.
+            WM_QUERYENDSESSION | WM_ENDSESSION => crate::logging::line(
+                "system",
+                &system_events::end_session_line(msg == WM_QUERYENDSESSION, wparam, lparam),
+            ),
             _ => {}
         }
     });

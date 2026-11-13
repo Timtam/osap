@@ -794,7 +794,6 @@ fn over_share(covered: i64, area: i64) -> String {
 
 /// One step of Windows' clock, which the times of [`input_facts`] are read on: two of them within it
 /// may be one input.
-#[cfg(any(windows, target_os = "macos", test))]
 const ONE_TICK_MS: u64 = 16;
 
 /// What the line of a decline says of the inputs before it ([`crate::backend::InputTimes`]), and
@@ -802,8 +801,8 @@ const ONE_TICK_MS: u64 = 16;
 /// event", and one that came within [`ONE_TICK_MS`] of the last input event is taken for it — the
 /// user's key (a key to quiet the speech during a trip, say), the host's own input, or neither (a
 /// pointer event, a key in a window of this application's, or another program's injected input).
-/// Empty where the platform does not say (a Mac). Pure.
-#[cfg(any(windows, target_os = "macos", test))]
+/// Empty where the platform does not say (a Mac). Pure. Also for a declined `host.window.focus`
+/// ([`window_focus_declined`]).
 fn input_facts(times: Option<crate::backend::InputTimes>) -> String {
     let Some(t) = times else {
         return String::new();
@@ -830,6 +829,23 @@ fn input_facts(times: Option<crate::backend::InputTimes>) -> String {
         });
     }
     out
+}
+
+/// The line of a `host.window.focus(id)` the system declined (`common::DECLINED`): the window in
+/// front now, and the inputs before the decline, as a page's declined `show` and `focus` say them
+/// ([`input_facts`]) — the Windows session (2026-11-11) had a plug-in's window declined three times,
+/// and the log said nothing of why. Pure; `lib.rs` writes it, with the module's id.
+pub(crate) fn window_focus_declined(
+    id: isize,
+    front: Option<crate::backend::Foreground>,
+    times: Option<crate::backend::InputTimes>,
+) -> String {
+    let front = match front {
+        Some(f) if f.id == id => "that window".to_string(),
+        Some(f) => format!("window {} of process {}", f.id, f.pid),
+        None => "no window".to_string(),
+    };
+    format!("host.window.focus({id}) was declined by the system; in front now: {front}{}", input_facts(times))
 }
 
 /// The foreground window, for a log line: the page itself, or another window by its id.
@@ -1618,6 +1634,38 @@ mod tests {
              a key from the keyboard 20 ms before"
         );
         assert_eq!(input_facts(None), "", "a Mac says nothing of them");
+    }
+
+    /// A declined `host.window.focus` says what is in front and which input came last, as a declined
+    /// page does — the Windows session (2026-11-11) had three of a plug-in's window and no word of
+    /// why — and only a decline does: the binding writes it, with the module's id, for the system's
+    /// refusal and for nothing else, asked as soon as the answer is in.
+    #[test]
+    fn a_declined_window_focus_says_which_input_came_last() {
+        use crate::backend::{Foreground, InputTimes};
+        let times = Some(InputTimes { last: Some(234), own: Some(5100), key: Some(234), keys_watched: true });
+        let other = Some(Foreground { id: 0x30a4c, pid: 7712, shown: true });
+        assert_eq!(
+            window_focus_declined(0x5e3b2, other, times),
+            "host.window.focus(385970) was declined by the system; in front now: window 199244 of process 7712; the \
+             last input event 234 ms before (GetLastInputInfo), the host's own last injected input 5100 ms before, a key \
+             from the keyboard 234 ms before — a key from the keyboard came last"
+        );
+        let itself = Some(Foreground { id: 0x5e3b2, pid: 7712, shown: true });
+        assert!(window_focus_declined(0x5e3b2, itself, times).contains("; in front now: that window; the last input"));
+        // A Mac says nothing of the inputs; nothing in front is said as such.
+        assert_eq!(window_focus_declined(9, None, None), "host.window.focus(9) was declined by the system; in front now: no window");
+        let api = crate::ocr_wiring_tests::body(include_str!("lib.rs"), concat!("fn install", "_host_api("));
+        let (_, binding) = crate::ocr_wiring_tests::bindings(api, "win").into_iter().find(|b| b.0 == "focus").expect("host.window.focus");
+        let decided = binding.find("let accepted = sh.backend.focus_window(id);").unwrap();
+        let line = binding
+            .find("if accepted.as_ref().is_err_and(|e| e.reason() == &errors::common::DECLINED) {")
+            .expect("the decline's line, for the system's refusal alone");
+        assert!(decided < line && line < binding.find("sh.bump_epoch();").unwrap(), "asked as soon as the answer is in");
+        assert!(binding.contains(
+            "webview_lua::window_focus_declined(id, sh.backend.foreground_window(), sh.backend.input_times())"
+        ));
+        assert!(binding.contains("logging::line(\"window\", &format!(\"[{module}] {said}\"));"));
     }
 
     /// The point in the middle of the page is probed before a page declined over `avoid` is hidden

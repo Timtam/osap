@@ -392,6 +392,17 @@ release, and at every change to the enabled set — before any module's claim, a
 when it is held; the reload key the same way. On a Mac it is also what follows a hotkey
 handler that could not be installed ([`host.hotkey.register`](api/hotkey.md#host-hotkey-register-errors)).
 
+**When Windows ends the session** — a shut-down, a restart or a log-off — the application is
+ended with it, without the way out above and without its lines. The log says so as Windows asks
+and as it ends the session, each in one line from then: `[system] Windows asks whether the
+session may end — a shut-down or a restart (WM_QUERYENDSESSION)`, then `[system] Windows is
+ending the session — a shut-down or a restart: the application ends with it, without the lines
+of a Quit (WM_ENDSESSION)`, with `a log-off` instead where it is one, and `the application asked
+to close (…)` or `forced` added where Windows says so; `[system] Windows is not ending the
+session after all (WM_ENDSESSION)` when the end is called off. A log that stops after the second
+line ended with the session, not in a crash. Nothing else is done about it, and the application
+does not object to the end.
+
 ### Uninstall
 
 Removes the selected module's files and disables it immediately. **Dependency-safe:**
@@ -585,7 +596,20 @@ seam that shows the rest of the window nothing but a row index.
 The platform's own settings — the ones about the application rather than about any module.
 On every system:
 
-- **Detailed (trace) logging** — takes effect immediately.
+- **Detailed (trace) logging** — takes effect immediately. It does not spell out the text typed
+  into other programs. On a Mac, where the event tap sees every key typed into any application,
+  a key no module claimed
+  is named (`tap: saw vk 0x25 mask 0, nothing had claimed it`) only when it types no character —
+  an arrow, Tab, Return or the keypad's Enter, Escape, an F-key, Home, End, Page Up, Page Down,
+  Delete or Forward Delete — or is held with Command or Control. Every other key, also one held
+  with Shift or Option alone (which type characters on a Mac), and a key with no Windows
+  equivalent, is counted and never named, and the count is written at most every ten seconds —
+  the first after a quiet spell at once — so that it shows neither a field's length nor the
+  rhythm of the typing: `tap: 37 unclaimed character key(s) since the last count, not named (a
+  count at most every 10 s)`. On Windows the keyboard hook traces no key nothing claimed. The
+  line about keys that reached the keyboard hook or the event tap late, which is written with
+  trace logging off too ([host.keys](api/keys.md)), names a key by the same rule: `vk 0x09` for
+  Tab, and `a character key, not named` for a letter.
 - **Save the images OCR was given** — takes effect immediately.
 - **Load modules not meant for this system** (their `supported_os` excludes it) — restart to
   apply.

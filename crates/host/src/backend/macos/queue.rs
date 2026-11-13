@@ -290,7 +290,10 @@ pub fn drain(events: &mut dyn HostEvents) {
         }
         _ => false,
     });
-    if due > 0 || after_busy {
+    // And the round wanted once the host let go of a press during which a read of where the
+    // keyboard is went without its window (`input::focus_after_press`).
+    let after_press = super::input::focus_due_after_press();
+    if due > 0 || after_busy || after_press {
         events.on_focus_change();
     }
 }

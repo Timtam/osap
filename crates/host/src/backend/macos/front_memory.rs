@@ -18,11 +18,23 @@
 //! overlay places its synthetic clicks inside that rectangle for somebody who cannot see
 //! where they land. So a remembered answer is served only while it can still be true: for
 //! the window the application itself last named, and not past [`STALE_LIMIT`].
+//!
+//! **And while the host holds a mouse button down in the application** ([`Presses`],
+//! [`front_question`]) it is served without asking at all. The application is then in its own
+//! tracking loop, following the press, and answers accessibility late: the developer's Mac test
+//! (2026-11-11) had Logic answer the frontmost-window question after 961 and 985 ms while VPS
+//! Avenger's amount gesture held its left button, stalling the event loop for 966 and 1,012 ms,
+//! and Page Up presses waited up to 946 ms for it — slow successes under the messaging timeout,
+//! which the quarantine never sees. What it is busy with is the host's own press, which moves no
+//! window of its own accord, so what it last described is served for as long as the press is held,
+//! under the same ceiling; with nothing to serve it is asked as before.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::backend::WinInfo;
+use crate::backend::{MouseButton, WinInfo};
 
 /// How old a remembered window may be before it stops being served.
 ///
@@ -169,6 +181,128 @@ impl Memory {
     fn len(&self) -> usize {
         self.entries.len()
     }
+}
+
+/// The mouse buttons the host holds down, each with the application its press went to.
+///
+/// One word per button: the press's number above the application's pid, 0 for a button the host
+/// does not hold. Atomics, because a double-click's release is made on the host's `input-gesture`
+/// thread, while every question is asked on the main thread.
+pub(crate) struct Presses {
+    held: [AtomicU64; 3],
+    /// The number the next press gets: from 1, so that 0 is a button not held.
+    next: AtomicU32,
+    /// The application a read of where the keyboard is went without its window in, while the host
+    /// held a press there ([`Presses::focus_skipped`]); 0 for none.
+    focus_after: AtomicI32,
+}
+
+/// The buttons in the order of [`Presses`]'s words.
+const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+
+const fn word_of(button: MouseButton) -> usize {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+    }
+}
+
+impl Presses {
+    pub(crate) const fn new() -> Self {
+        Presses {
+            held: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            next: AtomicU32::new(1),
+            focus_after: AtomicI32::new(0),
+        }
+    }
+
+    /// The host pressed `button` down in application `pid` (`host.input.mouseDown`). A pid of 0 or
+    /// less is no application's: the button then counts as not held.
+    pub(crate) fn pressed(&self, button: MouseButton, pid: i32) {
+        let word = if pid > 0 {
+            // Wraps after four billion presses; 0 is skipped, as it is no press.
+            let number = self.next.fetch_add(1, Ordering::Relaxed).max(1);
+            (u64::from(number) << 32) | u64::from(pid as u32)
+        } else {
+            0
+        };
+        self.held[word_of(button)].store(word, Ordering::Relaxed);
+    }
+
+    /// The host let go of `button`: its release, or a click, a drag or a double-click of the same
+    /// button, whose own release lets go of it.
+    pub(crate) fn released(&self, button: MouseButton) {
+        self.held[word_of(button)].store(0, Ordering::Relaxed);
+    }
+
+    /// The number of the press the host holds down in application `pid`: a button it pressed there,
+    /// has not let go of since, and that is down by the system's account (`down`), so that a button
+    /// the user's own hand let go of meanwhile is not held. `None` when it holds none there.
+    pub(crate) fn holding(&self, pid: i32, down: impl Fn(MouseButton) -> bool) -> Option<u32> {
+        if pid <= 0 {
+            return None;
+        }
+        BUTTONS.iter().find_map(|&button| {
+            let word = self.held[word_of(button)].load(Ordering::Relaxed);
+            (word != 0 && word as u32 == pid as u32 && down(button)).then_some((word >> 32) as u32)
+        })
+    }
+
+    /// A read of where the keyboard is in application `pid` went without its window, which was not
+    /// asked for while the host held a press there (`ax::window_focus_chain`): one focus round is
+    /// wanted once the host holds none there any more ([`Presses::focus_due`]), so that the chain
+    /// read short meanwhile is read again, as the quarantine's end brings one. The latest replaces
+    /// any before it: the latest read was of the application in front.
+    pub(crate) fn focus_skipped(&self, pid: i32) {
+        if pid > 0 {
+            self.focus_after.store(pid, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the focus round [`Presses::focus_skipped`] wanted is due now: once, as soon as the host
+    /// holds no press in that application (`down` as [`Presses::holding`] takes it), let go of by the
+    /// host or by the user's hand. One relaxed load while none is wanted.
+    pub(crate) fn focus_due(&self, down: impl Fn(MouseButton) -> bool) -> bool {
+        let pid = self.focus_after.load(Ordering::Relaxed);
+        if pid == 0 || self.holding(pid, down).is_some() {
+            return false;
+        }
+        self.focus_after.compare_exchange(pid, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
+/// What a frontmost-window question was answered with ([`front_question`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Answer<T> {
+    /// From memory, without asking the application: the host holds press `press` down in it.
+    /// `age` is the snapshot's, for the log.
+    Held { info: WinInfo, age: Duration, press: u32 },
+    /// Put to the application; what `ask` answered.
+    Asked(T),
+}
+
+/// One frontmost-window question of application `pid`. Not put to it while the host holds a mouse
+/// button down in it (`held`, the press's number, [`Presses::holding`]) and the memory serves its
+/// window — the window it last described, under [`STALE_LIMIT`] — which is the answer then, and
+/// `ask` is not called. Put to it with `ask` otherwise: no press held there, or nothing the memory
+/// stands behind (nothing remembered, no snapshot, or one past the ceiling), when a slow answer is
+/// better than none. The memory is only read here, and its borrow ends before `ask` runs, so `ask`
+/// may write to it.
+pub(crate) fn front_question<T>(
+    memory: &RefCell<Memory>,
+    pid: i32,
+    held: Option<u32>,
+    now: Instant,
+    ask: impl FnOnce() -> T,
+) -> Answer<T> {
+    if let Some(press) = held {
+        let recalled = memory.borrow().recall(pid, None, now);
+        if let Recall::Serve { info, age } = recalled {
+            return Answer::Held { info, age, press };
+        }
+    }
+    Answer::Asked(ask())
 }
 
 #[cfg(test)]
@@ -338,5 +472,182 @@ mod tests {
         assert!(m.len() < 90, "the dead ones were dropped");
         assert_eq!(m.recall(1, None, t), Recall::Nothing, "pid 1 is gone");
         assert!(matches!(m.recall(40, None, t), Recall::Serve { .. }), "pid 40 is not");
+    }
+
+    fn all_down(_: MouseButton) -> bool {
+        true
+    }
+
+    /// A press is held in the application it went to, until the host lets go of that button or the
+    /// system says it is up; each press has a number of its own, and no application's press is
+    /// none.
+    #[test]
+    fn a_press_is_held_in_its_application_until_it_is_let_go() {
+        let p = Presses::new();
+        assert_eq!(p.holding(7, all_down), None, "nothing pressed yet");
+        p.pressed(MouseButton::Left, 7);
+        let first = p.holding(7, all_down).expect("held in 7");
+        assert_eq!(p.holding(8, all_down), None, "not in another application");
+        assert_eq!(p.holding(7, |_| false), None, "the system says the button is up: the user's hand let go");
+        assert_eq!(p.holding(7, |b| b == MouseButton::Right), None, "another button down is not this press");
+        p.released(MouseButton::Right);
+        assert_eq!(p.holding(7, all_down), Some(first), "letting go of another button keeps it");
+        p.released(MouseButton::Left);
+        assert_eq!(p.holding(7, all_down), None, "let go of");
+        p.pressed(MouseButton::Right, 7);
+        let second = p.holding(7, all_down).expect("held again");
+        assert_ne!(second, first, "a new press, a new number");
+        assert_ne!(second, 0);
+        p.pressed(MouseButton::Right, 0);
+        assert_eq!(p.holding(7, all_down), None, "a press in no application holds nothing");
+        assert_eq!(p.holding(0, all_down), None);
+        assert_eq!(p.holding(-1, all_down), None);
+    }
+
+    /// A read of where the keyboard is that went without its window during a press wants one focus
+    /// round, due once the host holds no press in that application (let go of by the host, or by the
+    /// user's hand) and only once; none is due while the press is held, nor without such a read.
+    #[test]
+    fn a_focus_read_short_of_its_window_during_a_press_is_read_again_once_it_is_let_go() {
+        let p = Presses::new();
+        assert!(!p.focus_due(all_down), "nothing wanted");
+        p.pressed(MouseButton::Left, 7);
+        p.focus_skipped(7);
+        assert!(!p.focus_due(all_down), "the press still held");
+        assert!(!p.focus_due(all_down), "and still");
+        p.released(MouseButton::Left);
+        assert!(p.focus_due(all_down), "let go of by the host: due");
+        assert!(!p.focus_due(all_down), "once");
+        // The user's hand lets go: the system says the button is up.
+        p.pressed(MouseButton::Right, 7);
+        p.focus_skipped(7);
+        assert!(!p.focus_due(all_down));
+        assert!(p.focus_due(|_| false), "the button up by the system's account: due");
+        assert!(!p.focus_due(|_| false));
+        p.released(MouseButton::Right);
+        // A press in another application holds nothing of 7's; no application's pid wants nothing.
+        p.pressed(MouseButton::Left, 8);
+        p.focus_skipped(7);
+        assert!(p.focus_due(all_down), "no press held in 7");
+        p.focus_skipped(0);
+        p.focus_skipped(-1);
+        assert!(!p.focus_due(all_down));
+        // The latest read replaces the one before it.
+        p.focus_skipped(7);
+        p.focus_skipped(8);
+        assert!(!p.focus_due(all_down), "8's press is held");
+        p.released(MouseButton::Left);
+        assert!(p.focus_due(all_down));
+    }
+
+    /// While the host holds a press in the application, its window comes out of memory and the
+    /// application is not asked; without a press, or with nothing the memory stands behind, it is
+    /// asked as before.
+    #[test]
+    fn while_the_host_holds_a_press_in_an_application_its_window_comes_from_memory() {
+        let t = Instant::now();
+        let m = RefCell::new(Memory::default());
+        m.borrow_mut().remember(7, 100, Some(win(100, 10)), t, alive_always);
+        let asked = std::cell::Cell::new(0u32);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            "asked"
+        };
+        let at = t + Duration::from_millis(400);
+        match front_question(&m, 7, Some(3), at, ask) {
+            Answer::Held { info, age, press } => {
+                assert_eq!((info.x, age, press), (10, Duration::from_millis(400), 3));
+            }
+            other => panic!("expected the remembered window, got {other:?}"),
+        }
+        assert_eq!(asked.get(), 0, "the application was not asked");
+        assert_eq!(front_question(&m, 7, None, at, ask), Answer::Asked("asked"), "no press held: asked");
+        assert_eq!(front_question(&m, 8, Some(3), at, ask), Answer::Asked("asked"), "nothing remembered of 8: asked");
+        assert_eq!(
+            front_question(&m, 7, Some(3), t + STALE_LIMIT + Duration::from_millis(1), ask),
+            Answer::Asked("asked"),
+            "past the ceiling: asked, and the memory left as it was"
+        );
+        assert!(matches!(m.borrow().recall(7, None, at), Recall::Serve { .. }), "only read");
+        // An identity-only memory has no window to serve.
+        m.borrow_mut().remember(9, 300, None, t, alive_always);
+        assert_eq!(front_question(&m, 9, Some(4), at, ask), Answer::Asked("asked"), "no snapshot: asked");
+        assert_eq!(asked.get(), 4);
+        // `ask` may write to the memory: the read's borrow is over by then.
+        let wrote = front_question(&m, 9, None, at, || m.borrow_mut().remember(9, 300, Some(win(300, 30)), at, alive_always));
+        assert_eq!(wrote, Answer::Asked(()));
+        assert!(matches!(front_question(&m, 9, Some(5), at, || ()), Answer::Held { press: 5, .. }));
+    }
+
+    /// The amount gesture of the developer's Mac test (2026-11-11), against a fake accessibility
+    /// API: the application answers the frontmost-window question after 900 ms while a button is
+    /// down in it, as Logic did in its tracking loop, and in 3 ms otherwise. The event loop asks at
+    /// every tick of 16 ms and at every Page Up the module handles; the host presses the knob, Page
+    /// Up is held for a second, and the host lets go. No iteration takes more than 50 ms while the
+    /// press is held, the application is not asked meanwhile, and it is asked again once the
+    /// button is up. A press made with nothing remembered pays the slow answer once, and is served
+    /// after it.
+    #[test]
+    fn the_amount_gesture_stalls_no_iteration_against_an_application_that_answers_after_900_ms() {
+        const LOGIC: i32 = 31;
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let button_down = std::cell::Cell::new(false);
+        let asked = std::cell::Cell::new(0u32);
+        let memory = RefCell::new(Memory::default());
+        let presses = Presses::new();
+        // One question as `ax::active_window` puts it: from memory while a press is held, and
+        // otherwise asked of the fake, which moves the clock on and is remembered. What it took.
+        let question = || {
+            let before = clock.get();
+            let held = presses.holding(LOGIC, |_| button_down.get());
+            let answer = front_question(&memory, LOGIC, held, clock.get(), || {
+                asked.set(asked.get() + 1);
+                let took = if button_down.get() { 900 } else { 3 };
+                clock.set(clock.get() + Duration::from_millis(took));
+                win(100, 10)
+            });
+            if let Answer::Asked(info) = answer {
+                memory.borrow_mut().remember(LOGIC, 100, Some(info), clock.get(), alive_always);
+            }
+            clock.get() - before
+        };
+        let tick = || clock.set(clock.get() + Duration::from_millis(16));
+        for _ in 0..5 {
+            assert_eq!(question(), Duration::from_millis(3), "before the press: asked, quickly");
+            tick();
+        }
+        // The press: the host's mouseDown on the knob, and the button down in the session.
+        presses.pressed(MouseButton::Left, LOGIC);
+        button_down.set(true);
+        let before_hold = asked.get();
+        let mut worst = Duration::ZERO;
+        for i in 0..62 {
+            worst = worst.max(question());
+            if i % 3 == 0 {
+                // A Page Up handled in that iteration asks too, as the second stall's did.
+                worst = worst.max(question());
+            }
+            tick();
+        }
+        assert!(worst <= Duration::from_millis(50), "an iteration took {worst:?} while the press was held");
+        assert_eq!(asked.get(), before_hold, "the application was asked while the host held its button");
+        // The host lets go (`host.input.mouseUp`).
+        presses.released(MouseButton::Left);
+        button_down.set(false);
+        assert_eq!(question(), Duration::from_millis(3), "asked again once the button is up");
+        assert_eq!(asked.get(), before_hold + 1);
+
+        // A press with nothing remembered of the application: the slow answer once, then served.
+        memory.borrow_mut().forget(LOGIC);
+        presses.pressed(MouseButton::Left, LOGIC);
+        button_down.set(true);
+        assert_eq!(question(), Duration::from_millis(900), "nothing to serve: asked, slowly");
+        tick();
+        for _ in 0..30 {
+            assert_eq!(question(), Duration::ZERO, "then served");
+            tick();
+        }
+        assert_eq!(asked.get(), before_hold + 2);
     }
 }

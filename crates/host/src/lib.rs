@@ -8499,6 +8499,14 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             // front (said once in the log).
             sh.note_acting(lua, "host.window.focus");
             let accepted = sh.backend.focus_window(id);
+            // A decline says what was in front and which input came last, as a page's declined
+            // `show` does (webview_lua.rs): Windows lets a program take the front when it took the
+            // last input. Asked as soon as the answer is in, for the system's refusal alone.
+            if accepted.as_ref().is_err_and(|e| e.reason() == &errors::common::DECLINED) {
+                let module = sh.ids.borrow().get(idx).cloned().unwrap_or_default();
+                let said = webview_lua::window_focus_declined(id, sh.backend.foreground_window(), sh.backend.input_times());
+                logging::line("window", &format!("[{module}] {said}"));
+            }
             // A focus change is a fresh observation of the world, so the cache that served
             // the last one is turned over — the same way a click does it. Without this, a
             // module asking `focusChain()` right after this call, to find out whether the
