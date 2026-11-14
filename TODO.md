@@ -3393,7 +3393,17 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       release) for the Mac's 1.22, or onnxruntime-win-x64-1.31.0.zip (82,887,349 bytes,
       sha256:3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195), both from
       https://github.com/microsoft/onnxruntime/releases.
-- [ ] **Before Rust 1.100: `copy-dylibs` and the tests.** ort 2.0.0-rc.14's notes: under the v2
+- [ ] **Rust 1.100 has come: Windows CI is pinned to 1.99.1 (2026-11-14).** GitHub's stable
+      became 1.100 on 2026-11-09, and the first Windows run on it (43529461007) failed before
+      compiling the host: rc.10's `copy-dylibs` goes three levels up from OUT_DIR, which in
+      Cargo's new per-unit layout (`<profile>/build/<package>/<hash>/out`) is `<profile>/build`,
+      so it places DirectML.dll there and then panics on `<profile>/build/examples`
+      (ort-sys build.rs:126, "The system cannot find the path specified"). Cargo keeps no way
+      back to the old layout. `windows-build.yml` now installs 1.99.1, the toolchain of the last
+      green run; the Mac job stays on stable (`load-dynamic`, it copies nothing). This PC breaks
+      the same way at its first 1.100 build, so it stays on 1.99 until one of the ways above is
+      taken (Microsoft's onnxruntime.dll loaded at run time, or rc.14 or later once the AVX floor
+      is settled); then the pin goes. Written before it came: ort 2.0.0-rc.14's notes: under the v2
       build-dir layout, test executables no longer see the DLLs `copy-dylibs` places, and
       Windows' test executables import DirectML.dll; rc.10, which main stays on, predates that
       fix. Look again when the toolchain moves: if Windows' tests stop finding DirectML.dll, that

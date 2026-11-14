@@ -51,7 +51,17 @@ jobs:
           # NOT recursive: prism nests godot-cpp, 8 MB this configuration never builds.
           submodules: true
 
-      - uses: dtolnay/rust-toolchain@stable
+      # 1.99.1, not stable: Cargo 1.100 (2026-11-09) gives every build unit a directory of its
+      # own (<profile>/build/<package>/<hash>/out), and `ort-sys` 2.0.0-rc.10's `copy-dylibs`
+      # finds the profile directory by going three levels up from OUT_DIR, which now lands in
+      # <profile>/build. Its copy of DirectML.dll then fails ("The system cannot find the path
+      # specified"), and package.ps1 would not find the DLL beside the executable either.
+      # `ort` stays at rc.10 (rc.11 and later need AVX before main runs), so the toolchain
+      # waits instead; TODO.md has the lasting fix. The Mac job keeps stable: it loads ONNX
+      # Runtime at run time (`load-dynamic`) and copies nothing.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
 
       # wxWidgets is compiled from source by wxdragon's build script and is by far the longest
       # part of this job. Actions evicts a cache after 7 days without a hit, so a job that
