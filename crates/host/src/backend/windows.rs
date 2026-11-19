@@ -18,11 +18,12 @@ use super::hook_watch;
 use super::hook_watch_thread;
 use super::hotkey_hook::{self, Down, Mods, OsPress, Route, NO_ID};
 use super::{
-    capture_decision, menu_flag_owners, scope_of, Backend, Capture, CaptureFn, CaptureSource,
-    CapturedImage, CompareFn, Captured, ControlInfo, HostEvents, MouseButton, OcrLine, OcrShot,
-    OcrText, OcrThread, OcrWord, OcrWorker, OwnerKeys, Pressed, Recognise, Taken, WinInfo, CAPTURE_FAILED,
+    capture_decision, keypad_enter_as, menu_flag_owners, menu_taken, scope_of, Backend, Capture, CaptureFn, CaptureSource,
+    CapturedImage, CompareFn, Captured, ControlInfo, HostEvents, KeyRefusal, MouseButton, OcrLine, OcrShot,
+    OcrText, OcrThread, OcrWord, OcrWorker, OwnerKeys, Pressed, Recognise, Taken, WinInfo, capture_failed,
     DUPLICATION_UNANSWERED,
 };
+use crate::errors::{self, HostError};
 use crate::ocr::plan::{self, Plan};
 use crate::ocr::types::Rect;
 
@@ -36,7 +37,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -165,6 +166,25 @@ impl HeldBits {
         self.0[word].load(Ordering::Relaxed) & bit != 0
     }
 
+    /// A key-down the hook took as `ck`, the key the captures know it as: whether it repeats one
+    /// that is still held ([`HeldBits::taken_down`]). The keypad's Enter (`keypad_enter`) repeats
+    /// one held under either of its names, Return or NumpadEnter: a capture of NumpadEnter that
+    /// came into scope or went out of it while the key was held makes its next repeat the other
+    /// name ([`super::keypad_enter_as`]), and that is still the same press.
+    fn taken_down_as(&self, ck: u32, keypad_enter: bool) -> bool {
+        let either = keypad_enter && (self.is_held(super::VK_RETURN) || self.is_held(super::VK_NUMPAD_ENTER));
+        self.taken_down(ck) || either
+    }
+
+    /// A key-up of `vk`, whatever happened to it — of both of the keypad's Enter's names
+    /// (`keypad_enter`), since it went down as whichever a capture in scope made it then.
+    fn key_up(&self, vk: u32, keypad_enter: bool) {
+        self.up(vk);
+        if keypad_enter {
+            self.up(super::VK_NUMPAD_ENTER);
+        }
+    }
+
     fn clear(&self) {
         for w in &self.0 {
             w.store(0, Ordering::Relaxed);
@@ -186,6 +206,12 @@ static KEPT_BACK: HeldBits = HeldBits::new();
 /// program in front (`pass_on_key`). The hook lets an event carrying it through untouched, before
 /// anything else: no capture takes it, and it is no press, hold or tap of the user's. "PASS".
 const PASS_ON_MARK: usize = 0x5041_5353;
+/// What `dwExtraInfo` carries on every key event `host.input.send` sends (`key_send`). It changes
+/// nothing about how the hook takes the key — a capture takes it and a hotkey matches it as if it
+/// were typed, and let through it counts in [`LET_THROUGH`] — but a key-down that carries it is
+/// left out of [`TAPS_THROUGH`], so a key a module sends ends no count of quick repeats (taps.rs).
+/// "SEND".
+const SEND_MARK: usize = 0x5345_4E44;
 /// How many key-downs the hook has let go on towards the program, wrapping: every key-down that is
 /// not a modifier's and that it does not swallow — typed keys no capture took, keys let through for
 /// a menu or a screen reader, a held key's repeats, keys another program or this one's `host.input`
@@ -197,13 +223,28 @@ const PASS_ON_MARK: usize = 0x5041_5353;
 /// reached the program first (`crate::backend::NotPassed::Overtaken`). One relaxed add per
 /// key-down.
 static LET_THROUGH: AtomicU32 = AtomicU32::new(0);
+/// The key-downs of [`LET_THROUGH`] that end a count of quick repeats: all but those marked
+/// [`SEND_MARK`], wrapping. Each press carries it beside [`LET_THROUGH`]'s
+/// (`crate::backend::Pressed::taps_seq`). A count of its own rather than a count of the keys sent,
+/// taken from `LET_THROUGH`'s: a press whose counts the pump reads — a `WM_HOTKEY`'s — reads each
+/// with one load, never two counts a key the hook lets go on just then moves one after the other.
+/// One relaxed add per key-down it counts.
+static TAPS_THROUGH: AtomicU32 = AtomicU32::new(0);
+
+/// The two counts of key-downs a press carries: [`LET_THROUGH`]'s and [`TAPS_THROUGH`]'s.
+type Through = (u32, u32);
+
+/// The two counts of key-downs let through so far, as a press carries them ([`Through`]).
+fn through() -> Through {
+    (LET_THROUGH.load(Ordering::Relaxed), TAPS_THROUGH.load(Ordering::Relaxed))
+}
 /// Hotkey presses, drained by the pump: ids the message-only window proc received as
 /// `WM_HOTKEY` on the pump's thread, and ids the keyboard hook matched itself on its own (see
 /// `hotkey_hook`), each with the way it came, so that the pump can tell the two deliveries of
-/// one press apart, and the count of key-downs let through when it came ([`LET_THROUGH`]: as the
+/// one press apart, and the counts of key-downs let through when it came ([`through`]: as the
 /// hook matched it, or as `WM_HOTKEY` reached the window). Drained in place rather than taken, so
 /// its capacity stays.
-static HOTKEY_QUEUE: Mutex<Vec<(i32, Route, u32)>> = Mutex::new(Vec::new());
+static HOTKEY_QUEUE: Mutex<Vec<(i32, Route, Through)>> = Mutex::new(Vec::new());
 /// The end of a stall the host's guard ended in a stop (`drop_queued_input`): a `RegisterHotKey`
 /// press stamped at or before this tick is dropped when the next pump drains it — its `WM_HOTKEY`
 /// was posted to the stalled thread and reaches [`HOTKEY_QUEUE`] only after the stall. The tick in
@@ -211,6 +252,16 @@ static HOTKEY_QUEUE: Mutex<Vec<(i32, Route, u32)>> = Mutex::new(Vec::new());
 /// pump's thread like the stop.
 static DROP_OS_UNTIL: AtomicU64 = AtomicU64::new(0);
 const DROP_ARMED: u64 = 1 << 32;
+/// When this application last injected input: the tick (`GetTickCount`) of its last `SendInput`
+/// Windows took any event of ([`note_sent`]), in the low 32 bits, [`STAMPED`] once there was one.
+/// Written wherever `SendInput` is called — the pump, the input threads, the hook.
+static LAST_SENT: AtomicU64 = AtomicU64::new(0);
+/// When the keyboard last sent a key event that nothing injected, pressed or let go, as the hook
+/// saw it go by: the event's own tick, [`STAMPED`] once there was one. Its time only, never which
+/// key: nothing the user typed reaches the log. Written by the hook's thread.
+static LAST_KEY: AtomicU64 = AtomicU64::new(0);
+/// The mark of a stamp in [`LAST_SENT`] and [`LAST_KEY`]: 0 is "none since the start".
+const STAMPED: u64 = 1 << 32;
 /// The hotkeys Windows GRANTED, matched in the hook as well as by `RegisterHotKey` — see
 /// `hotkey_hook` for why. `None` until the first grant, which is also the table's only
 /// allocation. Filed and removed by the pump; the hook looks combinations up and keeps its
@@ -238,6 +289,9 @@ thread_local! {
     /// (The pump.) The window that was in front when the last "arrived through RegisterHotKey"
     /// line was written, so that it is written once per window rather than once per press.
     static MISS_LOGGED_FOR: Cell<isize> = const { Cell::new(0) };
+    /// (The pump.) When the last pump began taking the queued presses, [`HOTKEY_QUEUE`] first and
+    /// [`KEY_QUEUE`] after it (`Backend::input_taken_at`).
+    static INPUT_TAKEN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// A hotkey has been filed in [`HOOK_HOTKEYS`] at some point, so the hook consults it. Set
@@ -300,9 +354,42 @@ const VK_MASK_KEY: u16 = 0xFF;
 /// ([`forget_keys_held_out_of_sight`]), and a captured key let through because of it says so
 /// in the log, with how long ago the modifier was seen going down (`report_capture_passes`).
 static SCREEN_READER_MOD_DOWN: AtomicBool = AtomicBool::new(false);
+/// [`SCREEN_READER_MOD_DOWN`] as Insert and Caps Lock alone set it: the record numpad zero's own
+/// key is asked against ([`reader_recorded`]). Numpad zero is the one of the three keys a spec
+/// names, and the record holds its own key-down too: asked against the whole record, every press
+/// of a capture or a hotkey of it would read as made with a screen reader's key held. Cleared with
+/// the record by any of the three going up, and forgotten with it.
+static SCREEN_READER_MOD_OTHER: AtomicBool = AtomicBool::new(false);
 /// The tick at which the hook last saw a screen reader's modifier go down, for the log line
 /// that says a captured key was let through because of it.
 static SCREEN_READER_MOD_DOWN_AT: AtomicU32 = AtomicU32::new(0);
+
+/// A key event of a screen reader's modifier — Insert, numpad zero or Caps Lock — entered in the
+/// hook's record of them ([`SCREEN_READER_MOD_DOWN`], [`SCREEN_READER_MOD_OTHER`]): a key-down sets
+/// it, a key-up of any of them clears it. Not one `host.input.send` sent (the hook does not call
+/// this for one): a module's numpad zero, down and up, would otherwise clear the record of an
+/// Insert the user holds.
+fn note_reader_key(vk: u32, is_down: bool, now: u32) {
+    if is_down {
+        SCREEN_READER_MOD_DOWN_AT.store(now, Ordering::Relaxed);
+    }
+    SCREEN_READER_MOD_DOWN.store(is_down, Ordering::Relaxed);
+    if vk != 0x60 || !is_down {
+        SCREEN_READER_MOD_OTHER.store(is_down, Ordering::Relaxed);
+    }
+}
+
+/// Whether the hook's record has a screen reader's modifier held, for a key event of `vk`: numpad
+/// zero's own is asked against the record without its own key-down ([`SCREEN_READER_MOD_OTHER`]),
+/// so its repeats are no press made with itself held, and an Insert or a Caps Lock seen going down
+/// before it still sends it to the screen reader.
+fn reader_recorded(vk: u32) -> bool {
+    if vk == 0x60 {
+        SCREEN_READER_MOD_OTHER.load(Ordering::Relaxed)
+    } else {
+        SCREEN_READER_MOD_DOWN.load(Ordering::Relaxed)
+    }
+}
 
 static KEY_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static FG_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -515,14 +602,14 @@ pub(super) fn capture_screen(x: i32, y: i32, w: i32, h: i32) -> Option<CapturedI
 /// Standard is `capture_screen` per region, exactly as before this existed. Duplication sends
 /// every region in one request (one GPU sync for all of them) and, when it cannot answer,
 /// either reads the standard way or fails each region with the reason, as the module's
-/// `fallback` says. The error is a sentence that begins with [`CAPTURE_FAILED`] — for a request
-/// duplication did not answer, with [`DUPLICATION_UNANSWERED`].
-fn capture_all(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Result<CapturedImage, String>> {
+/// `fallback` says. The error is a capture error ([`capture_failed`]) — for a request duplication
+/// did not answer, one that begins with [`DUPLICATION_UNANSWERED`] ([`unanswered`]).
+fn capture_all(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Result<CapturedImage, HostError>> {
     let CaptureSource::Duplication { or_standard } = src else {
         // Exactly the read every module has always had.
         return regions
             .iter()
-            .map(|&(x, y, w, h)| capture_screen(x, y, w, h).ok_or_else(|| CAPTURE_FAILED.to_string()))
+            .map(|&(x, y, w, h)| capture_screen(x, y, w, h).ok_or_else(capture_failed))
             .collect();
     };
     match duplicate(regions) {
@@ -538,25 +625,35 @@ fn capture_all(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Resu
 }
 
 /// The standard read of one region, standing in for duplication.
-fn standard_instead(&(x, y, w, h): &(i32, i32, i32, i32)) -> Result<CapturedImage, String> {
+fn standard_instead(&(x, y, w, h): &(i32, i32, i32, i32)) -> Result<CapturedImage, HostError> {
     // Too large for the duplication path is too large for its fallback too: GDI is protected
     // from a 14 GB allocation only by its bitmap creation happening to fail first. (A module
     // that reads the standard way keeps exactly the read it always had, without this limit.)
     if w > 0 && h > 0 && !dxgi::fits(w, h) {
-        return Err(format!("{CAPTURE_FAILED}: {}", Fallback::TooLarge.describe()));
+        return Err(too_large());
     }
-    capture_screen(x, y, w, h).ok_or_else(|| CAPTURE_FAILED.to_string())
+    capture_screen(x, y, w, h).ok_or_else(capture_failed)
 }
 
 /// The error a read gets when duplication could not answer and the module forbade the
-/// fallback. It begins with [`DUPLICATION_UNANSWERED`], which is how the OCR binding tells it
-/// from every other failure — a degenerate or oversized region still raises.
-fn unanswered(why: Fallback) -> String {
-    format!("{DUPLICATION_UNANSWERED} — {}", why.describe())
+/// fallback: its message begins with [`DUPLICATION_UNANSWERED`], its code is its tail's
+/// (`Fallback::reason`). A region too large for duplication is never sent to it, and is told so
+/// as the standard path tells it ([`too_large`]).
+fn unanswered(why: Fallback) -> HostError {
+    match why {
+        Fallback::TooLarge => too_large(),
+        _ => HostError::with(why.reason(), format!("{DUPLICATION_UNANSWERED} — {}", why.describe())),
+    }
+}
+
+/// What a region too large for desktop duplication is told, by duplication and by its fallback
+/// alike: `screen capture failed: the region is larger than 40 million pixels`.
+fn too_large() -> HostError {
+    HostError::with(&errors::screen::CAPTURE_TOO_LARGE, format!("{}: {}", capture_failed(), Fallback::TooLarge.describe()))
 }
 
 /// Every region through desktop duplication in ONE request — or the reason nothing came back.
-fn duplicate(regions: &[(i32, i32, i32, i32)]) -> Result<Vec<Result<CapturedImage, String>>, Fallback> {
+fn duplicate(regions: &[(i32, i32, i32, i32)]) -> Result<Vec<Result<CapturedImage, HostError>>, Fallback> {
     duplicate_with(regions, dxgi::capture)
 }
 
@@ -569,17 +666,9 @@ fn duplicate(regions: &[(i32, i32, i32, i32)]) -> Result<Vec<Result<CapturedImag
 fn duplicate_with(
     regions: &[(i32, i32, i32, i32)],
     read: impl FnOnce(&[(i32, i32, i32, i32)]) -> Result<Vec<CapturedImage>, Fallback>,
-) -> Result<Vec<Result<CapturedImage, String>>, Fallback> {
-    let mut out: Vec<Result<CapturedImage, String>> = regions
-        .iter()
-        .map(|&(_, _, w, h)| {
-            Err(if w > 0 && h > 0 {
-                format!("{CAPTURE_FAILED}: {}", Fallback::TooLarge.describe())
-            } else {
-                CAPTURE_FAILED.to_string()
-            })
-        })
-        .collect();
+) -> Result<Vec<Result<CapturedImage, HostError>>, Fallback> {
+    let mut out: Vec<Result<CapturedImage, HostError>> =
+        regions.iter().map(|&(_, _, w, h)| Err(if w > 0 && h > 0 { too_large() } else { capture_failed() })).collect();
     let asked: Vec<usize> =
         (0..regions.len()).filter(|&i| dxgi::fits(regions[i].2, regions[i].3)).collect();
     if asked.is_empty() {
@@ -596,7 +685,7 @@ fn duplicate_with(
 /// The image worker's capture routine (`Backend::capture_fn`): a plain `fn`, so it is `Send`,
 /// and the duplication state it reaches is the engine thread's, not this backend's. Never the
 /// event loop's.
-fn capture_on_worker(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Result<CapturedImage, String>> {
+fn capture_on_worker(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Result<CapturedImage, HostError>> {
     crate::loop_guard::off_loop_screen("the image worker's capture");
     capture_all(regions, src)
 }
@@ -607,9 +696,9 @@ fn capture_on_worker(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Ve
 /// recording the path that actually answered it — `Duplication` only for a picture duplication
 /// gave, `Gdi` for the standard path and for the fallback to it. The same decisions as
 /// `capture_all`, fallback and reasons included.
-fn frames_all(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Result<Frame, String>> {
+fn frames_all(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Result<Frame, HostError>> {
     frames_with(regions, src, duplicate, |&(x, y, w, h)| {
-        capture_screen(x, y, w, h).ok_or_else(|| CAPTURE_FAILED.to_string())
+        capture_screen(x, y, w, h).ok_or_else(capture_failed)
     })
 }
 
@@ -618,15 +707,15 @@ fn frames_all(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Vec<Resul
 fn frames_with(
     regions: &[(i32, i32, i32, i32)],
     src: CaptureSource,
-    dup: impl FnOnce(&[(i32, i32, i32, i32)]) -> Result<Vec<Result<CapturedImage, String>>, Fallback>,
-    gdi: impl Fn(&(i32, i32, i32, i32)) -> Result<CapturedImage, String>,
-) -> Vec<Result<Frame, String>> {
+    dup: impl FnOnce(&[(i32, i32, i32, i32)]) -> Result<Vec<Result<CapturedImage, HostError>>, Fallback>,
+    gdi: impl Fn(&(i32, i32, i32, i32)) -> Result<CapturedImage, HostError>,
+) -> Vec<Result<Frame, HostError>> {
     // The moment the picture came back, and a picture exactly the region's size or none: a
     // frame is read by index arithmetic, and a short one must never be kept.
-    let kept = |r: &(i32, i32, i32, i32), img: Result<CapturedImage, String>, via: FrameVia| {
+    let kept = |r: &(i32, i32, i32, i32), img: Result<CapturedImage, HostError>, via: FrameVia| {
         img.and_then(|img| {
             Frame::from_image(Rect::from_tuple(*r), img, std::time::Instant::now(), via, None)
-                .ok_or_else(|| CAPTURE_FAILED.to_string())
+                .ok_or_else(capture_failed)
         })
     };
     let CaptureSource::Duplication { or_standard } = src else {
@@ -644,29 +733,28 @@ fn frames_with(
             // capture cut from it, unions up to `UNION_MAX` pixels — so a round of several
             // regions that duplication could not answer costs a compositor frame per planned
             // capture, not one per region.
-            let too_large = |&(_, _, w, h): &(i32, i32, i32, i32)| w > 0 && h > 0 && !dxgi::fits(w, h);
-            let asked: Vec<usize> = (0..regions.len()).filter(|&i| !too_large(&regions[i])).collect();
+            let past = |&(_, _, w, h): &(i32, i32, i32, i32)| w > 0 && h > 0 && !dxgi::fits(w, h);
+            let asked: Vec<usize> = (0..regions.len()).filter(|&i| !past(&regions[i])).collect();
             let rects: Vec<Rect> = asked.iter().map(|&i| Rect::from_tuple(regions[i])).collect();
             let (plan, at) = crate::ocr::snap_queue::group(&rects, crate::ocr::policy::UNION_MAX);
-            let mut shots: Vec<Option<Result<Frame, String>>> =
+            let mut shots: Vec<Option<Result<Frame, HostError>>> =
                 plan.iter().map(|p| Some(kept(&p.tuple(), gdi(&p.tuple()), FrameVia::Gdi))).collect();
             let mut users = vec![0usize; plan.len()];
             for &k in &at {
                 users[k] += 1;
             }
-            let mut out: Vec<Result<Frame, String>> =
-                regions.iter().map(|_| Err(format!("{CAPTURE_FAILED}: {}", Fallback::TooLarge.describe()))).collect();
+            let mut out: Vec<Result<Frame, HostError>> = regions.iter().map(|_| Err(too_large())).collect();
             for (n, &i) in asked.iter().enumerate() {
                 let (k, r) = (at[n], rects[n]);
                 // The one region of a capture of exactly it takes the frame itself.
                 let whole = users[k] == 1 && matches!(&shots[k], Some(Ok(f)) if f.rect == r);
                 out[i] = if whole {
-                    shots[k].take().unwrap_or_else(|| Err(CAPTURE_FAILED.to_string()))
+                    shots[k].take().unwrap_or_else(|| Err(capture_failed()))
                 } else {
                     match &shots[k] {
-                        Some(Ok(f)) => f.crop(r).ok_or_else(|| CAPTURE_FAILED.to_string()),
+                        Some(Ok(f)) => f.crop(r).ok_or_else(capture_failed),
                         Some(Err(e)) => Err(e.clone()),
-                        None => Err(CAPTURE_FAILED.to_string()),
+                        None => Err(capture_failed()),
                     }
                 };
             }
@@ -683,9 +771,9 @@ fn frames_with(
 /// each of them as a 1x1 piece of ONE request, and when it cannot answer they are read the
 /// standard way or fail with the reason, as the module's `fallback` says. The capture thread waits
 /// for duplication up to 250 ms.
-fn pixels_through(pts: &[(i32, i32)], src: CaptureSource) -> Result<Vec<(u8, u8, u8)>, String> {
+fn pixels_through(pts: &[(i32, i32)], src: CaptureSource) -> Result<Vec<(u8, u8, u8)>, HostError> {
     pixels_with(pts, src, dxgi::capture, off_every_monitor, |r| {
-        capture_screen(r.x, r.y, r.w, r.h).ok_or_else(|| CAPTURE_FAILED.to_string())
+        capture_screen(r.x, r.y, r.w, r.h).ok_or_else(capture_failed)
     })
 }
 
@@ -693,7 +781,7 @@ fn pixels_through(pts: &[(i32, i32)], src: CaptureSource) -> Result<Vec<(u8, u8,
 /// and for a callback: each point as [`pixel_through`] reads it for `host.screen.pixel` (`single`),
 /// or all of them as [`pixels_through`] reads them for `host.screen.pixels`, waiting for desktop
 /// duplication as the capture thread's reads do, up to 250 ms. Never on the event loop.
-fn points_on_capture_thread(pts: &[(i32, i32)], src: CaptureSource, single: bool) -> Result<Vec<(u8, u8, u8)>, String> {
+fn points_on_capture_thread(pts: &[(i32, i32)], src: CaptureSource, single: bool) -> Result<Vec<(u8, u8, u8)>, HostError> {
     crate::loop_guard::off_loop_screen("a pixel read a handler waits for");
     if single {
         pts.iter().map(|&(x, y)| pixel_through(x, y, src)).collect()
@@ -708,8 +796,8 @@ fn pixels_with(
     src: CaptureSource,
     dup: impl FnOnce(&[(i32, i32, i32, i32)]) -> Result<Vec<CapturedImage>, Fallback>,
     off: impl Fn(i32, i32) -> bool,
-    gdi: impl FnMut(Rect) -> Result<CapturedImage, String>,
-) -> Result<Vec<(u8, u8, u8)>, String> {
+    gdi: impl FnMut(Rect) -> Result<CapturedImage, HostError>,
+) -> Result<Vec<(u8, u8, u8)>, HostError> {
     frame::black_where_off(pts, off, |on| match src {
         CaptureSource::Standard => frame::read_points(on, gdi),
         CaptureSource::Duplication { or_standard } => {
@@ -727,10 +815,10 @@ fn pixels_with(
                     .iter()
                     .map(|p| {
                         let img = &images[slot[p]];
-                        img.rgba.get(0..3).map(|c| (c[0], c[1], c[2])).ok_or_else(|| CAPTURE_FAILED.to_string())
+                        img.rgba.get(0..3).map(|c| (c[0], c[1], c[2])).ok_or_else(capture_failed)
                     })
                     .collect(),
-                Ok(_) => Err(CAPTURE_FAILED.to_string()),
+                Ok(_) => Err(capture_failed()),
                 Err(why) => {
                     dxgi::note_fallback(why, or_standard);
                     if !or_standard {
@@ -748,7 +836,7 @@ fn pixels_with(
 /// The snapshot rounds' capture (`OcrWorker::frames`), on the capture thread: `frames_all` as
 /// the image worker's reads wait for desktop duplication — up to 250 ms — with the path each
 /// frame came from. `poll` means nothing here. Never on the event loop.
-fn frames_on_capture_thread(regions: &[(i32, i32, i32, i32)], src: CaptureSource, _poll: bool) -> Vec<Result<Frame, String>> {
+fn frames_on_capture_thread(regions: &[(i32, i32, i32, i32)], src: CaptureSource, _poll: bool) -> Vec<Result<Frame, HostError>> {
     crate::loop_guard::off_loop_screen("a snapshot round");
     frames_all(regions, src)
 }
@@ -760,7 +848,7 @@ fn ocr_shot_of(frame: &Frame, regions: &[(i32, i32, i32, i32)]) -> OcrShot {
     crate::loop_guard::off_loop("a snapshot's pixels for a text read");
     regions
         .iter()
-        .map(|&r| frame.crop_image(Rect::from_tuple(r)).ok_or_else(|| CAPTURE_FAILED.to_string()))
+        .map(|&r| frame.crop_image(Rect::from_tuple(r)).ok_or_else(capture_failed))
         .collect()
 }
 
@@ -789,8 +877,8 @@ fn capture_for_read(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Ocr
             }
         }
     }
-    let one = |&(x, y, w, h): &(i32, i32, i32, i32)| -> Result<CapturedImage, String> {
-        capture_screen(x, y, w, h).ok_or_else(|| CAPTURE_FAILED.to_string())
+    let one = |&(x, y, w, h): &(i32, i32, i32, i32)| -> Result<CapturedImage, HostError> {
+        capture_screen(x, y, w, h).ok_or_else(capture_failed)
     };
     let rects: Vec<Rect> = regions.iter().copied().map(Rect::from_tuple).collect();
     match plan::capture_plan(&rects) {
@@ -802,8 +890,9 @@ fn capture_for_read(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Ocr
                 .iter()
                 .zip(regions)
                 .map(|(r, t)| match plan::offset_in(r, &b) {
-                    Some((ox, oy)) if !r.is_empty() => crop(&big, ox, oy, r.w, r.h)
-                        .ok_or_else(|| "region outside the captured area".to_string()),
+                    Some((ox, oy)) if !r.is_empty() => {
+                        crop(&big, ox, oy, r.w, r.h).ok_or_else(|| HostError::of(&errors::ocr::CROP_OUTSIDE))
+                    }
                     _ => one(t),
                 })
                 .collect(),
@@ -819,14 +908,29 @@ fn capture_for_read(regions: &[(i32, i32, i32, i32)], src: CaptureSource) -> Ocr
 /// starts no further region, and so no further neural recognition either.
 fn ocr_recognise(
     shot: &OcrShot,
-    _regions: &[(i32, i32, i32, i32)],
+    regions: &[(i32, i32, i32, i32)],
     ctx: &Recognise,
-) -> Vec<Result<OcrText, String>> {
+) -> Vec<Result<OcrText, HostError>> {
     crate::loop_guard::off_loop("the recognise stage of a text read");
-    ctx.each(shot.iter(), |piece| match piece {
-        Ok(img) => recognize_image(img, ctx.lang),
+    // The display scale under each region, for a region handed on as captured
+    // (`policy::pass_through_up`): the effective DPI of the monitor its middle lies on, over 96.
+    // One enumeration of the monitors for the call — local calls, microseconds.
+    let monitors = monitors_with_dpi();
+    ctx.each(shot.iter().zip(regions.iter()), |(piece, r)| match piece {
+        Ok(img) => recognize_image(img, ctx.lang, region_scale(&monitors, *r)),
         Err(e) => Err(e.clone()),
     })
+}
+
+/// The display scale under region `(x, y, w, h)`, in physical pixels: the effective DPI of the
+/// monitor its middle lies on, over 96. `None` off every monitor, or where Windows would not say.
+fn region_scale(monitors: &[MonitorDpi], (x, y, w, h): (i32, i32, i32, i32)) -> Option<f64> {
+    let (cx, cy) = (x + w / 2, y + h / 2);
+    monitors
+        .iter()
+        .find(|((l, t, r, b), _)| cx >= *l && cx < *r && cy >= *t && cy < *b)
+        .and_then(|(_, dpi)| *dpi)
+        .map(|dpi| dpi as f64 / 96.0)
 }
 
 /// The OCR languages installed on this machine, and the user's own list, as Windows spells them.
@@ -889,7 +993,7 @@ fn ensure_winrt() {
 /// A pixel through `src`: `GetPixel` for the standard source, a 1x1 region of the duplicated
 /// picture otherwise. `Err` only when duplication could not answer and the module forbade the
 /// fallback: the reason, as [`unanswered`] words it for every other read.
-fn pixel_through(x: i32, y: i32, src: CaptureSource) -> Result<(u8, u8, u8), String> {
+fn pixel_through(x: i32, y: i32, src: CaptureSource) -> Result<(u8, u8, u8), HostError> {
     let CaptureSource::Duplication { or_standard } = src else {
         return Ok(pixel_gdi(x, y));
     };
@@ -905,7 +1009,7 @@ fn pixel_through(x: i32, y: i32, src: CaptureSource) -> Result<(u8, u8, u8), Str
         Ok(images) => images
             .first()
             .map(|c| (c.rgba[0], c.rgba[1], c.rgba[2]))
-            .ok_or_else(|| CAPTURE_FAILED.to_string()),
+            .ok_or_else(capture_failed),
         Err(why) => {
             dxgi::note_fallback(why, or_standard);
             if or_standard {
@@ -1062,6 +1166,20 @@ fn percent(dpi: u32) -> String {
     format!("{}%", (dpi as f32 / 96.0 * 100.0).round() as i32)
 }
 
+/// What `host.screen.scaling` answers on Windows (the maintainer's D5 of 2026-10-31): `monitor`,
+/// the monitor's effective DPI as `GetDpiForMonitor` gave it — or what was answered instead — and
+/// `system`, the system DPI `GetDpiForSystem` gives, each over 96, the DPI of 100 %. A DPI of 0,
+/// which neither gives, is a DPI not given. Pure.
+fn scaling_of(monitor: Result<u32, String>, system: u32) -> Result<super::DisplayScaling, HostError> {
+    let unread = |why: String| HostError::with(&errors::screen::SCALING_UNREAD, format!("Windows did not give the display's DPI ({why})"));
+    match (monitor, system) {
+        (Err(why), _) => Err(unread(why)),
+        (Ok(0), _) => Err(unread("GetDpiForMonitor answered 0".to_string())),
+        (_, 0) => Err(unread("GetDpiForSystem answered 0".to_string())),
+        (Ok(dpi), system) => Ok(super::DisplayScaling { scale: f64::from(dpi) / 96.0, system: f64::from(system) / 96.0 }),
+    }
+}
+
 /// A monitor as (left, top, right, bottom) in physical pixels, and its effective DPI now.
 type MonitorDpi = ((i32, i32, i32, i32), Option<u32>);
 
@@ -1105,6 +1223,21 @@ fn cpu_line() -> String {
     // SAFETY: no arguments but a group number; 0 is its answer on failure.
     let threads = Some(unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }).filter(|n| *n > 0);
     crate::ocr::cost::cpu_text(cpu_brand().as_deref(), physical_cores(), threads, None)
+}
+
+/// The `[env]` line `foreground lock timeout`: for how long after the user's input Windows keeps a
+/// program that is not in front from forcing itself there (`SPI_GETFOREGROUNDLOCKTIMEOUT`) — one
+/// of the rules behind a page's `show` or `focus` it declines. Once at start, one system call.
+fn foreground_lock_timeout() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SPI_GETFOREGROUNDLOCKTIMEOUT;
+    let mut ms: u32 = 0;
+    // SAFETY: the action's out-parameter is one DWORD, written by the call.
+    if unsafe { SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &mut ms as *mut u32 as *mut core::ffi::c_void, 0) } != 0 {
+        format!("{ms} ms")
+    } else {
+        // SAFETY: the calling thread's last error, read at once.
+        format!("not readable (error {})", unsafe { GetLastError() })
+    }
 }
 
 /// The processor's brand string, from CPUID's three brand leaves: what Task Manager shows.
@@ -1162,11 +1295,17 @@ fn physical_cores() -> Option<u32> {
     u32::try_from(buf[..got].iter().filter(|i| i.Relationship == RelationProcessorCore).count()).ok()
 }
 
+/// What a hotkey the system would not register answers: another program holds the combination.
+fn register_refused(spec: &str) -> HostError {
+    HostError::with(&errors::hotkey::REGISTER_REFUSED, format!("RegisterHotKey failed for '{spec}' (already in use by another app?)"))
+}
+
 impl Backend for WindowsBackend {
     fn environment(&self) -> Vec<(String, String)> {
         let mut out = self.display_environment();
         out.push(("common controls".to_string(), common_controls()));
         out.push(("cpu".to_string(), cpu_line()));
+        out.push(("foreground lock timeout".to_string(), foreground_lock_timeout()));
         // No "screen reader" line here any more. It asked whether `nvdaControllerClient64`
         // or `SAAPI64` was loaded in this process, which was a fair proxy only while Tolk
         // loaded them on demand — with speech going through prism nothing loads either, so
@@ -1248,11 +1387,13 @@ impl Backend for WindowsBackend {
     /// A control's id brings its top-level window forward and then lands the keyboard on the
     /// control (HW1a); a top-level id is brought forward as ever — and lands on the control a page
     /// in front took the front from, when the id is the window that page came from (HW1b). See
-    /// [`start_landing`]. A declined call starts no landing.
-    fn focus_window(&self, id: isize) -> bool {
+    /// [`start_landing`]. A declined call starts no landing. A handle that names no window is
+    /// `gone`; one Windows would not bring forward, `refused`.
+    fn focus_window(&self, id: isize) -> Result<(), HostError> {
         let hwnd = id as HWND;
-        if hwnd.is_null() {
-            return false;
+        // SAFETY: a local question about a handle, which a stale one answers no to.
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+            return Err(HostError::of(&errors::window::NO_SUCH_WINDOW));
         }
         // SAFETY: plain queries and requests about a handle; a stale one is refused.
         let (root, accepted) = unsafe {
@@ -1266,7 +1407,7 @@ impl Backend for WindowsBackend {
             (root, SetForegroundWindow(root) != 0)
         };
         if !accepted {
-            return false;
+            return Err(HostError::of(&errors::common::DECLINED));
         }
         // SAFETY: a plain query.
         let in_front = unsafe { GetForegroundWindow() } == root;
@@ -1275,7 +1416,7 @@ impl Backend for WindowsBackend {
         if let Some(control) = plan.land_on {
             start_landing(control, root as isize, plan.look_now);
         }
-        true
+        Ok(())
     }
 
     fn take_focus_puts(&self) -> Vec<(u64, isize)> {
@@ -1305,6 +1446,19 @@ impl Backend for WindowsBackend {
         landing_look();
     }
 
+    /// `GetLastInputInfo`, then the two stamps, then the tick they are measured from — last, so
+    /// that nothing read is after it ([`times_at`]).
+    fn input_times(&self) -> Option<super::InputTimes> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // SAFETY: a struct of the size it says it is, filled in by the call.
+        let last = (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime);
+        let (sent, key) = (LAST_SENT.load(Ordering::Relaxed), LAST_KEY.load(Ordering::Relaxed));
+        let watched = KEY_HOOK_INSTALLED.load(Ordering::Relaxed);
+        // SAFETY: no arguments.
+        Some(times_at(unsafe { GetTickCount() }, last, sent, key, watched))
+    }
+
     /// Compared at the TOP LEVEL, because an overlay's origin is often a child.
     ///
     /// An embedded plug-in is a control inside its host's window, and the point under the
@@ -1312,18 +1466,7 @@ impl Backend for WindowsBackend {
     /// question worth asking is not "is this the same window" but "does this point belong to
     /// the same application window", so both sides go up to their root first.
     fn window_owns_point(&self, hwnd: isize, x: i32, y: i32) -> Option<bool> {
-        unsafe {
-            let at = WindowFromPoint(POINT { x, y });
-            if at.is_null() {
-                return None; // nothing there to compare against, which is not an accusation
-            }
-            let theirs = GetAncestor(at, GA_ROOT);
-            let ours = GetAncestor(hwnd as HWND, GA_ROOT);
-            if theirs.is_null() || ours.is_null() {
-                return None;
-            }
-            Some(theirs == ours)
-        }
+        owns_point(hwnd as HWND, x, y)
     }
 
     /// `windows_of` lists top-level windows by their HWND, so a listed window's id is a handle
@@ -1335,11 +1478,19 @@ impl Backend for WindowsBackend {
     /// Stricter than `window_owns_point`, which compares top-level windows: the point has to be
     /// in `window` itself or a window inside it, so a click for a plug-in's own window is not made
     /// on the DAW's list beside it. And it says which of three things is wrong.
-    fn click_check(&self, window: isize, x: i32, y: i32) -> Result<(), String> {
-        super::click_win::target(window, x, y).map(|_| ())
+    ///
+    /// Then the rights of the program the click goes into: one of higher rights drops the click on
+    /// its way in, which `SendInput` does not say, so it is refused here with the posted click's
+    /// `denied` (until 2026-10-24 it answered `true` and nothing was clicked).
+    fn click_check(&self, window: isize, x: i32, y: i32) -> Result<(), HostError> {
+        let at = super::click_win::target(window, x, y)?;
+        if super::click_win::higher_rights(at) {
+            return Err(HostError::of(&crate::errors::input::HIGHER));
+        }
+        Ok(())
     }
 
-    fn mouse_click_posted(&self, window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<(), String> {
+    fn mouse_click_posted(&self, window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<(), HostError> {
         super::click_win::post_click(window, x, y, button, move_pointer)
     }
 
@@ -1350,8 +1501,21 @@ impl Backend for WindowsBackend {
         y: i32,
         button: MouseButton,
         owner: usize,
-    ) -> Result<super::ActJob, String> {
+    ) -> Result<super::ActJob, HostError> {
         super::click_win::prepare_hold(window, x, y, button, owner)
+    }
+
+    /// Nothing to read here: the gesture's job, which places, presses and releases on its own
+    /// thread ([`WinHand`]).
+    fn mouse_double_click(&self, x: i32, y: i32, button: MouseButton, interval: std::time::Duration) -> Result<super::ActJob, HostError> {
+        Ok(super::double_click::job(x, y, button, "counted by Windows", interval, move || WinHand { x, y, button, owed: false }))
+    }
+
+    /// A single click Windows would pair with the host's last press of the button into a
+    /// double-click, or one behind such a click still on its way: the job that makes it once the
+    /// double-click time has passed (`held_click.rs`).
+    fn held_click(&self, x: i32, y: i32, button: MouseButton) -> Option<super::ActJob> {
+        super::held_click::held_job(x, y, button)
     }
 
     fn give_back_activation(&self, when: super::GiveBackWhen, why: &str) -> Option<super::ActJob> {
@@ -1424,14 +1588,49 @@ impl Backend for WindowsBackend {
     // be started answers every question with why itself (`element.rs`). UI Automation is not asked
     // from the event loop, whose apartment is single-threaded and whose messages it would hold up.
     fn element_ask(&self, _ask: &super::ElementAsk) -> super::ElementOutcome {
-        Err(super::ElementFailure {
-            why: "accessibility questions are asked on the host's accessibility thread".to_string(),
-            unanswered: false,
-        })
+        Err(super::ElementFailure { why: HostError::of(&errors::element::WRONG_THREAD), unanswered: false })
     }
 
     fn screen_size(&self) -> (i32, i32) {
         unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+    }
+
+    /// The monitor that holds the point — the nearest one for a point on none — or the one Windows
+    /// places the window on, which holds the largest part of its rectangle (the nearest for a window
+    /// on none), a child window's as well: its effective DPI as this per-monitor aware application
+    /// reads it, the monitor's scaling now, and the system DPI ([`scaling_of`]). Local calls,
+    /// microseconds; a handle that names no window is the window gone.
+    fn display_scaling(&self, at: super::ScalingAt) -> Result<super::DisplayScaling, HostError> {
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        // SAFETY: local queries; a window handle is checked before it is passed on, and a stale one
+        // fails the calls rather than misbehave.
+        let monitor = unsafe {
+            match at {
+                super::ScalingAt::Point(x, y) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+                super::ScalingAt::Window(id) => {
+                    let w = id as HWND;
+                    if w.is_null() || IsWindow(w) == 0 {
+                        return Err(HostError::of(&errors::common::WINDOW_GONE));
+                    }
+                    MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST)
+                }
+            }
+        };
+        let dpi = if monitor.is_null() {
+            Err("no monitor".to_string())
+        } else {
+            let (mut dx, mut dy) = (0u32, 0u32);
+            // SAFETY: the monitor handle just named; two out-parameters.
+            let hr = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
+            if hr < 0 {
+                Err(format!("GetDpiForMonitor answered 0x{:08x}", hr as u32))
+            } else {
+                Ok(dx)
+            }
+        };
+        // SAFETY: a read of the session's system DPI.
+        scaling_of(dpi, unsafe { GetDpiForSystem() })
     }
 
     fn capture_fn(&self) -> CaptureFn {
@@ -1460,35 +1659,27 @@ impl Backend for WindowsBackend {
         }
     }
 
+    /// Where the system does not give the position — another desktop has the input, the lock
+    /// screen — `0, 0`, said in the log once (`cursor_or_origin`).
     fn cursor_pos(&self) -> (i32, i32) {
-        unsafe {
-            let mut p: POINT = std::mem::zeroed();
-            GetCursorPos(&mut p);
-            (p.x, p.y)
-        }
+        let mut p: POINT = unsafe { std::mem::zeroed() };
+        // SAFETY: a read of the pointer's place into a local.
+        let read = unsafe { GetCursorPos(&mut p) } != 0;
+        cursor_or_origin(read.then_some((p.x, p.y)), || unsafe { GetLastError() })
     }
 
     /// With a button held — one this backend pressed, or one down on the desktop — motion through
     /// the system's input ("The pointer moved as motion"); otherwise the pointer placed.
-    fn mouse_move(&self, x: i32, y: i32) {
-        unsafe {
-            if button_held_now() {
-                send_motion(x, y);
-            } else {
-                SetCursorPos(x, y);
-            }
+    fn mouse_move(&self, x: i32, y: i32) -> Result<(), HostError> {
+        if button_held_now() {
+            send_inputs(&[(motion_input(x, y, virtual_desk()), Holds::Neither)], &[]).answer()
+        } else {
+            place(x, y)
         }
     }
 
-    fn mouse_click(&self, x: i32, y: i32, button: MouseButton) {
-        let (down, up) = button_flags(button);
-        unsafe {
-            SetCursorPos(x, y);
-            send_mouse_event(down, 0);
-            send_mouse_event(up, 0);
-        }
-        // Its own release lets go of a button pressed before it.
-        note_button(button, false);
+    fn mouse_click(&self, x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
+        click_input(x, y, button)
     }
 
     /// A drag with actual MOVEMENT in it, spread over time.
@@ -1511,106 +1702,157 @@ impl Backend for WindowsBackend {
     /// and is only ever paid when somebody deliberately adjusts something. macOS has posted a
     /// real drag event between its press and release all along; this brings Windows level.
     ///
-    /// Every step is `send_motion`'s, over the virtual desktop, so a drag on any monitor lands
-    /// where it is asked to.
-    fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) {
+    /// Every step is motion over the virtual desktop (`motion_input`), so a drag on any monitor
+    /// lands where it is asked to.
+    ///
+    /// What Windows does not take ends it: placed nowhere or not pressed, nothing is pressed; a
+    /// step not taken ends the steps, and the release is sent then all the same. The answer is the
+    /// first event Windows did not take — but a release refused even on its own, which leaves the
+    /// button down, says so first ([`drag_answer`]).
+    fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) -> Result<(), HostError> {
         let (down, up) = button_flags(button);
-        unsafe {
-            SetCursorPos(x1, y1);
-            send_motion(x1, y1);
-            send_mouse_event(down, 0);
-            const STEPS: i32 = 16;
-            for i in 1..=STEPS {
-                let t = f64::from(i) / f64::from(STEPS);
-                send_motion(
-                    (f64::from(x1) + f64::from(x2 - x1) * t).round() as i32,
-                    (f64::from(y1) + f64::from(y2 - y1) * t).round() as i32,
-                );
+        let held = button_code(button);
+        place(x1, y1)?;
+        send_inputs(&[(motion_input(x1, y1, virtual_desk()), Holds::Neither), (mouse_input(down, 0), Holds::Down(held))], &[])
+            .answer()?;
+        super::held_click::note_press(button, x1, y1);
+        let stepped = drag_steps((x1, y1), (x2, y2), |at| {
+            let taken = send_inputs(&[(motion_input(at.0, at.1, virtual_desk()), Holds::Neither)], &[]).answer();
+            if taken.is_ok() {
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
-            send_mouse_event(up, 0);
-        }
-        // Its own release lets go of a button pressed before it.
-        note_button(button, false);
+            taken
+        });
+        let up = send_inputs(&[(mouse_input(up, 0), Holds::Up(held))], &[held]);
+        drag_answer(stepped, released(button, &up))
     }
 
-    /// The pointer placed, then the press — noted, so that the moves after it are motion.
-    fn mouse_down(&self, x: i32, y: i32, button: MouseButton) {
+    /// The pointer placed, then the press — noted, so that the moves after it are motion. Placed
+    /// nowhere, nothing is pressed.
+    fn mouse_down(&self, x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
         let (down, _) = button_flags(button);
-        unsafe {
-            SetCursorPos(x, y);
-            send_mouse_event(down, 0);
-        }
+        place(x, y)?;
+        send_inputs(&[(mouse_input(down, 0), Holds::Down(button_code(button)))], &[]).answer()?;
         note_button(button, true);
+        super::held_click::note_press(button, x, y);
+        Ok(())
     }
 
-    /// Motion to (x, y), then the release — no placement: so a press, a glide of moves and the
-    /// release are one drag, and the release lands on the control that followed it.
-    fn mouse_up(&self, x: i32, y: i32, button: MouseButton) {
+    /// Motion to (x, y), then the release, in one `SendInput` — no placement: so a press, a glide
+    /// of moves and the release are one drag, and the release lands on the control that followed
+    /// it. A motion Windows did not take is followed by the release on its own, where the pointer
+    /// is; the answer says the motion was not taken.
+    fn mouse_up(&self, x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
         let (_, up) = button_flags(button);
-        unsafe {
-            send_motion(x, y);
-            send_mouse_event(up, 0);
+        let held = button_code(button);
+        let sent = send_inputs(&[(motion_input(x, y, virtual_desk()), Holds::Neither), (mouse_input(up, 0), Holds::Up(held))], &[held]);
+        if sent.let_go.contains(&held) {
+            note_button(button, false);
         }
-        note_button(button, false);
+        sent.answer()
     }
 
-    fn mouse_scroll(&self, x: i32, y: i32, delta: i32) {
-        unsafe {
-            SetCursorPos(x, y);
-            send_mouse_event(MOUSEEVENTF_WHEEL, delta); // already in WHEEL_DELTA units
-        }
+    /// The pointer placed, then the wheel. Placed nowhere, nothing is scrolled.
+    fn mouse_scroll(&self, x: i32, y: i32, delta: i32) -> Result<(), HostError> {
+        place(x, y)?;
+        // Already in WHEEL_DELTA units.
+        send_inputs(&[(mouse_input(MOUSEEVENTF_WHEEL, delta), Holds::Neither)], &[]).answer()
     }
 
-    fn key_post(&self, hwnd: isize, key: &str) -> Result<(), String> {
-        let vk = parse_key(key)? as u16;
+    /// The key-down and the key-up posted; a post Windows refuses is answered by its error — a
+    /// program of higher rights, a handle that names no window, or the error's number — and the
+    /// key-up is not posted after a refused key-down.
+    fn key_post(&self, hwnd: isize, key: &str) -> Result<(), KeyRefusal> {
+        let key_code = parse_key(key)?;
+        let vk = os_key(key_code).0 as u16;
+        // No handle names no window — and `PostMessageW` would post to this thread's own queue.
+        if hwnd == 0 {
+            return Err(KeyRefusal::Answer(HostError::of(&errors::common::WINDOW_GONE)));
+        }
         // The scan code goes in the lParam because some applications read it rather than the
         // virtual key, and Melodyne decodes keys itself (it imports GetKeyboardState, ToUnicode
-        // and MapVirtualKeyW) rather than leaving it to the defaults.
-        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as isize;
-        let lp_down = 1isize | (scan << 16);
-        let lp_up = 1isize | (scan << 16) | (1 << 30) | (1 << 31);
-        unsafe {
-            PostMessageW(hwnd as HWND, WM_KEYDOWN, vk as usize, lp_down);
-            PostMessageW(hwnd as HWND, WM_KEYUP, vk as usize, lp_up);
+        // and MapVirtualKeyW) rather than leaving it to the defaults. An extended one with the
+        // extended-key bit (24), as the keyboard delivers it, which is how a program tells the
+        // keypad's Enter from the main one and its Divide from the main row's key of scan code
+        // 0x35 ([`scan_code`]).
+        let (lp_down, lp_up) = post_lparams(scan_code(key_code as u16));
+        for (msg, lp) in [(WM_KEYDOWN, lp_down), (WM_KEYUP, lp_up)] {
+            // SAFETY: a post to a handle, which a stale one fails.
+            if unsafe { PostMessageW(hwnd as HWND, msg, vk as usize, lp) } == 0 {
+                let why = super::click_win::post_refused(unsafe { GetLastError() });
+                crate::logging::line("input", &format!("post of '{key}' to window {hwnd}: refused at 0x{msg:04x}: {why}"));
+                return Err(KeyRefusal::Answer(why));
+            }
         }
         Ok(())
     }
 
-    fn key_send(&self, combo: &str) -> Result<(), String> {
-        // The shared parser, so a spec means here what it means to a hotkey. Its modifiers are
-        // roles, which on Windows are the keys of their names.
-        let (vk, mask) = super::parse_key_spec(combo)?;
-        if mask & super::MASK_TAP != 0 {
-            return Err(format!(
-                "'{combo}' is a modifier tap, which is something to capture, not a key to send"
-            ));
-        }
-        let mod_vks = modifier_vks(mask);
-        let key_vk = vk as u16;
-        unsafe {
+    fn key_send(&self, combo: &str) -> super::KeySend {
+        // Built first, so that a mistake sends nothing; then sent, with whether anything went out
+        // beside the answer (`key_sent`).
+        let built = (|| -> Result<Vec<(INPUT, Holds)>, KeyRefusal> {
+            // The shared parser, so a spec means here what it means to a hotkey. Its modifiers are
+            // roles, which on Windows are the keys of their names.
+            let (vk, mask) = super::parse_key_spec(combo)?;
+            if mask & super::MASK_TAP != 0 {
+                return Err(KeyRefusal::Mistake(format!(
+                    "'{combo}' is a modifier tap, which is something to capture, not a key to send"
+                )));
+            }
+            let mod_vks = modifier_vks(mask);
+            let (key_vk, extended) = os_key(vk);
+            let key_vk = key_vk as u16;
+            let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+            // Every event marked, so that the hook leaves the key-down out of the count that ends
+            // a count of quick repeats ([`SEND_MARK`]); it takes and matches the key as ever. One
+            // `SendInput`, in order: one Windows stops taking part-way has the releases of the keys
+            // it pressed sent on their own (`send_inputs`), so no modifier is left down.
+            let mut events = Vec::with_capacity(2 * mod_vks.len() + 2);
             for &vk in &mod_vks {
-                send_key_event(vk, 0, 0);
+                events.push((key_input(vk, 0, 0, SEND_MARK), Holds::Down(u32::from(vk))));
             }
-            send_key_event(key_vk, 0, 0);
-            send_key_event(key_vk, 0, KEYEVENTF_KEYUP);
+            events.push((key_input(key_vk, 0, ext, SEND_MARK), Holds::Down(u32::from(key_vk))));
+            events.push((key_input(key_vk, 0, ext | KEYEVENTF_KEYUP, SEND_MARK), Holds::Up(u32::from(key_vk))));
             for &vk in mod_vks.iter().rev() {
-                send_key_event(vk, 0, KEYEVENTF_KEYUP);
+                events.push((key_input(vk, 0, KEYEVENTF_KEYUP, SEND_MARK), Holds::Up(u32::from(vk))));
             }
-        }
-        Ok(())
-    }
-
-    fn type_text(&self, text: &str) {
-        unsafe {
-            for u in text.encode_utf16() {
-                send_key_event(0, u, KEYEVENTF_UNICODE);
-                send_key_event(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
-            }
+            Ok(events)
+        })();
+        match built {
+            Ok(events) => key_sent(&send_inputs(&events, &[])),
+            Err(mistake) => super::KeySend::all_or_nothing(Err(mistake)),
         }
     }
 
-    fn register_hotkey(&self, id: i32, spec: &str) -> Result<(), String> {
+    /// Every UTF-16 unit's down and up, in one `SendInput`. One Windows stops taking part-way ends
+    /// the typing there — a unit it took the down of has its up sent on its own — and the answer
+    /// says how many characters were typed.
+    fn type_text(&self, text: &str) -> Result<(), HostError> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let events: Vec<(INPUT, Holds)> = units
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &u)| {
+                // Keyed by the unit's place, so a repeated letter's halves are told apart.
+                let held = i as u32;
+                [
+                    (key_input(0, u, KEYEVENTF_UNICODE, 0), Holds::Down(held)),
+                    (key_input(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0), Holds::Up(held)),
+                ]
+            })
+            .collect();
+        let sent = send_inputs(&events, &[]);
+        match sent.error {
+            None => Ok(()),
+            Some(error) => {
+                let (typed, of) = typed_of(text, sent.taken);
+                crate::logging::line("input", &format!("typing: Windows took {} of {} events; {typed} of {of} characters were typed", sent.taken, events.len()));
+                Err(HostError::with(&errors::input::TEXT_NOT_TAKEN, format!("Windows did not take the input after {typed} of {of} characters (error {error})")))
+            }
+        }
+    }
+
+    fn register_hotkey(&self, id: i32, spec: &str) -> Result<(), KeyRefusal> {
         let (mods, vk) = parse_spec(spec)?;
         let hwnd = hotkey_window();
         let granted = unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) } != 0;
@@ -1622,9 +1864,7 @@ impl Backend for WindowsBackend {
         // is the rule, and it is tested with a refusal.
         self.file_for_hook(id, vk, mods, granted);
         if !granted {
-            return Err(format!(
-                "RegisterHotKey failed for '{spec}' (already in use by another app?)"
-            ));
+            return Err(KeyRefusal::Answer(register_refused(spec)));
         }
         Ok(())
     }
@@ -1632,13 +1872,11 @@ impl Backend for WindowsBackend {
     /// `RegisterHotKey` and nothing more: not filed for the keyboard hook, so the hook lets the
     /// press through and Windows turns it into a `WM_HOTKEY`. A combination refused here belongs
     /// to another program, as with `register_hotkey`.
-    fn register_foreground_hotkey(&self, id: i32, spec: &str) -> Result<(), String> {
+    fn register_foreground_hotkey(&self, id: i32, spec: &str) -> Result<(), KeyRefusal> {
         let (mods, vk) = parse_spec(spec)?;
         let hwnd = hotkey_window();
         if unsafe { RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) } == 0 {
-            return Err(format!(
-                "RegisterHotKey failed for '{spec}' (already in use by another app?)"
-            ));
+            return Err(KeyRefusal::Answer(register_refused(spec)));
         }
         Ok(())
     }
@@ -1769,7 +2007,7 @@ impl Backend for WindowsBackend {
     /// key-down it kept from the system ([`KEPT_BACK`]), which the system cannot report, a screen
     /// reader's key as the hook tells it — its own record or the key down, as for a captured key —
     /// and the hook's count of keys let through ([`LET_THROUGH`]). The key by its virtual key: both
-    /// Enters are `VK_RETURN` to the system, held or not.
+    /// Enters are `VK_RETURN` to the system, held or not, NumpadEnter as well ([`os_key`]).
     fn keyboard_now(&self, vk: u32, _mask: u8, _phys: Option<u16>) -> super::KeyboardNow {
         // SAFETY: reads which window is in front and the asynchronous key state.
         unsafe {
@@ -1787,7 +2025,7 @@ impl Backend for WindowsBackend {
             }
             super::KeyboardNow {
                 front: Some(GetForegroundWindow() as isize),
-                key_held: down(vk as i32) || KEPT_BACK.is_held(vk),
+                key_held: down(os_key(vk).0 as i32) || KEPT_BACK.is_held(vk),
                 mods,
                 reader_mod: SCREEN_READER_MOD_DOWN.load(Ordering::Relaxed) || down(0x2D) || down(0x60) || down(0x14),
                 let_through: LET_THROUGH.load(Ordering::Relaxed),
@@ -1797,9 +2035,7 @@ impl Backend for WindowsBackend {
 
     /// One `SendInput` of every event, marked with [`PASS_ON_MARK`] — see [`pass_on_inputs`].
     fn pass_on_key(&self, vk: u32, _mask: u8, phys: Option<u16>, strokes: &[super::Stroke]) -> Result<(), String> {
-        // SAFETY: MapVirtualKeyW only translates a code.
-        let scan_ex = |k: u16| unsafe { MapVirtualKeyW(u32::from(k), MAPVK_VK_TO_VSC_EX) };
-        let sent = send_marked(&pass_on_inputs(vk, phys, strokes, scan_ex));
+        let sent = send_marked(&pass_on_inputs(vk, phys, strokes, scan_code));
         if sent == strokes.len() {
             return Ok(());
         }
@@ -1807,7 +2043,7 @@ impl Backend for WindowsBackend {
         // front, which Windows does not say: what that part pressed is released, so that nothing
         // stays down.
         let release = super::left_down(strokes, sent);
-        let released = send_marked(&pass_on_inputs(vk, phys, &release, scan_ex));
+        let released = send_marked(&pass_on_inputs(vk, phys, &release, scan_code));
         Err(format!(
             "SendInput took {sent} of its {} key events{}",
             strokes.len(),
@@ -1824,6 +2060,26 @@ impl Backend for WindowsBackend {
             let down = |k: u16| (GetAsyncKeyState(k as i32) as u16 & 0x8000) != 0;
             down(VK_MENU) || down(VK_CONTROL) || down(VK_SHIFT) || down(VK_LWIN) || down(VK_RWIN)
         }
+    }
+
+    /// `GetDoubleClickTime`: the user's setting, read afresh — one call into user32, no message.
+    /// Windows answers 500 ms for a setting of 0 and at most 5000 ms; 0 is not expected, and is
+    /// read as that default all the same.
+    fn double_click_time(&self) -> std::time::Duration {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+        match unsafe { GetDoubleClickTime() } {
+            0 => super::DEFAULT_DOUBLE_CLICK,
+            ms => std::time::Duration::from_millis(u64::from(ms)),
+        }
+    }
+
+    /// Set by `pump_pending` just before it takes [`HOTKEY_QUEUE`]; [`KEY_QUEUE`] is taken after it
+    /// in the same pump, so a key the hook queued before the moment is in that pump too. A
+    /// `WM_HOTKEY` posted before it was dispatched by then: posted messages are retrieved before the
+    /// timer that drives the pump. A hotkey press is timed on the tick clock, a few milliseconds
+    /// apart from this one, which the count's own rule covers (taps.rs, `take_due`).
+    fn input_taken_at(&self) -> Option<Instant> {
+        INPUT_TAKEN.with(Cell::get)
     }
 
     /// `ToUnicodeEx` against the layout of the thread that owns the foreground window — the one
@@ -1894,10 +2150,10 @@ impl Backend for WindowsBackend {
     fn drop_queued_input(&self) -> crate::backend::DroppedInput {
         let keys: Vec<(u32, u8, u32)> =
             std::mem::take(&mut *locked(&KEY_QUEUE)).into_iter().map(|k| (k.vk, k.mask, k.owner)).collect();
-        let pending: Vec<(i32, Route, u32)> = locked(&HOTKEY_QUEUE).drain(..).collect();
+        let pending: Vec<(i32, Route, Through)> = locked(&HOTKEY_QUEUE).drain(..).collect();
         let mut hotkeys = Vec::new();
         for (id, route, _) in pending {
-            if settle_hotkey(id, route) {
+            if settle_hotkey(id, route).is_some() {
                 hotkeys.push(id);
             }
         }
@@ -1959,23 +2215,21 @@ impl Backend for WindowsBackend {
     /// see `keyboard_hook_thread` — and then the watch that installs it again whenever Windows
     /// may have removed it (`hook_watch_thread`). Idempotent: every capture and every granted
     /// hotkey asks.
-    fn watch_keys(&self) -> Result<(), String> {
+    fn watch_keys(&self) -> Result<(), HostError> {
         if KEY_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
             return Ok(()); // already installed
         }
         // The thread the hook wakes when it has queued something: this one, the pump.
         PUMP_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, HostError>>(1);
         let result = match std::thread::Builder::new()
             .name("keyboard-hook".to_string())
             .spawn(move || keyboard_hook_thread(ready_tx))
         {
-            Err(e) => Err(format!("could not start the keyboard hook's thread: {e}")),
+            Err(e) => Err(HostError::with(&errors::keys::HOOK_THREAD, format!("could not start the keyboard hook's thread: {e}"))),
             // It answers once, straight after SetWindowsHookExW, which does not block; a
             // sender dropped unanswered means the thread ended first, and is a failure too.
-            Ok(_) => ready_rx.recv().unwrap_or_else(|_| {
-                Err("the keyboard hook's thread ended before it answered".to_string())
-            }),
+            Ok(_) => ready_rx.recv().unwrap_or_else(|_| Err(HostError::of(&errors::keys::HOOK_ENDED))),
         };
         match &result {
             Ok(hook_thread) => {
@@ -2060,21 +2314,24 @@ impl Backend for WindowsBackend {
             }
             events.on_system(system);
         }
-        let hotkeys: Vec<(i32, Route, u32)> = locked(&HOTKEY_QUEUE).drain(..).collect();
+        // Before either queue is taken: a press the hook or the window proc queued before this
+        // moment is handed over in this pump (`input_taken_at`).
+        INPUT_TAKEN.with(|t| t.set(Some(Instant::now())));
+        let hotkeys: Vec<(i32, Route, Through)> = locked(&HOTKEY_QUEUE).drain(..).collect();
         // After a stop: a `RegisterHotKey` press made during the stall it ended reaches the queue
         // only now, and is dropped by its stamp, as the rest of the stall's presses were. Once, on
         // the first pump after the stop: posted messages are retrieved before the timer that
         // drives this pump, so they are all here by now.
         let drop_until = DROP_OS_UNTIL.swap(0, Ordering::AcqRel);
         let mut late = Vec::new();
-        for (id, route, seq) in hotkeys {
+        for (id, route, (seq, taps_seq)) in hotkeys {
             let stalled = drop_until & DROP_ARMED != 0
                 && matches!(route, Route::Os { time } if super::tick_not_after(time, drop_until as u32));
-            if settle_hotkey(id, route) {
+            if let Some(own) = settle_hotkey(id, route) {
                 if stalled {
                     late.push(id);
                 } else {
-                    events.on_hotkey(id, seq);
+                    events.on_hotkey(id, super::HotkeyPress { seq, taps_seq, own, at: tick_instant(route.time()) });
                 }
             }
         }
@@ -2364,6 +2621,19 @@ fn hotkey_window() -> HWND {
     }
 }
 
+/// The moment a hotkey press was made, from its stamp on the tick clock — the key event's (`time`
+/// of the hook's report) or the message's (`GetMessageTime`): now, less how long ago the stamp
+/// is. What the host times quick repeats by (`HotkeyPress::at`), and not when the pump got to the
+/// press, which a busy event loop delays. A stamp after the clock, read a moment apart, is now.
+fn tick_instant(time: u32) -> Instant {
+    let ago = unsafe { GetTickCount() }.wrapping_sub(time);
+    if ago >= 0x8000_0000 {
+        return Instant::now();
+    }
+    let now = Instant::now();
+    now.checked_sub(std::time::Duration::from_millis(u64::from(ago))).unwrap_or(now)
+}
+
 unsafe extern "system" fn hotkey_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -2374,7 +2644,7 @@ unsafe extern "system" fn hotkey_wndproc(
         // Stamped, so the pump can tell a press the keyboard hook already dispatched from a new
         // one: `GetMessageTime` is on the same tick clock as the hook's key events.
         let time = GetMessageTime() as u32;
-        locked(&HOTKEY_QUEUE).push((wparam as i32, Route::Os { time }, LET_THROUGH.load(Ordering::Relaxed)));
+        locked(&HOTKEY_QUEUE).push((wparam as i32, Route::Os { time }, through()));
         return 0;
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2630,14 +2900,15 @@ fn popup_menu_open() -> bool {
 ///
 /// It never ends, and never needs to: Windows removes the hook with the process. It answers
 /// `ready` with its thread id, for the watch to post to.
-fn keyboard_hook_thread(ready: std::sync::mpsc::SyncSender<Result<u32, String>>) {
+fn keyboard_hook_thread(ready: std::sync::mpsc::SyncSender<Result<u32, HostError>>) {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let hmod = GetModuleHandleW(std::ptr::null());
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
         if hook.is_null() {
             let error = GetLastError();
-            let _ = ready.send(Err(format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed (error {error})")));
+            let refused = format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed (error {error})");
+            let _ = ready.send(Err(HostError::with(&errors::keys::HOOK_REFUSED, refused)));
             return;
         }
         HOOK.with(|h| h.set(hook));
@@ -2885,6 +3156,7 @@ pub(super) fn forget_keys_held_out_of_sight() -> Option<u32> {
     CAPTURED_HELD.clear();
     KEPT_BACK.clear();
     ARROW_NOTED_HELD.store(0, Ordering::Relaxed);
+    SCREEN_READER_MOD_OTHER.store(false, Ordering::Relaxed);
     if SCREEN_READER_MOD_DOWN.swap(false, Ordering::Relaxed) {
         // SAFETY: reads the tick clock.
         let now = unsafe { GetTickCount() };
@@ -2928,10 +3200,23 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
         let vk = kb.vkCode;
+        // A key `host.input.send` sent (`key_send`): taken, matched and counted as let through as a
+        // typed key is, and left out of the count that ends a count of quick repeats
+        // (`TAPS_THROUGH`).
+        let sent = kb.dwExtraInfo == SEND_MARK;
+        // The keypad's Enter: `VK_RETURN` to Windows, with the extended-key flag.
+        let keypad_enter = is_keypad_enter(vk, kb.flags);
         let msg = wparam as u32;
         let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         if is_down || is_up {
+            // A key from the keyboard, pressed or let go — none that this application or any other
+            // injected: when it came, by the event's own tick, for the line of a front Windows
+            // declines (`input_times`). The release too, as `GetLastInputInfo` counts it: after a
+            // tap, the release is the last input. One relaxed store; never which key.
+            if kb.flags & LLKHF_INJECTED == 0 {
+                LAST_KEY.store(STAMPED | u64::from(kb.time), Ordering::Relaxed);
+            }
             // How late this call is. Nearly always 0: the thread does nothing else. When the
             // machine was too loaded to schedule it, the events queued meanwhile arrive in
             // order, late, and each is judged as of its own moment — see `hotkey_hook`.
@@ -2991,12 +3276,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             // modifier, so this dispatches on the way past rather than intercepting.
             // Insert, numpad 0 and CapsLock: NVDA's modifier on the desktop and laptop
             // layouts respectively, and JAWS's. Recorded on the way past, whatever anyone
-            // downstream does with it.
-            if vk == 0x2D || vk == 0x60 || vk == 0x14 {
-                if is_down {
-                    SCREEN_READER_MOD_DOWN_AT.store(now, Ordering::Relaxed);
-                }
-                SCREEN_READER_MOD_DOWN.store(is_down, Ordering::Relaxed);
+            // downstream does with it — the user's, not one a module sent.
+            if (vk == 0x2D || vk == 0x60 || vk == 0x14) && !sent {
+                note_reader_key(vk, is_down, now);
             }
             // Which modifier is this, as `key_spec` names it? The hook reports the SIDE that
             // was pressed — left Alt is 0xA4, right Alt 0xA5 — while a spec says "Alt tap"
@@ -3052,7 +3334,8 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         }
                     };
                     if let Some((owner, front)) = taken {
-                        let pressed = Pressed { front, seq: LET_THROUGH.load(Ordering::Relaxed), phys: None, queued: Some(Instant::now()) };
+                        let (seq, taps_seq) = through();
+                        let pressed = Pressed { front, seq, taps_seq, phys: None, queued: Some(Instant::now()) };
                         locked(&KEY_QUEUE).push(Taken { vk: generic, mask: tap, owner, repeat: false, pressed });
                         wake_pump();
                     }
@@ -3067,22 +3350,31 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             // Remembered as noted, so that the captured-key branch below does not note the same
             // press again: a captured Return passes both, and one press read as "Return,
             // Return" in the runtime's log.
+            //
+            // Not one a capture takes in a menu (`menu = "taken"`): the flag never let it through,
+            // and the record would say it reached the program. A menu the system drew lets even
+            // that one through (`capture_decision`), and it is noted then.
             let mut menu_key_noted = false;
             if is_down && mask == 0 && (vk == 0x0D || vk == 0x1B) {
                 let st = locked(&KEY_STATE);
                 if st.owners.iter().any(|e| e.menu) {
                     let front = GetForegroundWindow() as isize;
-                    for owner in menu_flag_owners(&st.set, &st.owners, front) {
-                        note_menu_pass(owner, vk, mask);
-                        menu_key_noted = true;
+                    let ck = if keypad_enter { keypad_enter_as(&st.set, &st.owners, mask, front) } else { vk };
+                    let taken = menu_taken(&st.set, &st.owners, ck, mask, front) && !popup_menu_open();
+                    if !taken {
+                        for owner in menu_flag_owners(&st.set, &st.owners, front) {
+                            note_menu_pass(owner, vk, mask);
+                            menu_key_noted = true;
+                        }
                     }
                 }
             }
             // Any key-up ends a hold: the next taken key-down of that key is a press of its own,
             // not the keyboard's auto-repeat (`CAPTURED_HELD`). Every key-up passes here.
+            // The keypad's Enter comes up as both of its names (`HeldBits::key_up`).
             if is_up {
-                CAPTURED_HELD.up(vk);
-                KEPT_BACK.up(vk);
+                CAPTURED_HELD.key_up(vk, keypad_enter);
+                KEPT_BACK.key_up(vk, keypad_enter);
                 arrow_up(vk);
             }
             // The hotkeys' record of which keys are held (`hotkey_hook::Table`) is kept for every
@@ -3098,8 +3390,15 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     t.on_up(vk, kb.time);
                 }
             }
-            // Match only the exact combo, so "Tab" (mask 0) leaves Alt+Tab alone.
-            let matched = locked(&KEY_STATE).set.iter().any(|c| c.vk == vk && c.mask == mask);
+            // Match only the exact combo, so "Tab" (mask 0) leaves Alt+Tab alone — by the key the
+            // captures know it as (`ck`): the keypad's Enter is NumpadEnter where a capture of that
+            // is in scope, and Return everywhere else (`keypad_enter_as`); every other key is its
+            // virtual key. The system is asked about the key by its own (`vk`), and so are the
+            // hotkeys, which `RegisterHotKey` holds by it.
+            let (ck, matched) = {
+                let st = locked(&KEY_STATE);
+                captured_key(&st.set, &st.owners, vk, keypad_enter, mask, || GetForegroundWindow() as isize)
+            };
             if matched {
                 // A keystroke made with a SCREEN READER'S own modifier held is addressed to
                 // the screen reader, whatever this overlay has claimed.
@@ -3122,8 +3421,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 // navigates one holding Insert. The hook's own record can outlive the key —
                 // see SCREEN_READER_MOD_DOWN for how, and what forgets it — so a key let
                 // through because of it is noted with how old the record is.
-                let recorded = SCREEN_READER_MOD_DOWN.load(Ordering::Relaxed);
-                let screen_reader_held = recorded || down(0x2D) || down(0x60) || down(0x14);
+                //
+                // Numpad0 is one of those keys, and the record holds its own key-down now: a
+                // capture of it takes it while neither of the other two is held, recorded or down
+                // (`reader_recorded`).
+                let itself = vk == 0x60;
+                let recorded = reader_recorded(vk);
+                let screen_reader_held = recorded || down(0x2D) || (!itself && down(0x60)) || down(0x14);
                 let owes_up = !is_down && SCREEN_READER_PASSED.with(|s| s.borrow().contains(&vk));
                 if screen_reader_held || owes_up {
                     SCREEN_READER_PASSED.with(|s| {
@@ -3138,7 +3442,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     });
                     if is_down && screen_reader_held {
                         note_capture_pass(PassNote {
-                            vk,
+                            vk: ck,
                             mask,
                             why: if recorded { PassWhy::ReaderRecorded } else { PassWhy::ReaderDown },
                             foreground: GetForegroundWindow() as isize,
@@ -3150,7 +3454,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     if hotkeys_filed && is_down {
                         note_captured_down(kb, vk, mask, late, true, false);
                     }
-                    count_let_through(is_down, generic, vk);
+                    count_let_through(is_down, generic, vk, sent);
                     return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
                 }
                 // Intercept a captured nav key only while an overlay should own it (ReaHotkey's
@@ -3163,9 +3467,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 let foreground = GetForegroundWindow() as isize;
                 let decided = {
                     let st = locked(&KEY_STATE);
-                    let d = capture_decision(&st.set, &st.owners, vk, mask, foreground, false, popup_menu_open);
+                    let d = capture_decision(&st.set, &st.owners, ck, mask, foreground, false, popup_menu_open);
                     if let (true, Some(Capture::Pass { why, owner })) = (is_down, d) {
-                        let first = st.set.iter().find(|c| c.vk == vk && c.mask == mask);
+                        let first = st.set.iter().find(|c| c.vk == ck && c.mask == mask);
                         let scope = first.map_or(0, |c| scope_of(&st.owners, c.owner));
                         if !menu_key_noted {
                             // Let through because a menu is open. Remembered, not discarded:
@@ -3177,12 +3481,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             match why {
                                 super::PassWhy::MenuFlag => {
                                     for o in menu_flag_owners(&st.set, &st.owners, foreground) {
-                                        note_menu_pass(o, vk, mask);
+                                        note_menu_pass(o, ck, mask);
                                     }
                                 }
                                 super::PassWhy::MenuMode => {
                                     if let Some(o) = owner {
-                                        note_menu_pass(o, vk, mask);
+                                        note_menu_pass(o, ck, mask);
                                     }
                                 }
                                 super::PassWhy::OutOfScope | super::PassWhy::OwnWindow => {}
@@ -3190,7 +3494,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         }
                         drop(st);
                         if let Some(why) = PassWhy::of(why) {
-                            note_capture_pass(PassNote { vk, mask, why, foreground, scope, reader_ms: 0 });
+                            note_capture_pass(PassNote { vk: ck, mask, why, foreground, scope, reader_ms: 0 });
                         }
                     }
                     d
@@ -3202,11 +3506,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                         // the secure desktop in front — and this is its auto-repeat, as much as
                         // one whose key-down a capture took (`hotkey_hook::held_before`).
                         let system_held = hotkey_hook::held_before(late, || down(vk as u16));
-                        let repeat = CAPTURED_HELD.taken_down(vk) || system_held;
-                        // The press as it was: the window, the count of keys let through so far,
+                        let repeat = CAPTURED_HELD.taken_down_as(ck, keypad_enter) || system_held;
+                        // The press as it was: the window, the counts of keys let through so far,
                         // and the key it was pressed on — the keypad's Enter is VK_RETURN too.
-                        let pressed = Pressed { front: foreground, seq: LET_THROUGH.load(Ordering::Relaxed), phys: physical_key(kb), queued: Some(Instant::now()) };
-                        locked(&KEY_QUEUE).push(Taken { vk, mask, owner, repeat, pressed });
+                        let (seq, taps_seq) = through();
+                        let pressed = Pressed { front: foreground, seq, taps_seq, phys: physical_key(kb), queued: Some(Instant::now()) };
+                        locked(&KEY_QUEUE).push(Taken { vk: ck, mask, owner, repeat, pressed });
                         wake_pump();
                         if hotkeys_filed {
                             note_captured_down(kb, vk, mask, late, false, !system_held);
@@ -3216,7 +3521,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     // suppressed too (see `swallow_captured`).
                     if swallow_captured(is_down, || down(vk as u16)) {
                         if is_down {
-                            KEPT_BACK.taken_down(vk);
+                            KEPT_BACK.taken_down(ck);
                         }
                         return 1;
                     }
@@ -3232,7 +3537,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 return 1;
             }
             // Neither a capture nor a hotkey took it: it goes on towards the program.
-            count_let_through(is_down, generic, vk);
+            count_let_through(is_down, generic, vk, sent);
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -3252,11 +3557,15 @@ fn modifier_generic(vk: u32) -> Option<u32> {
 
 /// A key event the hook lets go on towards the program, counted in [`LET_THROUGH`] when it is a
 /// key-down of a key that is not a modifier (`generic`, [`modifier_generic`]) and not 0xFF, the
-/// hotkeys' masking key and the code of a key with no virtual key of its own. One relaxed add,
-/// and with tracing on an arrow's note for the log ([`note_arrow_let_through`]).
-fn count_let_through(is_down: bool, generic: Option<u32>, vk: u32) {
+/// hotkeys' masking key and the code of a key with no virtual key of its own — and in
+/// [`TAPS_THROUGH`] as well unless `host.input.send` `sent` it ([`SEND_MARK`]). A relaxed add or
+/// two, and with tracing on an arrow's note for the log ([`note_arrow_let_through`]).
+fn count_let_through(is_down: bool, generic: Option<u32>, vk: u32, sent: bool) {
     if is_down && generic.is_none() && vk != u32::from(VK_MASK_KEY) {
         LET_THROUGH.fetch_add(1, Ordering::Relaxed);
+        if !sent {
+            TAPS_THROUGH.fetch_add(1, Ordering::Relaxed);
+        }
         // With tracing on, an arrow's state of the window in front, for the log
         // (`note_arrow_let_through`).
         if let Some(bit) = arrow_bit(vk).filter(|_| crate::appcfg::trace()) {
@@ -3438,7 +3747,7 @@ fn note_captured_down(kb: &KBDLLHOOKSTRUCT, vk: u32, mask: u8, late: u32, passed
         }
     };
     if expected != NO_ID {
-        locked(&HOTKEY_QUEUE).push((expected, Route::Passed { time: kb.time, late }, LET_THROUGH.load(Ordering::Relaxed)));
+        locked(&HOTKEY_QUEUE).push((expected, Route::Passed { time: kb.time, late }, through()));
     }
 }
 
@@ -3478,10 +3787,13 @@ unsafe fn hook_hotkey(kb: &KBDLLHOOKSTRUCT, vk: u32, mask: u8, late: u32) -> boo
         }
         // Asked only for a granted combination: three GetAsyncKeyState calls are cheap, but
         // not free, and every other key goes past without them.
+        // A hotkey on Numpad0, one of those keys, is no press made with itself held: for it the
+        // other two are asked about, recorded or down, as for a capture of it.
         let held = |k: i32| (GetAsyncKeyState(k) as u16 & 0x8000) != 0;
-        let screen_reader_held = SCREEN_READER_MOD_DOWN.load(Ordering::Relaxed)
+        let itself = vk == 0x60;
+        let screen_reader_held = reader_recorded(vk)
             || held(0x2D)
-            || held(0x60)
+            || (!itself && held(0x60))
             || held(0x14);
         match down {
             // Its repeats are let through too: the registered path is handling it, and its
@@ -3516,7 +3828,7 @@ unsafe fn hook_hotkey(kb: &KBDLLHOOKSTRUCT, vk: u32, mask: u8, late: u32) -> boo
     // No lock is held from here on: the masking key below comes back through this hook.
     match act {
         Act::Fire(id) => {
-            locked(&HOTKEY_QUEUE).push((id, Route::Hook { time: kb.time, late }, LET_THROUGH.load(Ordering::Relaxed)));
+            locked(&HOTKEY_QUEUE).push((id, Route::Hook { time: kb.time, late }, through()));
             if hotkey_hook::needs_mask_key(mask) {
                 send_mask_key();
             }
@@ -3527,7 +3839,7 @@ unsafe fn hook_hotkey(kb: &KBDLLHOOKSTRUCT, vk: u32, mask: u8, late: u32) -> boo
         Act::Pass(id) => {
             // Not a dispatch: a note for the pump that the WM_HOTKEY coming for this press is
             // expected, and needs no explaining. No wake either — the WM_HOTKEY wakes it.
-            locked(&HOTKEY_QUEUE).push((id, Route::Passed { time: kb.time, late }, LET_THROUGH.load(Ordering::Relaxed)));
+            locked(&HOTKEY_QUEUE).push((id, Route::Passed { time: kb.time, late }, through()));
             false
         }
         Act::Nothing => false,
@@ -3549,19 +3861,23 @@ unsafe fn send_mask_key() {
         input.Anonymous.ki.wVk = VK_MASK_KEY;
         input.Anonymous.ki.dwFlags = flags;
     }
-    SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+    note_sent(SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) as usize);
 }
 
-/// The pump's half: whether a hotkey press that reached the queue is dispatched. Says so in
-/// the log when a press came the other way from the one expected, because that is the only
-/// trace either case leaves.
-fn settle_hotkey(id: i32, route: Route) -> bool {
+/// The pump's half: whether a hotkey press that reached the queue is dispatched — and then how
+/// many of the key-downs let through to the program by the time it came in are its own
+/// (`HotkeyPress::own`): 1 for a press the hook let through on purpose and `RegisterHotKey`
+/// delivered (`expected`), whose key-down the hook counted as it let it go on, before the
+/// `WM_HOTKEY` read the count; 0 for one the hook swallowed, or was not called for. `None` when it
+/// is not dispatched. Says so in the log when a press came the other way from the one expected,
+/// because that is the only trace either case leaves.
+fn settle_hotkey(id: i32, route: Route) -> Option<u32> {
     HOTKEY_DEDUPE.with(|d| {
         let mut d = d.borrow_mut();
         match route {
             Route::Hook { time, late } => {
                 if d.hook_press(id, time, late) {
-                    return true;
+                    return Some(0);
                 }
                 crate::logging::line(
                     "keys",
@@ -3570,11 +3886,11 @@ fn settle_hotkey(id: i32, route: Route) -> bool {
                          RegisterHotKey had already delivered; not dispatched a second time"
                     ),
                 );
-                false
+                None
             }
             Route::Passed { time, late } => {
                 d.hook_pass(id, time, late);
-                false
+                None
             }
             Route::Os { time } => match d.os_press(id, time) {
                 OsPress::Duplicate { late } => {
@@ -3587,7 +3903,7 @@ fn settle_hotkey(id: i32, route: Route) -> bool {
                              waiting; not dispatched a second time"
                         ),
                     );
-                    false
+                    None
                 }
                 // The system's first auto-repeat of a press the hook kept from it — dispatched, or
                 // taken by a capture of the same combination — the key still held while the hook
@@ -3613,7 +3929,7 @@ fn settle_hotkey(id: i32, route: Route) -> bool {
                              Windows); not dispatched a second time"
                         ),
                     );
-                    false
+                    None
                 }
                 OsPress::Deliver { expected } => {
                     let hooked = !expected
@@ -3648,7 +3964,9 @@ fn settle_hotkey(id: i32, route: Route) -> bool {
                             ),
                         );
                     }
-                    true
+                    // A press the hook let through: its key-down went on past the hook, which counted
+                    // it before Windows matched the hotkey and posted its message.
+                    Some(u32::from(expected))
                 }
             },
         }
@@ -3714,6 +4032,32 @@ fn window_info(hwnd_val: isize, require_title: bool) -> Option<WinInfo> {
             client_w: crect.right - crect.left,
             client_h: crect.bottom - crect.top,
         })
+    }
+}
+
+/// `host.window.ownsPoint` here: whether the window drawn at (x, y) has the same top-level window as
+/// `hwnd`. A handle that names no window owns nothing, so it is `Some(false)` wherever the point is
+/// — `None`, read as permission, would let a click through for a window that is gone. `None` only
+/// where there is nothing to compare against: no window at the point (off every screen). Local
+/// calls that validate their handles, and none sends a window a message.
+fn owns_point(hwnd: HWND, x: i32, y: i32) -> Option<bool> {
+    // SAFETY: each call validates the handle it is given and answers null or false for one that is
+    // not a window.
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return Some(false);
+        }
+        let at = WindowFromPoint(POINT { x, y });
+        if at.is_null() {
+            return None; // nothing there to compare against, which is not an accusation
+        }
+        let theirs = GetAncestor(at, GA_ROOT);
+        let ours = GetAncestor(hwnd, GA_ROOT);
+        if theirs.is_null() || ours.is_null() {
+            // Destroyed between the calls: gone, as above, or nothing at the point any more.
+            return if IsWindow(hwnd) == 0 { Some(false) } else { None };
+        }
+        Some(theirs == ours)
     }
 }
 
@@ -3841,6 +4185,64 @@ fn modifier_vks(mask: u8) -> Vec<u16> {
 /// Maps a friendly key name to a Win32 virtual-key code.
 fn parse_key(key: &str) -> Result<u32, String> {
     super::key_to_vk(key).ok_or_else(|| format!("unknown key '{key}'"))
+}
+
+/// The virtual key a key of the host's goes out as, and whether with the extended-key flag: the
+/// keypad's Enter ([`super::VK_NUMPAD_ENTER`]), which Windows gives no virtual key of its own, is
+/// `VK_RETURN` extended; every other key is its own virtual key, without it.
+fn os_key(vk: u32) -> (u32, bool) {
+    if vk == super::VK_NUMPAD_ENTER {
+        (super::VK_RETURN, true)
+    } else {
+        (vk, false)
+    }
+}
+
+/// Whether a key event the hook is called for, of virtual key `vk` with the hook's `flags`, is the
+/// keypad's Enter: `VK_RETURN` with `LLKHF_EXTENDED`, the flag the main Enter goes without.
+fn is_keypad_enter(vk: u32, flags: u32) -> bool {
+    vk == super::VK_RETURN && flags & LLKHF_EXTENDED != 0
+}
+
+/// The key a key event of the hook's is to the captures (`ck`), and whether a capture in `set` is
+/// of it with the roles in `mask`: the keypad's Enter (`keypad_enter`) is NumpadEnter where a
+/// capture of that is in scope for the window in front, and Return everywhere else
+/// ([`super::keypad_enter_as`]) — `front` asked for it alone; every other key is its own virtual
+/// key. Pure but for `front`, so the tests hand it a set.
+fn captured_key(
+    set: &[Captured],
+    owners: &[OwnerKeys],
+    vk: u32,
+    keypad_enter: bool,
+    mask: u8,
+    front: impl FnOnce() -> isize,
+) -> (u32, bool) {
+    let ck = if keypad_enter { super::keypad_enter_as(set, owners, mask, front()) } else { vk };
+    (ck, set.iter().any(|c| c.vk == ck && c.mask == mask))
+}
+
+/// The scan code a key of the host's (`vk`, as `key_to_vk` numbers it) goes out with, as
+/// `MapVirtualKeyW` with `MAPVK_VK_TO_VSC_EX` gives one: its high byte 0xE0 or 0xE1 for a key it
+/// gives as extended — of the key names, the keypad's Divide (0xE035), whose low byte alone is the
+/// main row's key of 0x35. The arrows, Home, End, Page Up and Down and Delete it gives on the
+/// keypad's codes, not extended (measured 2026-10-24: Up is 0x48). The keypad's Enter has no
+/// virtual key of its own to ask about: it is Return's scan code, extended (0xE01C).
+fn scan_code(vk: u16) -> u32 {
+    if u32::from(vk) == super::VK_NUMPAD_ENTER {
+        0xE01C
+    } else {
+        // SAFETY: MapVirtualKeyW only translates a code.
+        unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
+    }
+}
+
+/// The `lParam`s of a posted key's `WM_KEYDOWN` and `WM_KEYUP` for its scan code ([`scan_code`]):
+/// a repeat count of 1, the scan code's low byte in bits 16–23, the extended-key bit (24) for an
+/// extended key, and for the key-up the previous state and transition bits (30, 31).
+fn post_lparams(scan: u32) -> (isize, isize) {
+    let extended = if matches!(scan >> 8, 0xE0 | 0xE1) { 1 << 24 } else { 0 };
+    let down = 1isize | (((scan & 0xFF) as isize) << 16) | extended;
+    (down, down | (1 << 30) | (1 << 31))
 }
 
 /// Saves a captured image next to the executable for OCR debugging
@@ -4194,18 +4596,325 @@ fn motion_input(x: i32, y: i32, desk: (i32, i32, i32, i32)) -> INPUT {
     }
 }
 
-/// The pointer moved to (x, y) as motion through the system's input: `motion_input`, sent.
-unsafe fn send_motion(x: i32, y: i32) {
-    let input = motion_input(x, y, virtual_desk());
-    SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-}
-
-pub(super) unsafe fn send_mouse_event(flags: u32, data: i32) {
-    let mut input: INPUT = std::mem::zeroed();
+/// A button's or the wheel's event with no place of its own: `flags`, and `data` for the wheel.
+fn mouse_input(flags: u32, data: i32) -> INPUT {
+    // SAFETY: an all-zero INPUT is a valid one; the mouse fields are set below.
+    let mut input: INPUT = unsafe { std::mem::zeroed() };
     input.r#type = INPUT_MOUSE;
     input.Anonymous.mi.dwFlags = flags;
     input.Anonymous.mi.mouseData = data as u32; // wheel delta reinterpreted
-    SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    input
+}
+
+// ── What a call's input answers ─────────────────────────────────────────────────────────────
+// `SendInput` says how many of its events Windows took — none when another desktop has the input,
+// the lock screen or a UAC prompt, with the reason in `GetLastError` — and `SetCursorPos` whether
+// it put the pointer there. Every call of `host.input` that goes through the system's input reads
+// both and answers what it did not get (`errors::input::NOT_TAKEN`, `NOT_PLACED`). Windows does not
+// say when it drops input into a program of higher rights (User Interface Privilege Isolation):
+// that input is counted as taken. A call's events go in one `SendInput` where nothing is paced
+// between them, which Windows does not interleave with other input; and a call never leaves what it
+// pressed down because Windows stopped taking its events part-way: the releases it owes are sent on
+// their own (`owed`), and the answer is still the event it did not take.
+
+/// What one event of a call does to what is held: presses a button or a key, lets go of one, or
+/// neither — a move, a wheel. By the button's ([`button_code`]) or the key's own number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holds {
+    Down(u32),
+    Up(u32),
+    Neither,
+}
+
+/// A button's number for [`Holds`], apart from every key's.
+fn button_code(button: MouseButton) -> u32 {
+    0x1_0000 + u32::from(bit(button))
+}
+
+/// The events after the first `taken` of `events` that let go of what the first `taken` pressed —
+/// or of what `held` was down before the call — and did not let go of: the releases a call whose
+/// events Windows stopped taking part-way still sends, so it leaves nothing down. Their places, in
+/// order.
+fn owed(events: &[Holds], taken: usize, held: &[u32]) -> Vec<usize> {
+    let taken = taken.min(events.len());
+    let mut down: Vec<u32> = held.to_vec();
+    for e in &events[..taken] {
+        match *e {
+            Holds::Down(k) => down.push(k),
+            Holds::Up(k) => down.retain(|d| *d != k),
+            Holds::Neither => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (i, e) in events.iter().enumerate().skip(taken) {
+        if let Holds::Up(k) = *e {
+            if down.contains(&k) {
+                down.retain(|d| *d != k);
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
+/// What [`send_inputs`] came to: how many of the events Windows took, its error when it did not
+/// take them all, and what was let go of — by the events it took and the releases owed it sent.
+#[derive(Debug, PartialEq, Eq)]
+struct Sent {
+    taken: usize,
+    error: Option<u32>,
+    let_go: Vec<u32>,
+}
+
+impl Sent {
+    /// The call's answer: `Ok` when Windows took every event.
+    fn answer(&self) -> Result<(), HostError> {
+        match self.error {
+            None => Ok(()),
+            Some(e) => Err(HostError::with(&errors::input::NOT_TAKEN, format!("Windows did not take the input (error {e})"))),
+        }
+    }
+}
+
+/// What a `host.input.send` that reached `SendInput` came to: its answer, and whether a key event
+/// went out — any Windows took. A send it took none of sent nothing, and owes no release.
+fn key_sent(sent: &Sent) -> super::KeySend {
+    super::KeySend { answer: sent.answer().map_err(KeyRefusal::Answer), went_out: sent.taken > 0 }
+}
+
+/// A `SendInput` of this application's took `took` events: when it did any, its tick is the last
+/// injected input's ([`LAST_SENT`]). One relaxed store, after every `SendInput` of the host's.
+fn note_sent(took: usize) {
+    if took > 0 {
+        // SAFETY: no arguments.
+        LAST_SENT.store(STAMPED | u64::from(unsafe { GetTickCount() }), Ordering::Relaxed);
+    }
+}
+
+/// The inputs before `now` (`GetTickCount`), in milliseconds — see [`super::InputTimes`]: `last`
+/// is `GetLastInputInfo`'s tick, `sent` and `key` the stamps of [`LAST_SENT`] and [`LAST_KEY`].
+/// Ticks wrap after 49.7 days, as `GetLastInputInfo`'s own does; a stamp after `now` — one the
+/// hook wrote while this was asked — is 0 ms before it. Pure.
+fn times_at(now: u32, last: Option<u32>, sent: u64, key: u64, keys_watched: bool) -> super::InputTimes {
+    let ago = |t: u32| {
+        let d = now.wrapping_sub(t);
+        u64::from(if d > u32::MAX / 2 { 0 } else { d })
+    };
+    let stamp = |s: u64| (s & STAMPED != 0).then(|| ago(s as u32));
+    super::InputTimes { last: last.map(ago), own: stamp(sent), key: stamp(key), keys_watched }
+}
+
+/// `events` in one `SendInput`, each with what it holds — `held` were down before — through
+/// [`send_with`].
+fn send_inputs(events: &[(INPUT, Holds)], held: &[u32]) -> Sent {
+    send_with(events, held, |inputs| {
+        // SAFETY: `inputs` holds `inputs.len()` initialised INPUTs for the length of the call.
+        let took = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) } as usize;
+        // SAFETY: the calling thread's last error, read at once.
+        let error = if took < inputs.len() { unsafe { GetLastError() } } else { 0 };
+        note_sent(took);
+        (took, error)
+    })
+}
+
+/// [`send_inputs`] with the system's `SendInput` handed in — how many it took of what it was given,
+/// and the last error — so the rule can be tested: everything at once; when Windows took fewer, the
+/// releases owed ([`owed`]) on their own, one `SendInput` each, and a line in the log.
+fn send_with(events: &[(INPUT, Holds)], held: &[u32], mut send: impl FnMut(&[INPUT]) -> (usize, u32)) -> Sent {
+    if events.is_empty() {
+        return Sent { taken: 0, error: None, let_go: Vec::new() };
+    }
+    let inputs: Vec<INPUT> = events.iter().map(|(i, _)| *i).collect();
+    let holds: Vec<Holds> = events.iter().map(|(_, h)| *h).collect();
+    let (taken, error) = send(&inputs);
+    let taken = taken.min(inputs.len());
+    let mut let_go: Vec<u32> = holds[..taken].iter().filter_map(|h| if let Holds::Up(k) = h { Some(*k) } else { None }).collect();
+    if taken == inputs.len() {
+        return Sent { taken, error: None, let_go };
+    }
+    let owes = owed(&holds, taken, held);
+    let mut sent_owed = 0;
+    for &i in &owes {
+        if send(std::slice::from_ref(&inputs[i])).0 == 1 {
+            sent_owed += 1;
+            if let Holds::Up(k) = holds[i] {
+                let_go.push(k);
+            }
+        }
+    }
+    crate::logging::line(
+        "input",
+        &format!(
+            "Windows took {taken} of {} input events (error {error}); {sent_owed} of the {} release(s) it owed sent on their own",
+            inputs.len(),
+            owes.len()
+        ),
+    );
+    Sent { taken, error: Some(error), let_go }
+}
+
+/// The pointer put at (x, y) (`SetCursorPos`) — or what Windows answered when it did not.
+fn place(x: i32, y: i32) -> Result<(), HostError> {
+    // SAFETY: a call that moves the pointer; it fails, with a last error, rather than misbehave.
+    if unsafe { SetCursorPos(x, y) } != 0 {
+        return Ok(());
+    }
+    let e = unsafe { GetLastError() };
+    Err(HostError::with(&errors::input::NOT_PLACED, format!("Windows did not put the pointer there (error {e})")))
+}
+
+/// `host.input.click` through the system's input, on the event loop, click_win.rs's thread or the
+/// gesture thread (held_click.rs): the pointer placed, then the press and the release in one
+/// `SendInput`. Placed nowhere, or the press not taken, nothing is clicked; a press Windows took
+/// without its release has the release sent on its own ([`released`]). A press that went out is
+/// the host's last press, which the next single click is measured against (held_click.rs).
+pub(super) fn click_input(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
+    let (down, up) = button_flags(button);
+    let held = button_code(button);
+    place(x, y)?;
+    let sent = send_inputs(&[(mouse_input(down, 0), Holds::Down(held)), (mouse_input(up, 0), Holds::Up(held))], &[]);
+    if sent.taken == 0 {
+        return sent.answer();
+    }
+    super::held_click::note_press(button, x, y);
+    released(button, &sent)
+}
+
+/// `host.input.click`'s `clicks = 2` on Windows, for the gesture's order (`double_click.rs`), on
+/// the host's `input-gesture` thread. Windows counts a double-click itself, as from a mouse: the
+/// second press of the same button within `GetDoubleClickTime` of the first and inside the
+/// double-click rectangle around it (`SM_CXDOUBLECLK` by `SM_CYDOUBLECLK`) is one — a window whose
+/// class has `CS_DBLCLKS` gets `WM_xBUTTONDBLCLK` for it, any other a second `WM_xBUTTONDOWN`,
+/// which a toolkit counts itself. `MOUSEINPUT` has no click count, and its `time` of 0 has the
+/// system stamp each event as it takes it, so what Windows measures is the time between the two
+/// `SendInput` presses. So: each press and each release a `SendInput` of its own, the pointer placed
+/// at the point before each press — put back, should the user's hand have moved it in the gap — and
+/// the window at the point `WindowFromPoint`'s, a local question any thread may ask (`click_win`,
+/// `target`). Every press and release is noted ([`note_button`]), so a move made meanwhile on the
+/// event loop is motion while the button is down; a release refused is sent again on its own
+/// ([`released`]); and a press that went out is released when the hand is dropped without its
+/// release made — the thread unwinding between the two.
+struct WinHand {
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    /// A press went out and its release has not been made yet.
+    owed: bool,
+}
+
+impl super::double_click::Hand for WinHand {
+    fn at_point(&mut self) -> Option<u64> {
+        // SAFETY: a question to the window manager about a point, answered locally.
+        let at = unsafe { WindowFromPoint(POINT { x: self.x, y: self.y }) };
+        Some(at as usize as u64)
+    }
+
+    fn press(&mut self, _n: u8) -> Result<(), HostError> {
+        let (down, _) = button_flags(self.button);
+        place(self.x, self.y)?;
+        send_inputs(&[(mouse_input(down, 0), Holds::Down(button_code(self.button)))], &[]).answer()?;
+        super::held_click::note_press(self.button, self.x, self.y);
+        note_button(self.button, true);
+        self.owed = true;
+        Ok(())
+    }
+
+    fn release(&mut self, _n: u8) -> Result<(), HostError> {
+        self.owed = false;
+        let (_, up) = button_flags(self.button);
+        let held = button_code(self.button);
+        let sent = send_inputs(&[(mouse_input(up, 0), Holds::Up(held))], &[held]);
+        released(self.button, &sent)
+    }
+}
+
+impl Drop for WinHand {
+    fn drop(&mut self) {
+        if self.owed {
+            let _ = super::double_click::Hand::release(self, 0);
+        }
+    }
+}
+
+/// The sixteen steps of a drag from `from` to `to`, each place handed to `step`, which sends it:
+/// the first step not taken ends them, and is the answer.
+fn drag_steps(from: (i32, i32), to: (i32, i32), mut step: impl FnMut((i32, i32)) -> Result<(), HostError>) -> Result<(), HostError> {
+    const STEPS: i32 = 16;
+    for i in 1..=STEPS {
+        let t = f64::from(i) / f64::from(STEPS);
+        let at = (
+            (f64::from(from.0) + f64::from(to.0 - from.0) * t).round() as i32,
+            (f64::from(from.1) + f64::from(to.1 - from.1) * t).round() as i32,
+        );
+        step(at)?;
+    }
+    Ok(())
+}
+
+/// A drag's answer, from its steps' and its release's: a button still down first, since the host
+/// holds the button on that answer alone (lib.rs, `held_after`); then the first event not taken.
+fn drag_answer(stepped: Result<(), HostError>, released: Result<(), HostError>) -> Result<(), HostError> {
+    match released {
+        Err(left) if left.reason() == &errors::input::LEFT_DOWN => Err(left),
+        released => stepped.and(released),
+    }
+}
+
+/// The answer of a call whose press of `button` Windows took, by what became of its release
+/// (`sent`): let go of — which lets go of a button pressed before it too ([`PRESSED`]) — and the
+/// call's own answer; or, when Windows refused the release with the call and again on its own, the
+/// button still down — noted so, so the moves after it are motion — and `LEFT_DOWN`, which the
+/// host takes to hold the button for the module (lib.rs, `held_after`).
+fn released(button: MouseButton, sent: &Sent) -> Result<(), HostError> {
+    let answer = release_answer(button_code(button), sent);
+    let down = matches!(&answer, Err(e) if e.reason() == &errors::input::LEFT_DOWN);
+    note_button(button, down);
+    if down {
+        crate::logging::line("input", &format!("the {button:?} button was pressed and Windows refused its release twice: it is still down"));
+    }
+    answer
+}
+
+/// [`released`]'s answer for the press of `held` ([`button_code`]), pure: what `sent` let go of
+/// decides.
+fn release_answer(held: u32, sent: &Sent) -> Result<(), HostError> {
+    if sent.let_go.contains(&held) {
+        return sent.answer();
+    }
+    let e = sent.error.unwrap_or(0);
+    Err(HostError::with(&errors::input::LEFT_DOWN, format!("Windows took the press but not its release (error {e}): the button is still down")))
+}
+
+/// How many of `text`'s characters a `type_text` of it typed when Windows took `taken` of its events
+/// — a UTF-16 unit's down, then its up — and how many it has: a character is typed once the down of
+/// every unit of it was taken, since a `KEYEVENTF_UNICODE` down delivers its unit (`VK_PACKET`, then
+/// `WM_CHAR`), and the up owed after it is sent on its own.
+fn typed_of(text: &str, taken: usize) -> (usize, usize) {
+    let mut events = 0;
+    let mut typed = 0;
+    for c in text.chars() {
+        // The last unit's down is the character's last event but one.
+        events += 2 * c.len_utf16();
+        if events - 1 <= taken {
+            typed += 1;
+        }
+    }
+    (typed, text.chars().count())
+}
+
+/// The pointer's place as `GetCursorPos` gave it, or `0, 0` where it gave none, with a line in the
+/// log the first time — `error` the system's reason, read only then.
+fn cursor_or_origin(read: Option<(i32, i32)>, error: impl FnOnce() -> u32) -> (i32, i32) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    read.unwrap_or_else(|| {
+        if !SAID.swap(true, Ordering::Relaxed) {
+            crate::logging::line(
+                "input",
+                &format!("Windows did not give the pointer's place (error {}); reporting it at 0,0, which is a guess", error()),
+            );
+        }
+        (0, 0)
+    })
 }
 
 /// The key a modifier role is pressed on when a key is passed on: the left one of its pair, as a
@@ -4237,7 +4946,7 @@ fn pass_on_inputs(vk: u32, phys: Option<u16>, strokes: &[super::Stroke], scan_ex
                     let key = pass_on_modifier_vk(role);
                     (key, down, scan_ex(key))
                 }
-                super::Stroke::Key { down } => (vk as u16, down, phys.map_or_else(|| scan_ex(vk as u16), u32::from)),
+                super::Stroke::Key { down } => (os_key(vk).0 as u16, down, phys.map_or_else(|| scan_ex(vk as u16), u32::from)),
             };
             let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
             if matches!(scan >> 8, 0xE0 | 0xE1) {
@@ -4268,16 +4977,22 @@ fn send_marked(events: &[(u16, u16, u32)]) -> usize {
         })
         .collect();
     // SAFETY: `inputs` holds `inputs.len()` initialised INPUTs for the length of the call.
-    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) as usize }
+    let took = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) as usize };
+    note_sent(took);
+    took
 }
 
-unsafe fn send_key_event(vk: u16, scan: u16, flags: u32) {
-    let mut input: INPUT = std::mem::zeroed();
+/// One key event for `SendInput`, carrying `extra` in its `dwExtraInfo` — [`SEND_MARK`] for
+/// `host.input.send`'s, 0 for the rest.
+fn key_input(vk: u16, scan: u16, flags: u32, extra: usize) -> INPUT {
+    // SAFETY: an all-zero INPUT is a valid one; the keyboard fields are set below.
+    let mut input: INPUT = unsafe { std::mem::zeroed() };
     input.r#type = INPUT_KEYBOARD;
     input.Anonymous.ki.wVk = vk;
     input.Anonymous.ki.wScan = scan;
     input.Anonymous.ki.dwFlags = flags;
-    SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    input.Anonymous.ki.dwExtraInfo = extra;
+    input
 }
 
 /// Crop a sub-image out of a capture. `x`/`y` are relative to the capture's own top-left.
@@ -4304,7 +5019,9 @@ fn crop(src: &CapturedImage, x: i32, y: i32, w: i32, h: i32) -> Option<CapturedI
 /// Split out of `ocr` so that a caller with SEVERAL regions can pay for one capture instead of
 /// one per region — measured at ~17 ms against 4-6 ms for the recognition itself, so the
 /// capture was two thirds of a two-region read.
-fn recognize_image(cap: &CapturedImage, lang: Option<&str>) -> Result<OcrText, String> {
+/// `scale`: the display scale under the region, for one handed on as captured (`ocr_recognise`);
+/// `None` where it is not known, and such a region is read as captured.
+fn recognize_image(cap: &CapturedImage, lang: Option<&str>, scale: Option<f64>) -> Result<OcrText, HostError> {
         crate::loop_guard::off_loop("Windows.Media.Ocr");
         let debug = crate::appcfg::ocr_debug();
         if debug {
@@ -4332,7 +5049,27 @@ fn recognize_image(cap: &CapturedImage, lang: Option<&str>) -> Result<OcrText, S
         let paddle = small.then(|| super::paddle_ocr::ask(cap)).flatten();
 
         let t_tight = std::time::Instant::now();
-        let tight = if small { Some(tighten(cap)) } else { None };
+        // A region handed on as captured is not cropped, but ENLARGED where its text is small: at
+        // a display scale of 100 % — one pixel a point — three times, or two, within the budget
+        // (`policy::pass_through_up`, as a Mac does at backing scale 1). Mapped back as a crop's
+        // words are, from an offset of nothing. It costs: measured 2026-10-24 on an i7-8700K, a
+        // release build, 110 ms against 22 for a 344x268 region, 261 against 58 for a 900x700 one,
+        // the Lanczos enlargement 41 and 146 ms of it — where the 900x700 one read 73 words, not 31.
+        let enlarged = (!small)
+            .then(|| scale.map(|k| crate::ocr::policy::pass_through_up(cap.w as usize, cap.h as usize, k, None)))
+            .flatten()
+            .filter(|&f| f > 1)
+            .map(|f| Tightened {
+                img: upscale(cap, f as u32),
+                off_x: 0,
+                off_y: 0,
+                scale: f as u32,
+                pad: OCR_PAD,
+                cw: cap.w,
+                ch: cap.h,
+                blank: false,
+            });
+        let tight = if small { Some(tighten(cap)) } else { enlarged };
         let tight_ms = t_tight.elapsed().as_secs_f64() * 1000.0;
         let img: &CapturedImage = tight.as_ref().map(|t| &t.img).unwrap_or(cap);
         if debug {
@@ -4360,7 +5097,7 @@ fn recognize_image(cap: &CapturedImage, lang: Option<&str>) -> Result<OcrText, S
         }
         let t_win = std::time::Instant::now();
         let (mut text, mut words, mut lines) =
-            run_ocr(img, lang).map_err(|e| format!("OCR failed: {e}"))?;
+            run_ocr(img, lang).map_err(|e| HostError::with(&errors::ocr::RECOGNITION_FAILED, format!("OCR failed: {e}")))?;
         let win_ms = t_win.elapsed().as_secs_f64() * 1000.0;
 
         let mut used_paddle = false;
@@ -4438,7 +5175,7 @@ fn recognize_image(cap: &CapturedImage, lang: Option<&str>) -> Result<OcrText, S
 /// [`recognize_image`] with no language — the system recogniser, the neural one beside it, the
 /// blank guard. Crate-internal; the bench is its only caller.
 pub(super) fn bench_system_read(cap: &CapturedImage) -> Result<OcrText, String> {
-    recognize_image(cap, None)
+    recognize_image(cap, None, None).map_err(|e| e.to_string())
 }
 
 /// Every Windows function that photographs for a read or recognises asks the loop guard first,
@@ -4479,7 +5216,7 @@ mod loop_guard_tests {
                 let frame = move || Frame::from_image(Rect::new(0, 0, 4, 4), cap(), std::time::Instant::now(), FrameVia::Gdi, None);
                 let ctx = Recognise { lang: None, fast_ok: false, preempt: None, stop: None, region_done: None };
                 let calls: Vec<Call<'static>> = vec![
-                    ("recognize_image", Box::new(move || drop(recognize_image(&cap(), None)))),
+                    ("recognize_image", Box::new(move || drop(recognize_image(&cap(), None, None)))),
                     ("ocr_capture", Box::new(|| drop(ocr_capture(&[(0, 0, 4, 4)], CaptureSource::Standard)))),
                     ("ocr_recognise", Box::new(move || drop(ocr_recognise(&vec![Ok(cap())], &[(0, 0, 4, 4)], &ctx)))),
                     ("ocr_shot_of", Box::new(move || {
@@ -4534,6 +5271,102 @@ mod cpu_line_tests {
         #[cfg(target_arch = "x86_64")]
         assert!(cpu_brand().is_some_and(|b| !b.is_empty() && !b.contains('\0')), "{line}");
     }
+
+    /// The `[env]` line of the foreground lock: Windows' setting, in milliseconds.
+    #[test]
+    fn the_foreground_lock_timeout_line_is_in_milliseconds() {
+        let line = foreground_lock_timeout();
+        assert!(line.ends_with(" ms") && line[..line.len() - 3].parse::<u32>().is_ok(), "{line}");
+        assert!(crate::ocr_wiring_tests::body(include_str!("windows.rs"), "fn environment(&self) -> Vec<(String, String)>")
+            .contains("out.push((\"foreground lock timeout\".to_string(), foreground_lock_timeout()));"));
+    }
+}
+
+/// When the inputs before a decline came (`Backend::input_times`): measured back from the tick
+/// they are asked at, and stamped wherever the host injects input and the hook sees a key.
+#[cfg(test)]
+mod input_times_tests {
+    use super::*;
+    use crate::backend::InputTimes;
+
+    #[test]
+    fn the_inputs_are_measured_back_from_now() {
+        let t = times_at(10_000, Some(9_880), STAMPED | 5_600, STAMPED | 9_880, true);
+        assert_eq!(t, InputTimes { last: Some(120), own: Some(4_400), key: Some(120), keys_watched: true });
+        // None since the start, and a system that would not say.
+        assert_eq!(times_at(10_000, None, 0, 0, false), InputTimes::default());
+        // The mark says there is one, not the tick: a stamp of tick 0 is one.
+        assert_eq!(times_at(30, Some(30), STAMPED, 0, true).own, Some(30));
+        // Across the wrap of the 32-bit tick, as GetLastInputInfo's own.
+        let wrapped = times_at(50, Some(u32::MAX - 49), STAMPED | u64::from(u32::MAX - 9), 0, true);
+        assert_eq!((wrapped.last, wrapped.own), (Some(100), Some(60)));
+        // A key the hook stamped after the tick was read is no time before it.
+        assert_eq!(times_at(10_000, Some(10_000), 0, STAMPED | 10_005, true).key, Some(0));
+    }
+
+    /// Every `SendInput` of the host's stamps the last injected input, and the hook stamps a key
+    /// from the keyboard — not one injected — first thing for every key event, before anything in
+    /// it can return.
+    #[test]
+    fn every_send_input_and_every_key_from_the_keyboard_is_stamped() {
+        const SRC: &str = include_str!("windows.rs");
+        let code = &SRC[..SRC.find("\n#[cfg(test)]\nmod ").unwrap()];
+        let lines: Vec<&str> = code.lines().collect();
+        let sites: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].contains("SendInput(")).collect();
+        assert_eq!(sites.len(), 3);
+        for i in sites {
+            let next = lines[i + 1..i + 4].join("\n");
+            assert!(lines[i].contains("note_sent(SendInput(") || next.contains("note_sent(took);"), "{}", lines[i]);
+        }
+        let hook = crate::ocr_wiring_tests::body(SRC, "unsafe extern \"system\" fn ll_keyboard_proc(");
+        let stamp = hook
+            .find("if kb.flags & LLKHF_INJECTED == 0 {\n                LAST_KEY.store(STAMPED | u64::from(kb.time), Ordering::Relaxed);")
+            .expect("the hook stamps a key from the keyboard");
+        assert!(hook.find("if is_down || is_up {").unwrap() < stamp);
+        assert!(stamp < hook.find("let late = hotkey_hook::lateness(").unwrap());
+        assert_eq!(code.matches("LAST_KEY.store(").count(), 1);
+        assert_eq!(code.matches("LAST_SENT.store(").count(), 1, "only in note_sent");
+    }
+}
+
+/// `host.screen.scaling` on Windows: each DPI over 96, and a DPI not given said with what was
+/// answered instead.
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::backend::DisplayScaling;
+
+    #[test]
+    fn a_dpi_is_its_share_of_96_and_one_not_given_is_said() {
+        let s = |m: u32, sys: u32| scaling_of(Ok(m), sys).unwrap();
+        assert_eq!(s(96, 96), DisplayScaling { scale: 1.0, system: 1.0 }, "nothing scaled");
+        assert_eq!(s(120, 96), DisplayScaling { scale: 1.25, system: 1.0 });
+        assert_eq!(s(144, 144), DisplayScaling { scale: 1.5, system: 1.5 });
+        assert_eq!(s(96, 144), DisplayScaling { scale: 1.0, system: 1.5 }, "a monitor at 100 % beside a primary at 150 % at sign-in");
+        assert_eq!(s(106, 96).scale, 106.0 / 96.0, "a custom 110 % is the DPI Windows gives it, not 1.1");
+        let e = scaling_of(Err("GetDpiForMonitor answered 0x80070057".to_string()), 96).unwrap_err();
+        assert!(e.reason() == &errors::screen::SCALING_UNREAD && e.code() == crate::errors::Code::Failed);
+        assert_eq!(e.message(), "Windows did not give the display's DPI (GetDpiForMonitor answered 0x80070057)");
+        assert_eq!(scaling_of(Ok(0), 96).unwrap_err().message(), "Windows did not give the display's DPI (GetDpiForMonitor answered 0)");
+        assert_eq!(scaling_of(Ok(96), 0).unwrap_err().message(), "Windows did not give the display's DPI (GetDpiForSystem answered 0)");
+        assert_eq!(scaling_of(Err("no monitor".into()), 96).unwrap_err().message(), "Windows did not give the display's DPI (no monitor)");
+    }
+
+    /// Asked of this desktop: the monitor at the primary's origin and the desktop's own window
+    /// answer a DPI, as every session has; a handle that names no window is the window gone. Asks
+    /// nothing of any program and shows nothing.
+    #[test]
+    fn this_desktop_answers_and_a_window_gone_is_said() {
+        let b = WindowsBackend::new();
+        let point = b.display_scaling(crate::backend::ScalingAt::Point(0, 0)).expect("the primary monitor");
+        assert!(point.scale >= 1.0 && point.system >= 1.0, "{point:?}");
+        // SAFETY: a plain query.
+        let desktop = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        assert!(b.display_scaling(crate::backend::ScalingAt::Window(desktop as isize)).is_ok());
+        for gone in [0, 0x7fff_fff0] {
+            assert_eq!(b.display_scaling(crate::backend::ScalingAt::Window(gone)), Err(HostError::of(&errors::common::WINDOW_GONE)), "{gone}");
+        }
+    }
 }
 
 /// What the keyboard hook keeps and forgets when the watch installs it again.
@@ -4553,9 +5386,9 @@ mod hook_carry_over_tests {
     fn a_reinstall_keeps_the_application_s_keys_and_forgets_what_the_old_hook_saw() {
         let _turn = locked(&RECORDS);
         let captured = vec![
-            Captured { vk: 0x09, mask: 0, owner: 1 },
-            Captured { vk: 0x09, mask: 1, owner: 1 },
-            Captured { vk: 0x0D, mask: 0, owner: 2 },
+            Captured { vk: 0x09, mask: 0, owner: 1, menu_taken: false },
+            Captured { vk: 0x09, mask: 1, owner: 1, menu_taken: false },
+            Captured { vk: 0x0D, mask: 0, owner: 2, menu_taken: false },
         ];
         let owners = vec![OwnerKeys { owner: 1, scope: 0x1234, menu: true }];
         {
@@ -4646,7 +5479,7 @@ mod hook_carry_over_tests {
     #[test]
     fn a_hook_out_of_the_chain_keeps_the_application_s_keys_and_forgets_what_it_recorded() {
         let _turn = locked(&RECORDS);
-        let captured = vec![Captured { vk: 0x09, mask: 0, owner: 1 }, Captured { vk: 0x20, mask: 0, owner: 2 }];
+        let captured = vec![Captured { vk: 0x09, mask: 0, owner: 1, menu_taken: false }, Captured { vk: 0x20, mask: 0, owner: 2, menu_taken: false }];
         let owners = vec![OwnerKeys { owner: 1, scope: 0x1234, menu: false }];
         {
             let mut st = locked(&KEY_STATE);
@@ -4726,7 +5559,7 @@ mod hook_carry_over_tests {
         let all_four = MASK_CTRL | MASK_ALT | MASK_SHIFT | MASK_WIN;
         let present = HOOK_HOTKEYS_PRESENT.swap(true, Ordering::Relaxed);
         locked(&KEY_STATE).set =
-            vec![Captured { vk: 0x09, mask: 0, owner: 1 }, Captured { vk: 0x12, mask: MASK_TAP, owner: 1 }];
+            vec![Captured { vk: 0x09, mask: 0, owner: 1, menu_taken: false }, Captured { vk: 0x12, mask: MASK_TAP, owner: 1, menu_taken: false }];
         {
             let mut t = locked(&HOOK_HOTKEYS);
             // MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN.
@@ -4802,20 +5635,20 @@ mod hook_carry_over_tests {
         assert!(hotkey_hook::file_if_granted(&mut locked(&HOOK_HOTKEYS), true, 7, F7, 0xF));
 
         fired(10_000, 0);
-        assert!(settle_hotkey(7, Route::Hook { time: 10_000, late: 0 }), "the press");
-        assert!(settle_hotkey(7, Route::Os { time: 10_500 }), "not judged without raw input");
+        assert_eq!(settle_hotkey(7, Route::Hook { time: 10_000, late: 0 }), Some(0), "the press");
+        assert_eq!(settle_hotkey(7, Route::Os { time: 10_500 }), Some(0), "not judged without raw input");
         locked(&HOOK_HOTKEYS).as_mut().unwrap().on_up(F7, 10_600);
 
         KEY_UPS_REPORTED.store(true, Ordering::Relaxed);
         fired(20_000, 0);
-        assert!(settle_hotkey(7, Route::Hook { time: 20_000, late: 0 }), "the press");
-        assert!(!settle_hotkey(7, Route::Os { time: 20_400 }), "taken for its repeat");
+        assert_eq!(settle_hotkey(7, Route::Hook { time: 20_000, late: 0 }), Some(0), "the press");
+        assert_eq!(settle_hotkey(7, Route::Os { time: 20_400 }), None, "taken for its repeat");
         {
             let mut t = locked(&HOOK_HOTKEYS);
             t.as_mut().unwrap().on_up(F7, 20_300);
         }
         fired(20_400, 650);
-        assert!(settle_hotkey(7, Route::Hook { time: 20_400, late: 650 }), "the new press, once");
+        assert_eq!(settle_hotkey(7, Route::Hook { time: 20_400, late: 650 }), Some(0), "the new press, once");
         // Its entry left in the pairing, the hook's report was dropped as its second delivery.
         let mut d = hotkey_hook::Dedupe::default();
         assert_eq!(d.os_press(7, 20_400), OsPress::Deliver { expected: false });
@@ -4823,6 +5656,32 @@ mod hook_carry_over_tests {
 
         *locked(&HOOK_HOTKEYS) = None;
         KEY_UPS_REPORTED.store(reported, Ordering::Relaxed);
+    }
+
+    /// A press the hook let through on purpose — a screen reader's modifier held, the key down
+    /// before the rest of the combination — and `RegisterHotKey` then delivered: its key-down went on
+    /// past the hook, which counted it before the `WM_HOTKEY` read the count, so the press
+    /// is handed over with that key-down as its own (`HotkeyPress::own`) and its quick repeats count
+    /// on. One the system delivered without the hook's note, and one the hook swallowed, have none.
+    #[test]
+    fn a_press_the_hook_let_through_has_its_own_key_down_in_the_count() {
+        let _turn = locked(&RECORDS);
+        assert_eq!(settle_hotkey(9, Route::Passed { time: 30_000, late: 0 }), None, "a note, not a press");
+        assert_eq!(settle_hotkey(9, Route::Os { time: 30_004 }), Some(1), "its own key-down counted");
+        assert_eq!(settle_hotkey(9, Route::Os { time: 31_000 }), Some(0), "no note: the hook was not called");
+        assert_eq!(settle_hotkey(9, Route::Hook { time: 32_000, late: 0 }), Some(0), "swallowed");
+    }
+
+    /// The moment a press was made, from its stamp on the tick clock (`tick_instant`): now less the
+    /// stamp's age. A stamp that reads as after the clock — the two read a moment apart — is now.
+    #[test]
+    fn a_hotkey_press_is_timed_by_its_stamp_on_the_tick_clock() {
+        // SAFETY: a plain call.
+        let tick = unsafe { GetTickCount() };
+        let before = Instant::now();
+        let ago = before.saturating_duration_since(tick_instant(tick.wrapping_sub(1000)));
+        assert!(ago >= std::time::Duration::from_millis(950) && ago <= std::time::Duration::from_millis(1100), "{ago:?}");
+        assert!(tick_instant(tick.wrapping_add(5000)) >= before, "a stamp after the clock is now");
     }
 
     /// What the watch does as a window comes to the front (`hook_watch_thread::front_came`): one of
@@ -5061,7 +5920,7 @@ mod hook_carry_over_tests {
         assert_eq!(send.matches("SendInput(").count(), 1, "one SendInput for the whole sequence");
         let hook = body("unsafe extern \"system\" fn ll_keyboard_proc(");
         let mark = hook.find("if kb.dwExtraInfo == PASS_ON_MARK {").expect("the hook asks for the mark");
-        for later in ["let vk = kb.vkCode;", "HOOK_MODS.with", "SCREEN_READER_MOD_DOWN.store", "CAPTURED_HELD.up", "capture_decision(", "hook_hotkey(", "count_let_through("] {
+        for later in ["let vk = kb.vkCode;", "HOOK_MODS.with", "note_reader_key(", "CAPTURED_HELD.key_up", "capture_decision(", "hook_hotkey(", "count_let_through("] {
             assert!(mark < hook.find(later).unwrap_or_else(|| panic!("{later}")), "{later} comes before the mark is asked");
         }
         let marked = &hook[mark..mark + hook[mark..].find("\n        }\n").unwrap()];
@@ -5070,29 +5929,242 @@ mod hook_carry_over_tests {
         ));
         assert!(!marked.contains("LET_THROUGH") && !marked.contains("count_let_through"), "a key passed on is not counted");
         // Counted where a key-down goes on: past the screen reader's rule, and after the hotkeys.
-        assert_eq!(hook.matches("count_let_through(is_down, generic, vk);").count(), 2);
-        assert!(hook.contains("count_let_through(is_down, generic, vk);\n                    return CallNextHookEx("));
-        assert!(hook.contains("                return 1;\n            }\n            // Neither a capture nor a hotkey took it: it goes on towards the program.\n            count_let_through(is_down, generic, vk);\n        }\n    }\n    CallNextHookEx("));
-        // Taken with each press: a captured key, a tap, a hotkey however it came.
-        assert_eq!(hook.matches("seq: LET_THROUGH.load(Ordering::Relaxed)").count(), 2, "the captured key and the tap");
-        assert!(hook.contains("phys: physical_key(kb), queued: Some(Instant::now()) };\n                        locked(&KEY_QUEUE).push(Taken { vk, mask, owner, repeat, pressed });"));
+        assert_eq!(hook.matches("count_let_through(is_down, generic, vk, sent);").count(), 2);
+        assert!(hook.contains("count_let_through(is_down, generic, vk, sent);\n                    return CallNextHookEx("));
+        assert!(hook.contains("                return 1;\n            }\n            // Neither a capture nor a hotkey took it: it goes on towards the program.\n            count_let_through(is_down, generic, vk, sent);\n        }\n    }\n    CallNextHookEx("));
+        // Taken with each press: a captured key, a tap, a hotkey however it came — both counts.
+        assert_eq!(hook.matches("let (seq, taps_seq) = through();").count(), 2, "the captured key and the tap");
+        assert!(hook.contains("phys: physical_key(kb), queued: Some(Instant::now()) };\n                        locked(&KEY_QUEUE).push(Taken { vk: ck, mask, owner, repeat, pressed });"));
+        assert!(body("fn through()").contains("(LET_THROUGH.load(Ordering::Relaxed), TAPS_THROUGH.load(Ordering::Relaxed))"));
         let code = &SRC[..SRC.find("mod hook_carry_over_tests {").unwrap()];
         assert_eq!(code.matches("locked(&HOTKEY_QUEUE).push((").count(), 4);
-        assert_eq!(code.matches("}, LET_THROUGH.load(Ordering::Relaxed)));").count(), 4, "every hotkey press with its count");
+        assert_eq!(code.matches("}, through()));").count(), 4, "every hotkey press with its count");
         let pass = body("    fn pass_on_key(&self, vk: u32, _mask: u8, phys: Option<u16>, strokes: &[super::Stroke])");
         assert!(pass.contains("super::left_down(strokes, sent)"), "a part sent has what it pressed released");
-        assert!(pass.contains("pass_on_inputs(vk, phys, strokes, scan_ex)"));
+        assert!(pass.contains("pass_on_inputs(vk, phys, strokes, scan_code)"));
         // The record of keys kept from the system: marked where the hook swallows a captured
         // key-down and a hotkey's, cleared by every key-up, and asked by `keyboard_now` — with the
         // screen reader's key as the hook tells it, and the count.
-        assert!(hook.contains("if is_up {\n                CAPTURED_HELD.up(vk);\n                KEPT_BACK.up(vk);"));
-        assert!(hook.contains("if swallow_captured(is_down, || down(vk as u16)) {\n                        if is_down {\n                            KEPT_BACK.taken_down(vk);"));
+        assert!(hook.contains("if is_up {\n                CAPTURED_HELD.key_up(vk, keypad_enter);\n                KEPT_BACK.key_up(vk, keypad_enter);"));
+        assert!(hook.contains("if swallow_captured(is_down, || down(vk as u16)) {\n                        if is_down {\n                            KEPT_BACK.taken_down(ck);"));
         assert!(hook.contains("hook_hotkey(kb, vk, mask, late) {\n                KEPT_BACK.taken_down(vk);\n                return 1;"));
         let now = body("    fn keyboard_now(&self, vk: u32, _mask: u8, _phys: Option<u16>)");
-        assert!(now.contains("down(vk as i32) || KEPT_BACK.is_held(vk)"));
+        assert!(now.contains("down(os_key(vk).0 as i32) || KEPT_BACK.is_held(vk)"));
         assert!(now.contains("reader_mod: SCREEN_READER_MOD_DOWN.load(Ordering::Relaxed) || down(0x2D) || down(0x60) || down(0x14),"));
-        assert!(hook.contains("let screen_reader_held = recorded || down(0x2D) || down(0x60) || down(0x14);"), "the same keys as the hook's own rule");
+        // The same keys as the hook's own rule; for numpad zero's own key the other two are asked
+        // about, recorded or down (`reader_recorded`).
+        assert!(hook.contains("let recorded = reader_recorded(vk);"));
+        assert!(hook.contains("let screen_reader_held = recorded || down(0x2D) || (!itself && down(0x60)) || down(0x14);"));
+        let hotkey = body("unsafe fn hook_hotkey(");
+        assert!(hotkey.contains("let itself = vk == 0x60;"), "a hotkey on numpad zero the same");
+        assert!(hotkey.contains("let screen_reader_held = reader_recorded(vk)\n            || held(0x2D)\n            || (!itself && held(0x60))"));
+        // Recorded for the user's keys alone, not one a module sent.
+        assert!(hook.contains("if (vk == 0x2D || vk == 0x60 || vk == 0x14) && !sent {\n                note_reader_key(vk, is_down, now);\n            }"));
+        assert_eq!(code.matches("SCREEN_READER_MOD_DOWN.store(").count(), 1, "in note_reader_key alone");
         assert!(now.contains("let_through: LET_THROUGH.load(Ordering::Relaxed),"));
+    }
+
+    /// `host.input.send`'s mark: on every event `key_send` sends, the key's own and its modifiers',
+    /// and on no other key event; read by the hook after the pass-on's mark and before anything is
+    /// counted, and changing only the count that ends a count of quick repeats and the record of a
+    /// screen reader's modifier — the key is still taken, matched and counted as let through, as a
+    /// typed key is.
+    #[test]
+    fn host_input_send_s_keys_are_marked_and_end_no_count() {
+        const SRC: &str = include_str!("windows.rs");
+        let body = |sig: &str| {
+            let at = SRC.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = SRC[at..].find(if sig.starts_with("    ") { "\n    }\n" } else { "\n}\n" }).unwrap();
+            &SRC[at..at + end]
+        };
+        assert_ne!(SEND_MARK, PASS_ON_MARK);
+        let send = body("    fn key_send(&self, combo: &str)");
+        assert_eq!(send.matches("key_input(").count(), 4);
+        assert_eq!(send.matches(", SEND_MARK), Holds::").count(), 4, "every event marked");
+        let text = body("    fn type_text(&self, text: &str)");
+        assert_eq!(text.matches(", 0), Holds::").count(), 2, "typed text is not host.input.send");
+        assert!(body("fn key_input(").contains("input.Anonymous.ki.dwExtraInfo = extra;"));
+        let hook = body("unsafe extern \"system\" fn ll_keyboard_proc(");
+        let pass_on = hook.find("if kb.dwExtraInfo == PASS_ON_MARK {").unwrap();
+        let sent = hook.find("let sent = kb.dwExtraInfo == SEND_MARK;").expect("the hook reads the mark");
+        assert!(pass_on < sent && sent < hook.find("count_let_through(").unwrap());
+        assert!(sent < hook.find("note_reader_key(").unwrap(), "a screen reader's key a module sent is not recorded");
+        assert_eq!(hook.matches("SEND_MARK").count(), 1, "nothing else about the key asks it");
+        let counted = body("fn count_let_through(");
+        assert!(counted.contains("LET_THROUGH.fetch_add(1, Ordering::Relaxed);\n        if !sent {\n            TAPS_THROUGH.fetch_add(1, Ordering::Relaxed);\n        }"));
+        let code = &SRC[..SRC.find("mod hook_carry_over_tests {").unwrap()];
+        assert_eq!(code.matches("TAPS_THROUGH.fetch_add(").count(), 1, "moved nowhere else");
+    }
+
+    /// The keypad's Enter goes out as Return's virtual key with the extended-key flag — sent,
+    /// posted and passed on — and is asked about as Return; every other key is its own.
+    #[test]
+    fn the_keypad_s_enter_is_return_extended() {
+        use crate::backend::{Stroke, VK_NUMPAD_ENTER, VK_RETURN};
+        assert_eq!(os_key(VK_NUMPAD_ENTER), (VK_RETURN, true));
+        for vk in [VK_RETURN, 0x60, 0x61, 0x69, 0x6A, 0x6B, 0x6D, 0x6E, 0x6F, 0x26] {
+            assert_eq!(os_key(vk), (vk, false), "{vk:#04x}");
+        }
+        let key = [Stroke::Key { down: true }, Stroke::Key { down: false }];
+        // Passed on with no scan code of its own: Return's key, Return's scan code, extended.
+        let scan_ex = |k: u16| if k == VK_NUMPAD_ENTER as u16 { 0xE01C } else { 0x1C };
+        assert_eq!(
+            pass_on_inputs(VK_NUMPAD_ENTER, None, &key, scan_ex),
+            vec![(0x0D, 0x1C, KEYEVENTF_EXTENDEDKEY), (0x0D, 0x1C, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)]
+        );
+        // And on the scan code it was pressed on.
+        assert_eq!(pass_on_inputs(VK_NUMPAD_ENTER, Some(0xE01C), &key, |_| 0)[0], (0x0D, 0x1C, KEYEVENTF_EXTENDEDKEY));
+        const SRC: &str = include_str!("windows.rs");
+        // Each method's own body, up to its closing brace: never this test's text.
+        let body = |sig: &str| {
+            let at = SRC.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            &SRC[at..at + SRC[at..].find("\n    }\n").unwrap()]
+        };
+        let send = body("    fn key_send(&self, combo: &str)");
+        assert!(send.contains("let (key_vk, extended) = os_key(vk);"));
+        assert!(send.contains("let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };"));
+        let post = body("    fn key_post(&self, hwnd: isize, key: &str)");
+        assert!(post.contains("let key_code = parse_key(key)?;\n        let vk = os_key(key_code).0 as u16;"));
+        assert!(post.contains("let (lp_down, lp_up) = post_lparams(scan_code(key_code as u16));"));
+    }
+
+    /// The scan code a key goes out with, passed on or posted: `MapVirtualKeyW`'s, asked here of
+    /// the system itself — keys that sit where they sit on every layout — with the extended-key
+    /// prefix where Windows gives one; the keypad's Enter Return's, extended. A posted key's
+    /// `lParam` carries it, bit 24 set for an extended one.
+    #[test]
+    fn a_key_goes_out_on_its_own_scan_code_extended_where_the_keyboard_s_is() {
+        use crate::backend::{VK_NUMPAD_ENTER, VK_RETURN};
+        assert_eq!(scan_code(VK_NUMPAD_ENTER as u16), 0xE01C);
+        assert_eq!(scan_code(VK_RETURN as u16), 0x1C, "the main Enter");
+        assert_eq!(scan_code(0x6F), 0xE035, "the keypad's Divide, extended");
+        assert_eq!(scan_code(0x60), 0x52, "numpad zero");
+        assert_eq!(scan_code(0x6B), 0x4E, "the keypad's plus");
+        assert_eq!(scan_code(0x26), 0x48, "Up: the keypad's code, not extended, as Windows gives it");
+        assert_eq!(scan_code(0x70), 0x3B, "F1");
+        let (down, up) = post_lparams(0xE035);
+        assert_eq!(down, 1 | (0x35 << 16) | (1 << 24), "the keypad's Divide: bit 24");
+        assert_eq!(up, down | (1 << 30) | (1 << 31));
+        assert_eq!(post_lparams(0xE01C).0, 1 | (0x1C << 16) | (1 << 24), "the keypad's Enter");
+        assert_eq!(post_lparams(0x1C).0, 1 | (0x1C << 16), "the main Enter: no bit 24");
+        assert_eq!(post_lparams(0x3B), (1 | (0x3B << 16), 1 | (0x3B << 16) | (1 << 30) | (1 << 31)), "F1");
+    }
+
+    /// The hook tells the keypad's Enter by its extended-key flag, and names it as the captures in
+    /// scope do: NumpadEnter where a capture of that is in scope for the window in front, Return
+    /// everywhere else, and matches by that name; the main Enter, and every other key, is its own
+    /// virtual key, for which the window in front is not asked. The decision, the notes, the held
+    /// records and the queued press go by that name; the system and the hotkeys are asked by the
+    /// key's own.
+    #[test]
+    fn the_hook_tells_the_keypad_s_enter_by_its_flag_and_names_it_by_the_captures_in_scope() {
+        use crate::backend::{MASK_CTRL, VK_NUMPAD_ENTER, VK_RETURN};
+        assert!(is_keypad_enter(VK_RETURN, LLKHF_EXTENDED));
+        assert!(is_keypad_enter(VK_RETURN, LLKHF_EXTENDED | LLKHF_INJECTED), "sent with the flag");
+        assert!(!is_keypad_enter(VK_RETURN, 0), "the main Enter");
+        assert!(!is_keypad_enter(VK_RETURN, LLKHF_INJECTED));
+        assert!(!is_keypad_enter(0x6F, LLKHF_EXTENDED), "the keypad's Divide is extended, and itself");
+        assert!(!is_keypad_enter(0x26, LLKHF_EXTENDED));
+        let unasked = || -> isize { panic!("the window in front is asked for the keypad's Enter alone") };
+        let front = || 0x1234;
+        let numpad = Captured { vk: VK_NUMPAD_ENTER, mask: 0, owner: 1, menu_taken: false };
+        let set = [numpad, Captured { vk: 0x09, mask: 0, owner: 1, menu_taken: false }];
+        assert_eq!(captured_key(&set, &[], VK_RETURN, true, 0, front), (VK_NUMPAD_ENTER, true));
+        assert_eq!(captured_key(&set, &[], VK_RETURN, false, 0, unasked), (VK_RETURN, false), "the main Enter");
+        assert_eq!(captured_key(&set, &[], VK_RETURN, true, MASK_CTRL, front), (VK_RETURN, false), "other modifiers");
+        let elsewhere = [OwnerKeys { owner: 1, scope: 0x5678, menu: false }];
+        assert_eq!(captured_key(&set, &elsewhere, VK_RETURN, true, 0, front), (VK_RETURN, false), "scoped elsewhere");
+        // A capture of Return beside it: the main Enter is Return's, the keypad's NumpadEnter's,
+        // and Return's again where the NumpadEnter capture is out of scope.
+        let both = [Captured { vk: VK_RETURN, mask: 0, owner: 2, menu_taken: false }, numpad];
+        assert_eq!(captured_key(&both, &[], VK_RETURN, false, 0, unasked), (VK_RETURN, true));
+        assert_eq!(captured_key(&both, &[], VK_RETURN, true, 0, front), (VK_NUMPAD_ENTER, true));
+        assert_eq!(captured_key(&both, &elsewhere, VK_RETURN, true, 0, front), (VK_RETURN, true));
+        assert_eq!(captured_key(&set, &[], 0x09, false, 0, unasked), (0x09, true), "every other key its own");
+
+        const SRC: &str = include_str!("windows.rs");
+        let at = SRC.find("unsafe extern \"system\" fn ll_keyboard_proc(").unwrap();
+        let hook = &SRC[at..at + SRC[at..].find("\n}\n").unwrap()];
+        assert!(hook.contains("let keypad_enter = is_keypad_enter(vk, kb.flags);"));
+        assert!(hook.contains("captured_key(&st.set, &st.owners, vk, keypad_enter, mask, || GetForegroundWindow() as isize)"));
+        assert!(hook.contains("capture_decision(&st.set, &st.owners, ck, mask, foreground, false, popup_menu_open)"));
+        assert!(!hook.contains("capture_decision(&st.set, &st.owners, vk,"));
+        assert!(hook.contains("let first = st.set.iter().find(|c| c.vk == ck && c.mask == mask);"));
+        assert!(!hook.contains("c.vk == vk"), "nothing matched by the virtual key");
+        assert_eq!(hook.matches("note_menu_pass(o, ck, mask);").count(), 2);
+        assert!(hook.contains("let repeat = CAPTURED_HELD.taken_down_as(ck, keypad_enter) || system_held;"));
+        assert!(hook.contains("KEPT_BACK.taken_down(ck);\n                        }\n                        return 1;"));
+        assert!(hook.contains("locked(&KEY_QUEUE).push(Taken { vk: ck, mask, owner, repeat, pressed });"));
+        assert!(hook.contains("let system_held = hotkey_hook::held_before(late, || down(vk as u16));"));
+        assert!(hook.contains("hook_hotkey(kb, vk, mask, late)"));
+        // Return and Escape are noted for a menu flag unless a capture takes them in a menu
+        // (`menu = "taken"`) — by the name the captures know the keypad's Enter by — and no menu the
+        // system drew lets that one through either.
+        let noted = hook.find("note_menu_pass(owner, vk, mask);").unwrap();
+        let taken = hook
+            .find("let taken = menu_taken(&st.set, &st.owners, ck, mask, front) && !popup_menu_open();")
+            .expect("a key taken in a menu is told");
+        assert!(taken < noted && hook[taken..noted].contains("if !taken {"));
+        assert!(hook[..taken].contains("let ck = if keypad_enter { keypad_enter_as(&st.set, &st.owners, mask, front) } else { vk };"));
+    }
+
+    /// The keypad's Enter held: its repeat is a repeat under either of its names, the one it went
+    /// down as or the other, which a capture of NumpadEnter coming into scope or going out of it
+    /// while it was held makes it; its key-up ends both. Every other key is its own bit alone.
+    #[test]
+    fn the_keypad_s_enter_is_held_under_either_name_and_comes_up_as_both() {
+        use crate::backend::{VK_NUMPAD_ENTER, VK_RETURN};
+        let held = HeldBits::new();
+        assert!(!held.taken_down_as(VK_RETURN, true), "taken as Return: a press");
+        assert!(held.taken_down_as(VK_NUMPAD_ENTER, true), "its repeat as NumpadEnter: the same press");
+        assert!(held.taken_down_as(VK_RETURN, true), "and back");
+        held.key_up(VK_RETURN, true);
+        assert!(!held.is_held(VK_RETURN) && !held.is_held(VK_NUMPAD_ENTER), "up as both");
+        assert!(!held.taken_down_as(VK_NUMPAD_ENTER, true), "taken as NumpadEnter: a press");
+        assert!(held.taken_down_as(VK_RETURN, true), "its repeat as Return: the same press");
+        held.key_up(VK_RETURN, true);
+        assert!(!held.is_held(VK_RETURN) && !held.is_held(VK_NUMPAD_ENTER));
+        // The main Enter's key-up ends the main Enter's alone.
+        held.taken_down_as(VK_NUMPAD_ENTER, true);
+        held.taken_down_as(VK_RETURN, false);
+        held.key_up(VK_RETURN, false);
+        assert!(!held.is_held(VK_RETURN) && held.is_held(VK_NUMPAD_ENTER));
+        held.key_up(VK_RETURN, true);
+        // Every other key: its own bit.
+        assert!(!held.taken_down_as(0x09, false));
+        assert!(!held.taken_down_as(0x20, false), "another key held is no repeat of this one");
+        assert!(held.taken_down_as(0x09, false));
+        held.key_up(0x09, false);
+        assert!(!held.is_held(0x09) && held.is_held(0x20));
+    }
+
+    /// The record of a screen reader's modifier, for numpad zero's own key: asked without its own
+    /// key-down, so it is no press made with itself held — repeats included — while an Insert or a
+    /// Caps Lock seen going down before it sends it to the screen reader still, which the system
+    /// cannot say when a later hook swallowed that key. Every other key is asked against the whole
+    /// record, numpad zero's key-down included; any of the three going up clears it, and it is
+    /// forgotten with the rest.
+    #[test]
+    fn numpad_zero_s_own_key_is_asked_against_the_record_without_itself() {
+        let _turn = locked(&RECORDS);
+        forget_keys_held_out_of_sight();
+        note_reader_key(0x60, true, 1);
+        assert!(!reader_recorded(0x60), "numpad zero alone");
+        note_reader_key(0x60, true, 2);
+        assert!(!reader_recorded(0x60), "its repeat");
+        assert!(reader_recorded(0x20), "Space with it held is the screen reader's");
+        note_reader_key(0x60, false, 3);
+        assert!(!reader_recorded(0x20));
+        note_reader_key(0x2D, true, 4);
+        note_reader_key(0x60, true, 5);
+        assert!(reader_recorded(0x60), "Insert seen going down: numpad zero is the screen reader's");
+        assert!(reader_recorded(0x20));
+        note_reader_key(0x60, false, 6);
+        assert!(!reader_recorded(0x60) && !reader_recorded(0x20), "any of the three up clears it");
+        note_reader_key(0x14, true, 7);
+        assert!(reader_recorded(0x60), "Caps Lock as Insert");
+        assert!(forget_keys_held_out_of_sight().is_some());
+        assert!(!reader_recorded(0x60) && !reader_recorded(0x20), "forgotten with the record");
     }
 }
 
@@ -5174,6 +6246,27 @@ mod foreground_tests {
             .expect("one of these is no window");
         assert_eq!(foreground_of(gone), None);
     }
+
+    /// A handle that names no window owns no point: `false` — never the `nil` a caller reads as
+    /// permission — wherever the point is, on a screen or off every one. It was `nil` until the
+    /// answer of 2026-10-24. Local: nothing is asked of any window.
+    #[test]
+    fn a_handle_that_is_no_window_owns_no_point() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        assert_eq!(owns_point(std::ptr::null_mut(), 0, 0), Some(false));
+        let gone = [0x7fff_fff1usize, 0x7ffe_1235, 0x7ffd_2469, 0x5a5a_a5a5, 0x3c3c_c3c3]
+            .into_iter()
+            .map(|v| v as HWND)
+            .find(|&h| unsafe { IsWindow(h) } == 0)
+            .expect("one of these is no window");
+        for (x, y) in [(0, 0), (10, 10), (-1_000_000, -1_000_000)] {
+            assert_eq!(owns_point(gone, x, y), Some(false), "{x},{y}");
+        }
+        // The backend's answer, with `listed` too: a listed window's id is a handle here.
+        let b = WindowsBackend::new();
+        assert_eq!(b.window_owns_point(gone as isize, 0, 0), Some(false));
+        assert_eq!(b.listed_window_owns_point(gone as u64, 0, 0), Some(false));
+    }
 }
 
 /// The shared parser's mask, converted to what `RegisterHotKey` and `SendInput` are given. The
@@ -5245,24 +6338,26 @@ mod capture_tests {
         // and neither reads as "duplication could not answer", so neither answers an OCR call
         // with an error table instead of raising.
         let degenerate = out[1].as_ref().err().unwrap();
-        let too_large = out[2].as_ref().err().unwrap();
-        assert_eq!(degenerate, CAPTURE_FAILED);
-        assert!(too_large.starts_with(CAPTURE_FAILED) && too_large.contains("40 million"));
-        assert!(!degenerate.starts_with(DUPLICATION_UNANSWERED));
-        assert!(!too_large.starts_with(DUPLICATION_UNANSWERED));
+        let big = out[2].as_ref().err().unwrap();
+        assert_eq!(degenerate, &capture_failed());
+        assert_eq!((big.reason(), big.message()), (&errors::screen::CAPTURE_TOO_LARGE, "screen capture failed: the region is larger than 40 million pixels"));
+        assert!(!degenerate.message().starts_with(DUPLICATION_UNANSWERED));
+        assert!(!big.message().starts_with(DUPLICATION_UNANSWERED));
     }
 
     #[test]
     fn a_batch_with_nothing_readable_never_asks_the_engine() {
         let out = duplicate_with(&[(0, 0, 0, 0)], |_| panic!("the engine was asked")).unwrap();
-        assert_eq!(out[0].as_ref().err().map(String::as_str), Some(CAPTURE_FAILED));
+        assert_eq!(out[0].as_ref().err(), Some(&capture_failed()));
     }
 
     #[test]
     fn an_engine_that_cannot_answer_fails_the_batch_with_its_reason() {
         let got = duplicate_with(&[(0, 0, 4, 4)], |_| Err(Fallback::SecureDesktop));
         assert_eq!(got.err(), Some(Fallback::SecureDesktop));
-        assert!(unanswered(Fallback::SecureDesktop).starts_with(DUPLICATION_UNANSWERED));
+        let told = unanswered(Fallback::SecureDesktop);
+        assert!(told.message().starts_with(DUPLICATION_UNANSWERED), "{told}");
+        assert_eq!(told.reason(), &errors::screen::DUPLICATION_SECURE_DESKTOP, "the secure desktop: denied");
     }
 
     /// A snapshot's frame is `capture_all`'s picture with the path that answered it: the same
@@ -5270,35 +6365,35 @@ mod capture_tests {
     /// path it fell back to. `Opening` is a quiet reason, so the test writes no log line.
     #[test]
     fn frames_all_maps_duplication_failures_like_capture_all() {
-        let gdi = |&(_, _, w, h): &(i32, i32, i32, i32)| -> Result<CapturedImage, String> {
-            if w > 0 && h > 0 { Ok(img(w, h)) } else { Err(CAPTURE_FAILED.to_string()) }
+        let gdi = |&(_, _, w, h): &(i32, i32, i32, i32)| -> Result<CapturedImage, HostError> {
+            if w > 0 && h > 0 { Ok(img(w, h)) } else { Err(capture_failed()) }
         };
         let regions = [(0, 0, 4, 4), (5, 5, 0, 4)];
         let standard = frames_with(&regions, CaptureSource::Standard, |_| panic!("duplication was asked"), gdi);
         let f = standard[0].as_ref().expect("a frame");
         assert_eq!((f.rect, f.via), (Rect::new(0, 0, 4, 4), FrameVia::Gdi));
         assert!(f.img.rgba.chunks_exact(4).all(|p| p[3] == 255), "alpha forced opaque");
-        assert_eq!(standard[1].as_ref().err().map(String::as_str), Some(CAPTURE_FAILED));
+        assert_eq!(standard[1].as_ref().err(), Some(&capture_failed()));
 
-        let dup_ok = |rects: &[(i32, i32, i32, i32)]| -> Result<Vec<Result<CapturedImage, String>>, Fallback> {
+        let dup_ok = |rects: &[(i32, i32, i32, i32)]| -> Result<Vec<Result<CapturedImage, HostError>>, Fallback> {
             duplicate_with(rects, |r| Ok(r.iter().map(|&(_, _, w, h)| img(w, h)).collect()))
         };
         let both = CaptureSource::Duplication { or_standard: true };
         let got = frames_with(&regions, both, dup_ok, gdi);
         assert_eq!(got[0].as_ref().map(|f| f.via).ok(), Some(FrameVia::Duplication));
-        assert_eq!(got[1].as_ref().err().map(String::as_str), Some(CAPTURE_FAILED), "a degenerate region fails on its own");
+        assert_eq!(got[1].as_ref().err(), Some(&capture_failed()), "a degenerate region fails on its own");
 
-        let lost = |_: &[(i32, i32, i32, i32)]| -> Result<Vec<Result<CapturedImage, String>>, Fallback> { Err(Fallback::Overdue) };
+        let lost = |_: &[(i32, i32, i32, i32)]| -> Result<Vec<Result<CapturedImage, HostError>>, Fallback> { Err(Fallback::Overdue) };
         let got = frames_with(&[(0, 0, 4, 4), (0, 0, 60_000, 60_000)], both, lost, gdi);
         assert_eq!(got[0].as_ref().map(|f| f.via).ok(), Some(FrameVia::Gdi), "read the standard way, and it says so");
-        let too_large = got[1].as_ref().err().unwrap();
-        assert!(too_large.starts_with(CAPTURE_FAILED) && too_large.contains("40 million"), "{too_large}");
+        let big = got[1].as_ref().err().unwrap();
+        assert_eq!(big, &too_large(), "{big}");
 
         // Several regions duplication could not answer: planned as a standard round is — one
         // capture of two close regions and of one inside them, a far one on its own — each cut
         // out, every frame saying it came the standard way.
         let asked = std::cell::RefCell::new(Vec::new());
-        let gdi_logged = |r: &(i32, i32, i32, i32)| -> Result<CapturedImage, String> {
+        let gdi_logged = |r: &(i32, i32, i32, i32)| -> Result<CapturedImage, HostError> {
             asked.borrow_mut().push(*r);
             gdi(r)
         };
@@ -5312,10 +6407,11 @@ mod capture_tests {
         let none = CaptureSource::Duplication { or_standard: false };
         let got = frames_with(&[(0, 0, 4, 4)], none, lost, |_| panic!("the standard path was asked"));
         let why = got[0].as_ref().err().unwrap();
-        assert!(why.starts_with(DUPLICATION_UNANSWERED) && why.ends_with("an earlier read has not come back yet"), "{why}");
+        assert!(why.message().starts_with(DUPLICATION_UNANSWERED) && why.message().ends_with("an earlier read has not come back yet"), "{why}");
+        assert_eq!(why.code(), errors::Code::Busy);
 
         let short = frames_with(&[(0, 0, 4, 4)], CaptureSource::Standard, |_| unreachable!(), |_| Ok(img(4, 3)));
-        assert_eq!(short[0].as_ref().err().map(String::as_str), Some(CAPTURE_FAILED), "a picture of the wrong size is not kept");
+        assert_eq!(short[0].as_ref().err(), Some(&capture_failed()), "a picture of the wrong size is not kept");
     }
 
     /// `pixels`: the standard path captures the planned rectangles and samples them; desktop
@@ -5372,7 +6468,7 @@ mod capture_tests {
         let fell_back = pixels_with(&[(5, 6)], CaptureSource::Duplication { or_standard: true }, lost, off, |r| Ok(shot(r)));
         assert_eq!(fell_back, Ok(vec![(5, 6, 9)]));
         let failed = pixels_with(&[(5, 6)], dup, lost, off, |_| panic!("gdi under fallback = none"));
-        assert!(failed.unwrap_err().starts_with(DUPLICATION_UNANSWERED));
+        assert!(failed.unwrap_err().message().starts_with(DUPLICATION_UNANSWERED));
         assert_eq!(pixels_with(&[], dup, |_| panic!("asked"), off, |_| panic!("gdi")), Ok(Vec::new()));
     }
 
@@ -5542,44 +6638,60 @@ mod capture_tests {
     }
 
     /// What a module is told when duplication had no picture is part of the API: every reason
-    /// `unanswered` can give is in docs/api/screen.md word for word, a number in it written
-    /// there as `…`. A reason reworded here and not there fails this test.
+    /// `unanswered` can give is its tail's Reason, with that Reason's words — the numbers it was
+    /// made with where the Reason has `…`. tools/api-index.py holds docs/api/screen.md's
+    /// "Duplication errors" section, tail by tail, to the same Reasons, so a reason reworded here
+    /// and not there fails one of the two.
     #[test]
-    fn every_reason_a_module_is_told_is_listed() {
-        const DOC: &str = include_str!("../../../../docs/api/screen.md");
+    fn every_reason_a_module_is_told_is_its_tails_reason() {
         let all = [
-            (Fallback::SwitchedOff, None),
-            (Fallback::Disabled, None),
-            (Fallback::Crashed, None),
-            (Fallback::NoThread, None),
-            (Fallback::Closing, None),
-            (Fallback::Overdue, None),
-            (Fallback::TooLarge, None),
-            (Fallback::Unsupported(0x887A_0004_u32 as i32), Some("0x887A0004")),
-            (Fallback::TooManyRecorders, None),
-            (Fallback::SecureDesktop, None),
-            (Fallback::AccessLost, None),
-            (Fallback::DeviceRemoved, None),
-            (Fallback::Rotated, None),
-            (Fallback::Topology, None),
-            (Fallback::NoFrameYet, None),
-            (Fallback::NoOutput, None),
-            (Fallback::Format(87), Some("87")),
-            (Fallback::Failed(0x8000_4005_u32 as i32), Some("0x80004005")),
+            Fallback::SwitchedOff,
+            Fallback::Disabled,
+            Fallback::Crashed,
+            Fallback::NoThread,
+            Fallback::Closing,
+            Fallback::Overdue,
+            Fallback::TooLarge,
+            Fallback::Unsupported(0x887A_0004_u32 as i32),
+            Fallback::TooManyRecorders,
+            Fallback::SecureDesktop,
+            Fallback::AccessLost,
+            Fallback::DeviceRemoved,
+            Fallback::Rotated,
+            Fallback::Topology,
+            Fallback::NoFrameYet,
+            Fallback::NoOutput,
+            Fallback::Format(87),
+            Fallback::Failed(0x8000_4005_u32 as i32),
         ];
-        for (why, number) in all {
+        for why in all {
+            // Making it already asserts the fit in a debug build; this holds in every build.
             let told = unanswered(why);
-            assert!(told.starts_with(&format!("{DUPLICATION_UNANSWERED} — ")), "{told}");
-            let tail = why.describe();
-            let listed = match number {
-                Some(n) => tail.replacen(n, "…", 1),
-                None => tail.clone(),
-            };
-            assert!(DOC.contains(&listed), "docs/api/screen.md does not list the reason `{listed}` ({why:?})");
+            assert_eq!(told.reason(), why.reason());
+            assert!(errors::fits(told.reason().message, told.message()), "{told} is not {:?}", told.reason().message);
+            if why != Fallback::TooLarge {
+                assert!(told.message().starts_with(&format!("{DUPLICATION_UNANSWERED} — ")), "{told}");
+            }
         }
-        assert!(DOC.contains(DUPLICATION_UNANSWERED));
         // And the one a region too large for duplication gets, beside it.
-        assert!(DOC.contains(&format!("{CAPTURE_FAILED}: {}", Fallback::TooLarge.describe())));
+        assert_eq!(too_large().reason(), &errors::screen::CAPTURE_TOO_LARGE);
+        assert_eq!(too_large().message(), errors::screen::CAPTURE_TOO_LARGE.message);
+    }
+
+    /// The 40 million pixels are a region's, and the calls that hold their region to a limit of
+    /// their own before they capture never meet them: a snapshot's and a profile's, a grid's, a
+    /// captured template's. So `CAPTURE_TOO_LARGE` names only the searches, `save` and `saveMarked`.
+    #[test]
+    fn only_the_calls_that_do_not_hold_their_region_meet_the_40_million() {
+        let fits = |pixels: i64| dxgi::fits(1, pixels as i32);
+        assert!(fits(40_000_000) && !fits(40_000_001), "a region's limit");
+        assert!(fits(crate::backend::frame::MAX_FRAME_PIXELS), "snapshot, profile");
+        assert!(fits(crate::cells::MAX_REGION_PIXELS as i64), "cells, matchCells");
+        assert!(fits(crate::template::MAX_PIXELS as i64), "template{{ capture }}");
+        assert!(!errors::screen::CAPTURE_TOO_LARGE.entries.iter().any(|e| {
+            ["host-screen-snapshot", "host-screen-profile", "host-screen-cells", "host-screen-matchcells", "host-screen-template", "host-ocr-recognize"]
+                .contains(e)
+        }));
     }
 }
 
@@ -5688,9 +6800,10 @@ mod pointer_motion_tests {
         use crate::ocr_wiring_tests::body;
         let mv = body(SRC, "fn mouse_move(&self, x: i32, y: i32)");
         let held = mv.find("if button_held_now() {").expect("the move asks whether a button is held");
-        let motion = mv.find("send_motion(x, y);").expect("the move is motion");
-        let placed = mv.find("SetCursorPos(x, y);").expect("the move is a placement otherwise");
+        let motion = mv.find("send_inputs(&[(motion_input(x, y, virtual_desk()), Holds::Neither)], &[]).answer()").expect("the move is motion");
+        let placed = mv.find("place(x, y)").expect("the move is a placement otherwise");
         assert!(held < motion && motion < placed, "{mv}");
+        assert!(body(SRC, "fn place(x: i32, y: i32) -> Result<(), HostError>").contains("SetCursorPos(x, y)"));
         let asked = body(SRC, "fn button_held_now() -> bool");
         assert!(asked.contains("moves_as_motion(PRESSED.load(Ordering::SeqCst), states)"));
         // The desktop's left, right and middle buttons, each asked.
@@ -5706,17 +6819,366 @@ mod pointer_motion_tests {
         }
         assert!(!desk.contains("SM_CXSCREEN") && !desk.contains("SM_CYSCREEN"), "{desk}");
         let up = body(SRC, "fn mouse_up(&self, x: i32, y: i32, button: MouseButton)");
-        let m = up.find("send_motion(x, y);").expect("the release is motion first");
-        let u = up.find("send_mouse_event(up, 0);").expect("then the up");
-        assert!(m < u && !up.contains("SetCursorPos"), "{up}");
-        assert!(up.contains("note_button(button, false);"));
+        let m = up.find("(motion_input(x, y, virtual_desk()), Holds::Neither)").expect("the release is motion first");
+        let u = up.find("(mouse_input(up, 0), Holds::Up(held))").expect("then the up");
+        assert!(m < u && !up.contains("place(") && !up.contains("SetCursorPos"), "{up}");
+        assert!(up.contains("if sent.let_go.contains(&held) {\n            note_button(button, false);"));
         let drag = body(SRC, "fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton)");
-        assert!(drag.contains("send_motion(x1, y1);") && drag.contains("send_motion(\n"), "{drag}");
-        assert!(drag.contains("note_button(button, false);"));
+        assert!(drag.contains("(motion_input(x1, y1, virtual_desk()), Holds::Neither)") && drag.contains("(motion_input(at.0, at.1, virtual_desk()), Holds::Neither)"), "{drag}");
+        assert!(drag.contains("drag_answer(stepped, released(button, &up))"));
+        assert!(body(SRC, "fn released(button: MouseButton, sent: &Sent)").contains("note_button(button, down);"));
         assert!(!SRC.contains(&["move", "_injected"].concat()), "the primary display's normalisation is gone");
         assert!(body(SRC, "fn mouse_down(&self, x: i32, y: i32, button: MouseButton)").contains("note_button(button, true);"));
-        assert!(body(SRC, "fn mouse_click(&self, x: i32, y: i32, button: MouseButton)").contains("note_button(button, false);"));
-        assert!(body(SRC, "unsafe fn send_motion(x: i32, y: i32)").contains("motion_input(x, y, virtual_desk())"));
-        assert!(body(CLICK, "fn hold_and_click(").contains("super::windows::note_button(button, false);"));
+        assert!(body(SRC, "fn mouse_click(&self, x: i32, y: i32, button: MouseButton)").contains("click_input(x, y, button)"));
+        assert!(body(SRC, "pub(super) fn click_input(x: i32, y: i32, button: MouseButton)").contains("released(button, &sent)"));
+        assert!(body(CLICK, "fn hold_and_click(").contains("super::windows::click_input(x, y, button)?;"));
+    }
+
+    /// The double-click's hand (`clicks = 2`): the pointer placed before each press, so both land
+    /// at the point; the press and the release each a `SendInput` of their own, with what they hold
+    /// and noted, the release through `released` and its resend; the window at the point
+    /// `WindowFromPoint`'s; a press owed its release made when the hand goes; and the backend hands
+    /// the shared gesture's job the hand, saying that Windows counts the pair.
+    #[test]
+    fn the_double_clicks_hand_places_before_each_press_and_sends_each_event_alone() {
+        const SRC: &str = include_str!("windows.rs");
+        use crate::ocr_wiring_tests::body;
+        let hand = body(SRC, "impl super::double_click::Hand for WinHand {");
+        let press = body(hand, "fn press(&mut self, _n: u8)");
+        let placed = press.find("place(self.x, self.y)?;").expect("placed before each press");
+        let sent = press
+            .find("send_inputs(&[(mouse_input(down, 0), Holds::Down(button_code(self.button)))], &[]).answer()?;")
+            .expect("the press alone");
+        let noted = press.find("note_button(self.button, true);").expect("noted");
+        let owed = press.find("self.owed = true;").expect("owed its release");
+        assert!(placed < sent && sent < noted && noted < owed, "{press}");
+        let release = body(SRC, "fn release(&mut self, _n: u8)");
+        assert!(release.contains("let sent = send_inputs(&[(mouse_input(up, 0), Holds::Up(held))], &[held]);"), "{release}");
+        assert!(release.contains("released(self.button, &sent)") && release.starts_with("fn release(&mut self, _n: u8) -> Result<(), HostError> {\n        self.owed = false;"));
+        assert!(body(hand, "fn at_point(&mut self)").contains("WindowFromPoint(POINT { x: self.x, y: self.y })"));
+        assert!(!hand.contains("sleep"), "the waits are the gesture's, not the hand's");
+        assert!(body(SRC, "impl Drop for WinHand {").contains("if self.owed {"));
+        let backend = body(SRC, "fn mouse_double_click(&self, x: i32, y: i32, button: MouseButton, interval: std::time::Duration)");
+        assert!(backend.contains("super::double_click::job(x, y, button, \"counted by Windows\", interval, move || WinHand { x, y, button, owed: false })"));
+        // The two pairs' flags per button, as a plain click's.
+        assert_eq!(button_flags(MouseButton::Left), (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP));
+        assert_eq!(button_flags(MouseButton::Right), (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP));
+        assert_eq!(button_flags(MouseButton::Middle), (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP));
+    }
+}
+
+/// What the backend answers about a window that is not there — the null handle, which no window
+/// has — for each call that answers with an error value: refused before Windows is asked anything,
+/// so nothing is focused, clicked or posted anywhere. (A handle made up to be stale could still be
+/// a live window's on some machine; only null is none for certain. Windows' own refusal of a post,
+/// by its error, is `click_win::post_refused`'s, tested there.)
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+    use crate::errors::{common, window};
+
+    #[test]
+    fn a_window_that_is_not_there_is_answered_gone() {
+        let b = WindowsBackend;
+        assert_eq!(b.focus_window(0), Err(HostError::of(&window::NO_SUCH_WINDOW)));
+        assert_eq!(b.click_check(0, 10, 10), Err(HostError::of(&common::WINDOW_GONE)));
+        assert_eq!(b.mouse_click_posted(0, 10, 10, MouseButton::Left, false), Err(HostError::of(&common::WINDOW_GONE)));
+        assert!(b.mouse_click_noactivate(0, 10, 10, MouseButton::Left, 1).is_err_and(|e| e == HostError::of(&common::WINDOW_GONE)));
+        assert_eq!(b.key_post(0, "F5"), Err(KeyRefusal::Answer(HostError::of(&common::WINDOW_GONE))));
+        // A key name that is not one raises, before any window is asked. (`key_send` is not called
+        // here: what it parses, it sends.)
+        assert!(matches!(b.key_post(0, "Ctrl+S"), Err(KeyRefusal::Mistake(_))));
+    }
+
+    /// A post Windows refuses is answered by its error, where it is posted: each of the key-down
+    /// and the key-up reads `PostMessageW`'s result and, refused, answers `post_refused` of the
+    /// last error — the two halves posted in order, the up never after a refused down.
+    #[test]
+    fn a_post_windows_refuses_is_answered_by_its_error() {
+        const SRC: &str = include_str!("windows.rs");
+        let post = crate::ocr_wiring_tests::body(SRC, "fn key_post(&self, hwnd: isize, key: &str)");
+        let posted = post.find("if unsafe { PostMessageW(hwnd as HWND, msg, vk as usize, lp) } == 0 {").expect("the post's result is read");
+        let refused = post.find("let why = super::click_win::post_refused(unsafe { GetLastError() });").expect("by its error");
+        let answered = post.find("return Err(KeyRefusal::Answer(why));").expect("and answered");
+        assert!(post.contains("for (msg, lp) in [(WM_KEYDOWN, lp_down), (WM_KEYUP, lp_up)] {"), "{post}");
+        assert!(posted < refused && refused < answered, "{post}");
+    }
+}
+
+/// A region cut out of the bounding box it was captured in never misses it: the box is the union of
+/// the regions, `offset_in` admits only a region inside it, and a capture of another size than the
+/// box is not cut (`capture_for_read`). So `ocr::CROP_OUTSIDE` is never given, and names no entry.
+#[cfg(test)]
+mod ocr_crop_tests {
+    use super::*;
+
+    #[test]
+    fn a_region_cut_from_its_bounding_box_is_always_inside_it() {
+        let mut seed = 0x2545_F491_u32;
+        let mut next = |m: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % m as u32) as i32
+        };
+        let mut cut = 0;
+        for _ in 0..2000 {
+            let n = 2 + next(4) as usize;
+            let rects: Vec<Rect> = (0..n).map(|_| Rect::from_tuple((next(400) - 100, next(300) - 50, next(120), next(40)))).collect();
+            let Plan::BoundingBox(b) = plan::capture_plan(&rects) else { continue };
+            let big = CapturedImage { w: b.w as u32, h: b.h as u32, rgba: vec![0; (b.w * b.h * 4) as usize] };
+            for r in &rects {
+                match plan::offset_in(r, &b) {
+                    Some((ox, oy)) if !r.is_empty() => {
+                        assert!(crop(&big, ox, oy, r.w, r.h).is_some(), "{r:?} in {b:?}");
+                        cut += 1;
+                    }
+                    _ => assert!(r.is_empty(), "every region with an area is inside its box: {r:?} in {b:?}"),
+                }
+            }
+        }
+        assert!(cut > 1000, "{cut}");
+        assert!(crate::errors::ocr::CROP_OUTSIDE.entries.is_empty());
+    }
+}
+
+/// What a call through the system's input answers when Windows does not take all of it: the event
+/// it stopped at, and the releases it owes sent on their own, so that nothing it pressed is left
+/// down; with everything taken, nothing more is sent.
+#[cfg(test)]
+mod input_answer_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn ev(h: Holds) -> (INPUT, Holds) {
+        (mouse_input(0, 0), h)
+    }
+
+    #[test]
+    fn a_call_owes_the_releases_of_what_it_pressed_and_windows_took() {
+        use Holds::{Down, Neither, Up};
+        // send: Ctrl down, A down, A up, Ctrl up.
+        let send = [Down(17), Down(65), Up(65), Up(17)];
+        assert_eq!(owed(&send, 4, &[]), Vec::<usize>::new(), "all taken");
+        assert_eq!(owed(&send, 0, &[]), Vec::<usize>::new(), "nothing taken, nothing pressed");
+        assert_eq!(owed(&send, 1, &[]), vec![3], "Ctrl went down: its release");
+        assert_eq!(owed(&send, 2, &[]), vec![2, 3], "Ctrl and A: both, in order");
+        assert_eq!(owed(&send, 3, &[]), vec![3]);
+        // A click: the release of a press that went; a mouseUp's release, of a press before it.
+        assert_eq!(owed(&[Down(1), Up(1)], 1, &[]), vec![1]);
+        assert_eq!(owed(&[Neither, Up(1)], 0, &[1]), vec![1], "the release a mouseUp is for");
+        assert_eq!(owed(&[Neither, Up(1)], 1, &[1]), vec![1]);
+        assert_eq!(owed(&[Neither, Up(1)], 1, &[]), Vec::<usize>::new(), "nothing held, nothing owed");
+        // Text: the unit whose down went.
+        let text = [Down(0), Up(0), Down(1), Up(1)];
+        assert_eq!(owed(&text, 3, &[]), vec![3]);
+        assert_eq!(owed(&text, 2, &[]), Vec::<usize>::new());
+    }
+
+    /// A send went out when Windows took any of its events — all of them, or a part with the error —
+    /// and not when it took none: what turns `host.inputEpoch()` over (`KeySend`).
+    #[test]
+    fn a_send_went_out_when_windows_took_any_of_its_events() {
+        let answer = |e: u32| Err(KeyRefusal::Answer(HostError::with(&errors::input::NOT_TAKEN, format!("Windows did not take the input (error {e})"))));
+        let all = Sent { taken: 4, error: None, let_go: vec![65, 17] };
+        assert_eq!(key_sent(&all), super::super::KeySend { answer: Ok(()), went_out: true });
+        let part = Sent { taken: 2, error: Some(5), let_go: vec![65, 17] };
+        assert_eq!(key_sent(&part), super::super::KeySend { answer: answer(5), went_out: true });
+        let none = Sent { taken: 0, error: Some(5), let_go: Vec::new() };
+        assert_eq!(key_sent(&none), super::super::KeySend { answer: answer(5), went_out: false });
+        // A mistake is found before anything is built, and sends nothing.
+        let b = WindowsBackend::new();
+        let tap = b.key_send("Ctrl tap");
+        assert!(matches!(tap.answer, Err(KeyRefusal::Mistake(_))) && !tap.went_out, "{tap:?}");
+        let unparsed = b.key_send("Ctrl+");
+        assert!(matches!(unparsed.answer, Err(KeyRefusal::Mistake(_))) && !unparsed.went_out, "{unparsed:?}");
+    }
+
+    #[test]
+    fn what_windows_does_not_take_is_answered_and_nothing_is_left_down() {
+        // Everything taken: one SendInput, nothing more.
+        let calls = RefCell::new(Vec::new());
+        let all = send_with(&[ev(Holds::Down(1)), ev(Holds::Up(1))], &[], |i| {
+            calls.borrow_mut().push(i.len());
+            (i.len(), 0)
+        });
+        assert_eq!(all, Sent { taken: 2, error: None, let_go: vec![1] });
+        assert_eq!(*calls.borrow(), vec![2]);
+        assert_eq!(all.answer(), Ok(()));
+        // The press taken, the release not: the release on its own, and the answer the error.
+        let calls = RefCell::new(Vec::new());
+        let half = send_with(&[ev(Holds::Down(1)), ev(Holds::Up(1))], &[], |i| {
+            calls.borrow_mut().push(i.len());
+            if calls.borrow().len() == 1 { (1, 5) } else { (1, 0) }
+        });
+        assert_eq!(*calls.borrow(), vec![2, 1], "the owed release, alone");
+        assert_eq!(half, Sent { taken: 1, error: Some(5), let_go: vec![1] });
+        let err = half.answer().unwrap_err();
+        assert_eq!((err.reason(), err.message()), (&errors::input::NOT_TAKEN, "Windows did not take the input (error 5)"));
+        // Nothing taken, and the owed release refused too: nothing let go of.
+        let none = send_with(&[ev(Holds::Neither), ev(Holds::Up(1))], &[1], |_| (0, 5));
+        assert_eq!(none, Sent { taken: 0, error: Some(5), let_go: vec![] });
+        // Nothing to send sends nothing.
+        assert_eq!(send_with(&[], &[], |_| panic!("asked")), Sent { taken: 0, error: None, let_go: vec![] });
+    }
+
+    /// A press Windows took answers by its release: let go of, the call's own answer — `Ok`, or the
+    /// error of the release sent again on its own —; refused with the call and again on its own,
+    /// `LEFT_DOWN`, the button still down, which the host holds for the module.
+    #[test]
+    fn a_press_whose_release_windows_refuses_twice_is_still_down() {
+        let held = button_code(MouseButton::Left);
+        let click = [ev(Holds::Down(held)), ev(Holds::Up(held))];
+        let all = send_with(&click, &[], |i| (i.len(), 0));
+        assert_eq!(release_answer(held, &all), Ok(()));
+        let calls = RefCell::new(0);
+        let owed = send_with(&click, &[], |_| {
+            *calls.borrow_mut() += 1;
+            if *calls.borrow() == 1 { (1, 5) } else { (1, 0) }
+        });
+        let e = release_answer(held, &owed).unwrap_err();
+        assert_eq!(e.reason(), &errors::input::NOT_TAKEN, "let go of, on its own");
+        let calls = RefCell::new(0);
+        let twice = send_with(&click, &[], |_| {
+            *calls.borrow_mut() += 1;
+            if *calls.borrow() == 1 { (1, 5) } else { (0, 5) }
+        });
+        assert_eq!(*calls.borrow(), 2, "the release was sent again, on its own");
+        let e = release_answer(held, &twice).unwrap_err();
+        assert_eq!((e.reason(), e.message()), (&errors::input::LEFT_DOWN, "Windows took the press but not its release (error 5): the button is still down"));
+        // A drag's release, of the press it made before: the same.
+        let up = send_with(&[ev(Holds::Up(held))], &[held], |_| (0, 5));
+        assert_eq!(release_answer(held, &up).unwrap_err().reason(), &errors::input::LEFT_DOWN);
+    }
+
+    /// A drag's sixteen steps go from the start to the end, and the first one Windows does not take
+    /// ends them, as the answer; a button left down by the release is the drag's answer before it.
+    #[test]
+    fn a_drag_s_step_not_taken_ends_the_steps() {
+        let mut at = Vec::new();
+        assert_eq!(drag_steps((0, 0), (160, -32), |p| { at.push(p); Ok(()) }), Ok(()));
+        assert_eq!(at.len(), 16);
+        assert_eq!((at[0], at[15]), ((10, -2), (160, -32)));
+        let refused = || HostError::with(&errors::input::NOT_TAKEN, "Windows did not take the input (error 5)".into());
+        let mut n = 0;
+        let r = drag_steps((0, 0), (160, 0), |_| {
+            n += 1;
+            if n == 3 { Err(refused()) } else { Ok(()) }
+        });
+        assert_eq!((r, n), (Err(refused()), 3), "no step after the one not taken");
+        // The answer: a button left down first, whatever a step answered; then the first not taken.
+        let left = || HostError::with(&errors::input::LEFT_DOWN, "Windows took the press but not its release (error 5): the button is still down".into());
+        let up_alone = || HostError::with(&errors::input::NOT_TAKEN, "Windows did not take the input (error 6)".into());
+        assert_eq!(drag_answer(Err(refused()), Err(left())), Err(left()));
+        assert_eq!(drag_answer(Ok(()), Err(left())), Err(left()));
+        assert_eq!(drag_answer(Err(refused()), Err(up_alone())), Err(refused()));
+        assert_eq!(drag_answer(Ok(()), Err(up_alone())), Err(up_alone()));
+        assert_eq!(drag_answer(Err(refused()), Ok(())), Err(refused()));
+        assert_eq!(drag_answer(Ok(()), Ok(())), Ok(()));
+    }
+
+    /// The pointer calls' order, which no test can drive: placed first, and placed nowhere, nothing
+    /// else is sent; a mouseUp's release is of the button held before it, so one not taken with the
+    /// movement is sent again on its own; a drag's and a click's release answer through `released`.
+    #[test]
+    fn the_pointer_calls_place_first_and_owe_their_releases() {
+        const SRC: &str = include_str!("windows.rs");
+        let body = |sig: &str| crate::ocr_wiring_tests::body(SRC, sig);
+        // The first statement after the `let`s is the placement, with `?`.
+        let first = |b: &str| {
+            b.lines()
+                .skip(1)
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("let "))
+                .unwrap()
+                .to_string()
+        };
+        for (sig, place) in [
+            ("fn mouse_down(&self, x: i32, y: i32, button: MouseButton)", "place(x, y)?;"),
+            ("fn mouse_scroll(&self, x: i32, y: i32, delta: i32)", "place(x, y)?;"),
+            ("pub(super) fn click_input(x: i32, y: i32, button: MouseButton)", "place(x, y)?;"),
+            ("fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton)", "place(x1, y1)?;"),
+        ] {
+            assert_eq!(first(body(sig)), place, "{sig}");
+        }
+        let down = body("fn mouse_down(&self, x: i32, y: i32, button: MouseButton)");
+        assert!(down.contains("send_inputs(&[(mouse_input(down, 0), Holds::Down(button_code(button)))], &[]).answer()?;\n        note_button(button, true);"));
+        let up = body("fn mouse_up(&self, x: i32, y: i32, button: MouseButton)");
+        assert!(up.contains(
+            "send_inputs(&[(motion_input(x, y, virtual_desk()), Holds::Neither), (mouse_input(up, 0), Holds::Up(held))], &[held]);"
+        ));
+        let drag = body("fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton)");
+        assert!(drag.contains("let up = send_inputs(&[(mouse_input(up, 0), Holds::Up(held))], &[held]);\n        drag_answer(stepped, released(button, &up))"));
+        assert!(drag.contains("let stepped = drag_steps((x1, y1), (x2, y2), |at| {"));
+        let click = body("pub(super) fn click_input(x: i32, y: i32, button: MouseButton)");
+        assert!(click.contains(
+            "if sent.taken == 0 {\n        return sent.answer();\n    }\n    super::held_click::note_press(button, x, y);\n    released(button, &sent)"
+        ));
+        assert!(body("fn released(button: MouseButton, sent: &Sent)").contains("note_button(button, down);"));
+    }
+
+    #[test]
+    fn typed_text_counts_whole_characters() {
+        assert_eq!(typed_of("abc", 6), (3, 3));
+        assert_eq!(typed_of("abc", 5), (3, 3), "the third's down delivered it; its up is owed");
+        assert_eq!(typed_of("abc", 3), (2, 3), "the second's down delivered it");
+        assert_eq!(typed_of("abc", 2), (1, 3));
+        assert_eq!(typed_of("abc", 1), (1, 3));
+        assert_eq!(typed_of("abc", 0), (0, 3));
+        // A character outside the basic plane is two units, four events: typed once the second
+        // unit's down is taken, its first alone is half a character.
+        assert_eq!(typed_of("a\u{1F600}b", 4), (1, 3));
+        assert_eq!(typed_of("a\u{1F600}b", 5), (2, 3));
+        assert_eq!(typed_of("a\u{1F600}b", 6), (2, 3));
+        assert_eq!(typed_of("a\u{1F600}b", 7), (3, 3));
+        let e = HostError::with(&errors::input::TEXT_NOT_TAKEN, "Windows did not take the input after 1 of 3 characters (error 5)".into());
+        assert_eq!(e.code(), errors::Code::Failed);
+    }
+
+    #[test]
+    fn a_pointer_place_windows_does_not_give_is_the_origin() {
+        assert_eq!(cursor_or_origin(Some((12, -40)), || panic!("asked")), (12, -40));
+        assert_eq!(cursor_or_origin(None, || 5), (0, 0));
+    }
+
+    /// Every call that goes through the system's input answers it: no `SendInput` or
+    /// `SetCursorPos` whose answer is dropped is left, and the calls build their events with the
+    /// builders that `send_inputs` sends.
+    #[test]
+    fn no_input_s_answer_is_dropped() {
+        const SRC: &str = include_str!("windows.rs");
+        const CLICK: &str = include_str!("click_win.rs");
+        let code = &SRC[..SRC.find("\n#[cfg(test)]\nmod ").unwrap()];
+        assert!(!code.contains("fn send_mouse_event(") && !code.contains("fn send_key_event(") && !code.contains("fn send_motion("));
+        let sent = code.matches("SendInput(").count();
+        // send_inputs, send_marked (the keys passed on, which reads its count) and the mask key.
+        assert_eq!(sent, 3, "a SendInput whose answer is not read");
+        assert!(code.contains("let took = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) } as usize;"));
+        // Every placement answers: the one in `place`, the one a posted click moves the pointer with.
+        assert_eq!(code.matches("SetCursorPos(").count(), 1);
+        assert!(code.contains("if unsafe { SetCursorPos(x, y) } != 0 {"));
+        // A posted click's placement is read too: the click is posted either way, and its line says
+        // whether the pointer moved.
+        assert!(CLICK.contains("} else if SetCursorPos(x, y) != 0 {"));
+        assert!(!CLICK.contains("SetCursorPos(x, y);"));
+        let body = |sig: &str| crate::ocr_wiring_tests::body(SRC, sig);
+        for sig in [
+            "fn mouse_move(&self, x: i32, y: i32)",
+            "fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton)",
+            "fn mouse_down(&self, x: i32, y: i32, button: MouseButton)",
+            "fn mouse_up(&self, x: i32, y: i32, button: MouseButton)",
+            "fn mouse_scroll(&self, x: i32, y: i32, delta: i32)",
+        ] {
+            assert!(body(sig).contains(".answer()"), "{sig}");
+        }
+        // A send's answer, and what of it went out, are read in `key_sent`.
+        assert!(body("fn key_send(&self, combo: &str)").contains("key_sent(&send_inputs(&events, &[]))"));
+        assert!(body("fn key_sent(sent: &Sent)").contains("sent.answer()"));
+        assert!(body("fn type_text(&self, text: &str)").contains("let sent = send_inputs(&events, &[]);"));
+        // Placed nowhere, nothing is pressed or scrolled: the placement comes first, with `?`.
+        for sig in ["fn mouse_down(&self, x: i32, y: i32, button: MouseButton)", "fn mouse_scroll(&self, x: i32, y: i32, delta: i32)", "pub(super) fn click_input("] {
+            let b = body(sig);
+            assert!(b.find("place(").unwrap() < b.find("send_inputs(").unwrap() && b.contains("?;"), "{sig}");
+        }
     }
 }

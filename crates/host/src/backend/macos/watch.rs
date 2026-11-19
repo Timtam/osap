@@ -111,7 +111,7 @@ const REFUSAL_RETRIES: u8 = 3;
 /// one the user is in, and the only one whose notifications matter until they switch, at
 /// which point the activation path asks anyway — and never while it is in the busy
 /// quarantine, because a subscription attempt against a wedged process is a messaging
-/// timeout paid on the thread that carries the event tap.
+/// timeout paid on the main thread, which carries the pump.
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_CAP: Duration = Duration::from_secs(60);
 const RETRY_MAX: u8 = 10;
@@ -126,6 +126,17 @@ struct Retry {
     /// comment's example of a plugin caught by its sixth try — while the ladder as written
     /// sums to six minutes, and quarantine stretches it further.
     since: Instant,
+}
+
+/// The milliseconds spent subscribing to applications' accessibility notifications since the pump's
+/// line last took them (`take_subscribe_ms`): one `AXObserverCreate` and its subscriptions per
+/// application, each bounded by the messaging timeout.
+static SUBSCRIBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The milliseconds spent subscribing since the last call, taken: the pump's line names them on
+/// their own (lib.rs).
+pub(crate) fn take_subscribe_ms() -> u128 {
+    u128::from(SUBSCRIBE_MS.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 thread_local! {
@@ -299,6 +310,8 @@ fn on_app_activated(notification: &NSNotification) {
     // Subscribed for `front.rs` alone while no module watches windows: only the focus it waits for,
     // and the log's read of where the keyboard went after it, with no window read to wait for it.
     if !STARTED.load(Ordering::SeqCst) {
+        // This application's own request for the front has its answer (`app.rs`).
+        super::app::activation_answered();
         super::front::activated(app.processIdentifier());
         super::page::activated(app.processIdentifier());
         super::front::report_chain();
@@ -368,8 +381,17 @@ fn activated(app: &NSRunningApplication, announce: bool) {
     let pid = app.processIdentifier();
     let name = app_name(app);
     FRONT_PID.store(pid, Ordering::Relaxed);
+    // How long after this application's last click it came, the first activation after each click
+    // (`click_notes.rs`): beside the click's own line, what says whether a click brought another
+    // application to the front.
+    if let Some(line) = super::input::after_click_line(&name, pid) {
+        crate::logging::line("macos", &line);
+    }
     // Set against AppKit's word on this application's own key window, for the log (`own.rs`).
     super::own::note_front(pid);
+    // This application's own request for the front, if one waits, has its answer: the workspace
+    // says which application is in front, and the reads of where the keyboard is ask again (`app.rs`).
+    super::app::activation_answered();
 
     // Whatever menu we believed was open belonged to the application we just left. Anything
     // else risks carrying a stuck flag into an application that never opened a menu at all.
@@ -411,8 +433,10 @@ fn activated(app: &NSRunningApplication, announce: bool) {
             &format!("resolving the frontmost window of {name} (pid {pid}) took {took} ms"),
         );
     }
-    // The key tap compares against this rather than resolving it itself; doing that inside
-    // its callback would be a cross-process call on the one path that must not make any.
+    // The key tap compares against this rather than resolving the window itself: an
+    // accessibility question inside its callback would wait on the application in front, and every
+    // key of the Mac with it. (The one question it asks there is the window server's, which
+    // application is in front, for a key it would take: `tap::front_moved`.)
     //
     // Not told anything when the application did not answer. Storing the 0 would say "no
     // window is in front", which closes the scope gate for every hotkey an overlay owns; not
@@ -427,6 +451,17 @@ fn activated(app: &NSRunningApplication, announce: bool) {
                  is in front; the tap keeps what it had rather than being told there is none"
             ),
         ),
+    }
+    // Naming no window — not answering, or answering none: what it has on screen instead, and which
+    // of those holds the last click's point (`click_notes.rs`). The window server's list, once;
+    // nothing asked of the application.
+    if answered.is_none_or(|w| w == 0) {
+        let windows = super::ax::listed_windows_of(pid);
+        let policy = super::click_notes::policy_words(app.activationPolicy().0);
+        crate::logging::line(
+            "macos",
+            &super::click_notes::windowless_line(&name, pid, &policy, &windows, super::input::last_click()),
+        );
     }
     crate::logging::trace("macos", || {
         format!("activated: {name} (pid {pid}), frontmost window handle {window}")
@@ -490,7 +525,7 @@ fn ensure_observer(pid: i32, app: &str) {
 
     // Not while it is in the busy quarantine. The activation path reads the frontmost window
     // first, and when that times out, subscribing straight after is a second messaging timeout
-    // against the same wedged process on the thread that carries the event tap. It also spent
+    // against the same wedged process on the main thread. It also spent
     // the retry budget: Kontakt 8 at start-up went from attempt 1 to attempt 8 of 10 almost
     // entirely on activations, not on the clock. So the application is put on the clock
     // WITHOUT using an attempt, and `retry_refused` asks once the quarantine has cleared.
@@ -521,6 +556,9 @@ fn ensure_observer(pid: i32, app: &str) {
     let started = Instant::now();
     let made = create_observer(pid, app);
     let took = started.elapsed().as_millis();
+    // For the pump's line, where a subscription under the messaging timeout was counted as key
+    // dispatch (the second Mac test's 941 ms at Logic's start, with no key pressed).
+    SUBSCRIBE_MS.fetch_add(took as u64, std::sync::atomic::Ordering::Relaxed);
     match made {
         Ok(live) => {
             let after = RETRY.with(|r| r.borrow_mut().remove(&pid)).map(|r| r.tries);
@@ -865,6 +903,14 @@ unsafe extern "C-unwind" fn ax_callback(
 /// name into a `String`: the focus notifications arrive whenever anyone moves the caret, and
 /// an allocation each would be a poor trade for readability.
 fn on_notification(pid: i32, name: &CFString) {
+    /// Another application's focus moved: the keyboard is there, so this application's request for
+    /// the front, if one waits, has its answer (`app.rs`). Nothing for a notification of our own.
+    fn focus_elsewhere(pid: i32) {
+        if pid != std::process::id() as i32 {
+            super::app::activation_answered();
+        }
+    }
+
     if !HEARD_ANYTHING.swap(true, Ordering::Relaxed) {
         crate::logging::line(
             "macos",
@@ -888,8 +934,8 @@ fn on_notification(pid: i32, name: &CFString) {
         // sticky: nothing else is due to correct it while the user stays in the plugin, and
         // every scoped hotkey stops matching in the meantime. `active_window` refreshes the
         // same fact from the pump, which is what closes the gap this leaves open.
-        // Timed like the same read in `on_app_activated`: it runs inside the run loop that
-        // also carries the event tap, and was the one call on this path nobody measured.
+        // Timed like the same read in `on_app_activated`: it runs on the main run loop, which
+        // carries the pump, and was the one call on this path nobody measured.
         let started = Instant::now();
         let answered = super::ax::foreground_window_id();
         let took = started.elapsed().as_millis();
@@ -906,11 +952,13 @@ fn on_notification(pid: i32, name: &CFString) {
             }),
         }
         crate::logging::trace("macos", || format!("focused window changed in pid {pid}"));
+        focus_elsewhere(pid);
         super::queue::mark_focus_dirty();
         return;
     }
     if name == ns_to_cf(unsafe { NSAccessibilityFocusedUIElementChangedNotification }) {
         crate::logging::trace("macos", || format!("focus moved within pid {pid}"));
+        focus_elsewhere(pid);
         super::queue::mark_focus_dirty();
         return;
     }

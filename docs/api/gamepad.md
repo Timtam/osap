@@ -20,6 +20,8 @@ A game played with a controller has no keyboard focus to hang an overlay on and 
 
 **Where it runs.** Every function here is called on the application's event loop, like the rest of `host`, and every callback runs there too — never on the thread or queue that reads the pads. A callback that takes long holds up everything else the loop does, as any callback does. A [`host.ocr.recognize`](./ocr.md#host-ocr-recognize) asked for from a callback of this namespace — `down`, `up`, `axis`, `connected`, `disconnected` and every combination, one held for its `holdMs` included — counts as one somebody is waiting for and goes ahead of reads asked for by polls; so does one asked for from a [`host.timer.after`](./timer.md#host-timer-after) callback or a [`host.screen`](./screen.md#with-a-callback) call's callback armed there, which inherits it, and so does that call's own work — a snapshot's picture taken ahead of the polls' on the same thread, a search ahead of theirs on the image worker (see **Order and priority** under [`host.ocr.recognize`](./ocr.md#host-ocr-recognize)). The one exception is the `connected` a listener receives for a pad that was already there or arrived while its module was disabled (`synthetic = true`): a read asked for from it waits with the polls.
 
+**What each call answers** is under its **Returns**, and what it can fail with under its **Errors** ([Reading an Errors table](./errors.md#reading-an-errors-table)). `list`, `state` and `on` answer an [error value](./errors.md) when the watcher cannot see pads, the same one from all three; `off` and `status` never do. A message may change between versions; its code does not. Two raises are not repeated at each entry: the capability gate, for a module that did not declare `gamepad`, and `stopped by the host: …`, once the module has run too long ([the limits](../module-runtime-and-lifecycle.md#limits)).
+
 ## What to declare {#declare}
 
 A module that uses this names it in its manifest:
@@ -33,7 +35,7 @@ See [what that list is and is not](./index.md#capabilities).
 
 ## host.gamepad.list() {#host-gamepad-list}
 
-**Signature:** `host.gamepad.list()` → `{ PadInfo }`
+**Signature:** `host.gamepad.list()` → `{ PadInfo }`, or `{}, Error`
 
 The pads connected now, sorted by `index`; an empty table when there are none.
 
@@ -47,27 +49,59 @@ PadInfo = { index = 1, id = "xinput:0", name = "Xbox controller",
 
 `index` runs from 1 to 8, lowest free first, and stays with a pad while it is connected; a pad that is unplugged frees its number for the next one, and a ninth pad is not watched (the log says so once). `id` says where the platform sees this connection, not which device it is — see the platform notes below — so do not use it to recognise a pad you have seen before. `buttons` lists every button the pad can report, the derived stick and trigger buttons included. `mapped` is `true` for every pad a platform reports today.
 
-**The first call** of `list`, [`state`](#host-gamepad-state) or [`on`](#host-gamepad-on) anywhere in the application starts watching the pads, and **raises** when that fails — on a platform without controller support (`"game controllers are not supported on linux"`), or when the watcher cannot start; every later call raises with the same reason. Apart from that, `list` does not raise.
+**The first call** of `list`, [`state`](#host-gamepad-state) or [`on`](#host-gamepad-on) anywhere in the application starts watching the pads. **A watcher that cannot see pads is answered, not raised**, by each of the three, and every later call answers the same, for the reason is the machine's: see [Errors](#host-gamepad-list-errors).
 
 ```luau
-for _, pad in ipairs(host.gamepad.list()) do
+local pads, err = host.gamepad.list()
+if err then
+  host.log.info("[my-game] no controller can be seen: " .. err)
+  if err.code == host.errors.UNAVAILABLE then
+    host.speech.output("XInput is missing, so no Xbox controller can be seen")
+  end
+end
+for _, pad in ipairs(pads) do
   host.speech.output(string.format("Pad %d: %s", pad.index, pad.name))
 end
 ```
 
-### Windows
+### Returns {#host-gamepad-list-returns}
 
-Xbox-type pads, through XInput, which allows at most four. Every XInput pad is reported the same way, because XInput gives no name: `name` is `"Xbox controller"`, `family` is `xbox` and the labels are Xbox ones — a third-party pad in XInput mode, an 8BitDo for instance, is announced with A, B, X and Y whatever is printed on it. Their `id` is XInput's slot, `xinput:0` to `xinput:3`: a different pad plugged into the same slot gets the same `id`. `guide` is in `buttons` only when the system's XInput has the extended entry point that reports it. `vendor` and `product` are the pad's USB ids where XInput's extended capabilities call answers for the slot, and `nil` otherwise. PlayStation, Nintendo and other controllers are not listed on Windows unless they present themselves through XInput. Where no XInput DLL can be loaded at all, watching still starts — `status().watcher` is `"running"` and `status().xinput` says `unavailable` — and `list()` is always empty.
+- A list of `PadInfo`, sorted by `index` — watching works, and these pads are connected now.
+- `{}` alone — watching works, and no pad is connected.
+- `{}, err` — the watcher cannot see pads. `err.code` is under Errors. Every later call of `list`, `state` or `on` answers the same error, for the rest of the session. The one change: a pad thread that stops later replaces a missing XInput.
+
+### Errors {#host-gamepad-list-errors}
+
+None of these is raised. [`state`](#host-gamepad-state) and [`on`](#host-gamepad-on) answer the same ones.
+
+| code | arrives | when | message | platform |
+|---|---|---|---|---|
+| `not_supported` | return | A build for a system without controller support, such as Linux. Watching never starts. | `game controllers are not supported on …` | other |
+| `failed` | return | The pad thread could not be started. | `could not start the gamepad thread: …` | Windows |
+| `failed` | return | The pad thread ended before it said it was ready. | `the gamepad thread ended before it was ready` | Windows |
+| `failed` | return | Within the first call's 250 ms wait, the pad thread could not create its window. | `could not create the gamepad thread's window (error …)` | Windows |
+| `failed` | return | Starting the watcher panicked. The message has the panic's text. | `the source panicked while starting: …` | both |
+| `failed` | return | After the first call's 250 ms wait, the pad thread could not create its window, and stopped. Calls made before then answered as usual; nothing is read from then on. | `gamepad watcher failed after starting: …` | Windows |
+| `failed` | return | The pad thread stopped after a panic, at any time after the start. Nothing is read from then on. | `the gamepad thread stopped after a panic: …` | Windows |
+| `unavailable` | return | No XInput DLL could be loaded. Watching runs — `status().watcher` is `"running"` — and no pad is ever listed. | `XInput is unavailable, so no Xbox-type pad will be seen: …` | Windows |
+
+A start that failed is written to the log once, as `gamepad watcher failed: ` and the message. A failure after the start writes its message.
+
+It never raises: it takes no arguments.
+
+### Windows {#host-gamepad-list-windows}
+
+Xbox-type pads, through XInput, which allows at most four. Every XInput pad is reported the same way, because XInput gives no name: `name` is `"Xbox controller"`, `family` is `xbox` and the labels are Xbox ones — a third-party pad in XInput mode, an 8BitDo for instance, is announced with A, B, X and Y whatever is printed on it. Their `id` is XInput's slot, `xinput:0` to `xinput:3`: a different pad plugged into the same slot gets the same `id`. `guide` is in `buttons` only when the system's XInput has the extended entry point that reports it. `vendor` and `product` are the pad's USB ids where XInput's extended capabilities call answers for the slot, and `nil` otherwise. PlayStation, Nintendo and other controllers are not listed on Windows unless they present themselves through XInput. Where no XInput DLL can be loaded at all, watching still starts — `status().watcher` is `"running"` and `status().xinput` says `unavailable` — and no pad is ever listed: `list()` answers `{}` and `unavailable`, `XInput is unavailable, so no Xbox-type pad will be seen: …`, and `state` and `on` answer `nil` and the same. The pad thread is waited for 250 ms at the first call; a window it could not make after that, and a panic of it, stop it, and from then on the three calls answer `failed` with the reason.
 
 The first call blocks the event loop until the first reading of the four slots is done, or 250 ms at most, so a pad that is plugged in is normally already listed. After that, `list()` answers from what the pad thread last read, except when nothing keeps it reading — no enabled module listens for `down`, `up`, `axis` or `chord`, and no `list()` or `state()` came in the last five seconds: then it asks for a fresh reading and blocks the loop until it comes, up to 50 ms, and the pads stay read for five seconds afterwards. While they are read, a connected pad is read every 4 ms, and a pad being plugged in is found when Windows announces it, or at the latest by a look at the empty slots every two seconds.
 
-### macOS
+### macOS {#host-gamepad-list-macos}
 
 The controllers the GameController framework supports, with two sticks and two triggers; `family` comes from the controller's own description, `name` is the name the framework gives it, and `vendor` and `product` are always `nil`. Their `id` is `gc:` and a number counted up for every connection, so the same pad unplugged and plugged back in gets a new one. The first call does not wait: the framework finds controllers on its own schedule, so a pad attached at launch can appear a moment after the first call — listen for [`connected`](#host-gamepad-on) as well, which also announces the pads already there. The log records the application's bundle identifier when watching starts, and warns when there is none: run the application from its `.app`.
 
 ## host.gamepad.state(pad) {#host-gamepad-state}
 
-**Signature:** `host.gamepad.state(pad: number)` → `PadState?`
+**Signature:** `host.gamepad.state(pad: number)` → `PadState`, `nil`, or `nil, Error`
 
 What pad number `pad` is doing now, or `nil` when there is no pad with that index. A `pad` that is not a whole number from 1 to 8 gives `nil` too. Values are raw — no dead zone — so a module that wants its own curve has the original numbers.
 
@@ -77,8 +111,6 @@ PadState = { pad = 1, buttons = { south = false, dpad_down = true, ... },
 ```
 
 `buttons` names every button the pad has, `false` included, so asking about a released button gives `false` rather than `nil`. A button already held when the pad was connected is `true` here, although no `down` was ever sent for it. `time` is when the pad last reported anything.
-
-**Raises** when `pad` is not a number — `nil`, a table, a string that does not read as a number (`"2"` is taken as 2) — and, like `list`, when watching the pads cannot start; this call starts it too.
 
 A long press of one button — a [combination](#button-combinations) has `holdMs` for this, a single button does not: act only if `start` is still down 800 ms later.
 
@@ -93,17 +125,33 @@ host.gamepad.on("down", function(e)
 end, { buttons = { "start" } })
 ```
 
-### Windows
+### Returns {#host-gamepad-state-returns}
+
+- A `PadState` — what the pad with that index is doing now.
+- `nil` alone — no pad has that index now, or `pad` is not a whole number from 1 to 8.
+- `nil, err` — the watcher cannot see pads, whatever `pad` is. `err` is one of [`list`](#host-gamepad-list)'s; this call starts watching too.
+
+### Errors {#host-gamepad-state-errors}
+
+None of these is raised.
+
+| code | arrives | when | message | platform |
+|---|---|---|---|---|
+| any of [`list`'s errors](#host-gamepad-list-errors) | return | The watcher cannot see pads: `nil, err`, whatever `pad` is. | as there | both, other |
+
+**Raises** for a mistake in the call: a `pad` that is not a number — `nil`, a table, a string that does not read as a number (`"2"` is taken as 2). That is checked first, so it raises also while the watcher cannot see pads.
+
+### Windows {#host-gamepad-state-windows}
 
 While the pad is read every 4 ms — an enabled module listens for `down`, `up`, `axis` or `chord`, or a `list()` or `state()` came in the last five seconds — `state()` answers at once from the last reading, the same one those listeners get. Otherwise — no listener, or only `connected` and `disconnected` ones, which are served by a look every two seconds — it asks for a fresh reading, blocks the event loop until it comes (up to 50 ms), and keeps the pad read for five seconds, so calling it repeatedly does not start and stop the reading each time.
 
-### macOS
+### macOS {#host-gamepad-state-macos}
 
 Answered at once from the last values GameController delivered, which it does whenever anything on the pad changes.
 
 ## host.gamepad.on(event, callback, opts?) {#host-gamepad-on}
 
-**Signature:** `host.gamepad.on(event: "down" | "up" | "axis" | "chord" | "connected" | "disconnected", callback: (e: PadEvent) -> (), opts: { pad: number?, buttons: {string}?, axes: {string}?, deadzone: number?, step: number?, maxAge: number?, exact: boolean?, holdMs: number? }?)` → `token: number`
+**Signature:** `host.gamepad.on(event: "down" | "up" | "axis" | "chord" | "connected" | "disconnected", callback: (e: PadEvent) -> (), opts: { pad: number?, buttons: {string}?, axes: {string}?, deadzone: number?, step: number?, maxAge: number?, exact: boolean?, holdMs: number? }?)` → `token: number`, or `nil, Error`
 
 Calls `callback` for every matching event while the module is enabled, until [`off`](#host-gamepad-off) or until the module is reloaded. While the module is disabled the listener is kept and not called. Returns a token for `off`: a whole number, counted up across the application. `"chord"` is a combination of buttons held together, with rules of its own under [Button combinations](#button-combinations).
 
@@ -133,7 +181,7 @@ The options, each for the events it makes sense for:
 
 `maxAge` and `holdMs` count whole milliseconds: a fraction is cut off (`holdMs = 0.5` fires at the press, `maxAge = 1.9` is 1), and a value above 4294967295 (about 49.7 days, `math.huge` included) counts as 4294967295. `maxAge` below 1 raises instead of being cut to 0, because every press is some time old when it is delivered, so 0 would drop them all.
 
-**What raises**, at the call, so a listener that could never fire is never registered: an `event` that is not one of the six; a `callback` that is not a function; `opts` that is neither a table nor `nil`; an option that is not one of this event's (`maxAge` on `axis`, `deadzone` on `down`, a misspelt name); an option name that is not a string; `pad` that is not a whole number from 1 to 8; `buttons` or `axes` that is not a list of names, an empty list, or an unknown name among them — label spellings such as `"A"`, `"Cross"` or `"LB"` are not names; `deadzone` below 0 or from 1 up; `step` outside 0 to 2; `maxAge` below 1, `holdMs` negative, or either not a number; `exact` that is not `true` or `false`; the [combination rules](#button-combinations) for `buttons` on `chord`; and, as for `list`, watching the pads failing to start. Nothing else raises, and nothing about the pads raises later: a listener for a pad that is not there simply waits.
+**What raises** is under [Errors](#host-gamepad-on-errors): every mistake in the arguments, at the call, so a listener that could never fire is never registered.
 
 **Cost.** `on` checks its options and registers the listener on the event loop, and never waits for a press or for a pad to appear. The first call of `list`, `state` or `on` in the application also starts watching the pads; what that and every later call cost is in the platform sections below.
 
@@ -176,7 +224,29 @@ end, { buttons = { "dpad_up", "dpad_down", "left_stick_up", "left_stick_down" } 
 
 A help bubble that appears after a press is the same call with `before = nil`: anything found is new. [`host.screen.snapshot`](screen.md#snapshot-with-a-callback) given a callback does the waiting in one call, off the event loop: with `change` it photographs the menu until the cursor column differs from the picture the module last read (`from`) or, without one, from the wait's own first picture, taken after the press was delivered; and with `at = e.time + 80` it takes a picture a set time after the press itself; its page has this menu written that way.
 
-### Windows
+### Returns {#host-gamepad-on-returns}
+
+- A token, a whole number counted up across the application — the listener is registered, and is called for every matching event while the module is enabled, until [`off`](#host-gamepad-off) or a reload.
+- `nil, err` — the watcher cannot see pads, and nothing is registered. `err` is one of [`list`](#host-gamepad-list)'s.
+
+```luau
+local token, err = host.gamepad.on("down", onPress, { buttons = { "dpad_up", "dpad_down" } })
+if not token then
+  host.log.info("[my-game] the D-pad is not listened to: " .. err)   -- nothing registered
+end
+```
+
+### Errors {#host-gamepad-on-errors}
+
+None of these is raised.
+
+| code | arrives | when | message | platform |
+|---|---|---|---|---|
+| any of [`list`'s errors](#host-gamepad-list-errors) | return | The watcher cannot see pads: `nil, err`, and nothing is registered. The arguments are checked first. | as there | both, other |
+
+**Raises** for a mistake in the call, at the call, so a listener that could never fire is never registered: an `event` that is not one of the six; a `callback` that is not a function; `opts` that is neither a table nor `nil`; an option that is not one of this event's (`maxAge` on `axis`, `deadzone` on `down`, a misspelt name); an option name that is not a string; `pad` that is not a whole number from 1 to 8; `buttons` or `axes` that is not a list of names, an empty list, or an unknown name among them — label spellings such as `"A"`, `"Cross"` or `"LB"` are not names; `deadzone` below 0 or from 1 up; `step` outside 0 to 2; `maxAge` below 1, `holdMs` negative, or either not a number; `exact` that is not `true` or `false`; the [combination rules](#button-combinations) for `buttons` on `chord`. The arguments are checked before the watcher, so these raise also while it cannot see pads. Nothing else raises, and nothing about the pads raises later: a listener for a pad that is not there simply waits.
+
+### Windows {#host-gamepad-on-windows}
 
 **Detection.** While a `down`, `up`, `axis` or `chord` listener of an enabled module exists (or for five seconds after a `list()` or `state()`), connected XInput pads are read every 4 ms, on a thread of the application's own, with a high-resolution timer. Where Windows gives no high-resolution timer — before Windows 10 version 1803 — or refuses to arm it, they are read about every 15.6 ms instead, the system's tick; `status().timer` says which, and the log says so once. `time` is the reading that saw the change, so it comes up to one reading period after the press itself, and `age` counts from that reading; a press shorter than the period can be missed altogether. With only `connected` and `disconnected` listeners the four slots are looked at every two seconds, and with no listener nothing is read at all. While anybody listens, a new pad is also looked for as soon as Windows announces a HID device arriving. The pads are read the same way whichever application is in front.
 
@@ -186,7 +256,7 @@ A help bubble that appears after a press is the same call with `before = nil`: a
 
 Windows opens Xbox Game Bar on the Guide button by default (Settings, Gaming), which takes the focus from the game.
 
-### macOS
+### macOS {#host-gamepad-on-macos}
 
 The first call does not wait for a controller (see [`list`](#host-gamepad-list)). The `on` that brings the first `down`, `up`, `axis` or `chord` listener of an enabled module also asks macOS, on the event loop, for the activity described below.
 
@@ -231,7 +301,7 @@ The rules:
 
 **Cost.** Judging a combination takes microseconds per button event, on the event loop; a hold that is running or waiting for the tick is looked at on every 15 ms tick, which also takes microseconds.
 
-**What raises**, besides what raises for every event under [`on`](#host-gamepad-on): no `buttons` (and so an `opts` left out), fewer than two names in it, a name twice, two directions of one stick axis, an unknown name, `exact` that is not a boolean, `holdMs` negative or not a number, and the options of other events.
+**What raises**, besides what raises for every event under [`on`](#host-gamepad-on-errors): no `buttons` (and so an `opts` left out), fewer than two names in it, a name twice, two directions of one stick axis, an unknown name, `exact` that is not a boolean, `holdMs` negative or not a number, and the options of other events.
 
 A combination the game uses too, held for 800 ms and only on its own:
 
@@ -242,11 +312,11 @@ host.gamepad.on("chord", function(e)
 end, { buttons = { "back", "start" }, holdMs = 800, exact = true })
 ```
 
-### Windows
+### Windows {#button-combinations-windows}
 
 A reading is one poll of the pad, every 4 ms while the listener exists (about 15.6 ms without a high-resolution timer; see [`on`](#host-gamepad-on)), so two buttons pressed within the same poll arrive together.
 
-### macOS
+### macOS {#button-combinations-macos}
 
 A reading is one call of GameController's value-changed handler, which comes on its queue whenever an element of the pad changes; the application reads the whole pad at each call. Whether two buttons pressed together arrive in one call or in two decides only which of their `down` events the combination comes with, not whether it comes.
 
@@ -255,8 +325,6 @@ A reading is one call of GameController's value-changed handler, which comes on 
 **Signature:** `host.gamepad.off(token: number)` → `boolean`
 
 Removes the listener `on` returned `token` for, and says whether there was one. It answers `false` for a token already removed, never issued, or another module's — which is left alone. Safe to call from inside the listener itself — the usual way to listen for exactly one event. Costs microseconds and never starts watching the pads.
-
-**Raises** when `token` is not a number, `off(nil)` included.
 
 ```luau
 local token
@@ -268,11 +336,22 @@ end)
 
 Register on your overlay's activation and call `off` on its deactivation, and the pad is only listened to while your overlay is the one in front.
 
-### Windows
+### Returns {#host-gamepad-off-returns}
+
+- `true` — a listener of this module had that token, and is removed.
+- `false` — no listener of this module has that token: it was removed already, never issued, or is another module's, which stays.
+
+### Errors {#host-gamepad-off-errors}
+
+None. It never answers an error value.
+
+**Raises** for a mistake in the call: a `token` that is not a number, `off(nil)` included.
+
+### Windows {#host-gamepad-off-windows}
 
 When the last listener goes, the pad thread stops reading and waits without a timer.
 
-### macOS
+### macOS {#host-gamepad-off-macos}
 
 When the last `down`, `up`, `axis` or `chord` listener goes, the App Nap activity is ended, unless keys are captured, which hold it as well — or, at a first setup, the application's own Screen Recording request is still waiting for Accessibility, which keeps an activity without `LatencyCritical` (see [macOS permissions](../macos-permissions.md#how-the-application-gets-into-the-screen-recording-list)).
 
@@ -280,18 +359,26 @@ When the last `down`, `up`, `axis` or `chord` listener goes, the App Nap activit
 
 **Signature:** `host.gamepad.status()` → `{ [string]: string }`
 
-What the controller watching is doing, as readable text, for a diagnostic line in a log. `watcher` is `"not started"` until the first `list`, `state` or `on`, `"running"` after that, or `"failed: "` and the reason. The other keys are the platform's, below, and appear once watching has started. Calling this does not start anything, and it never raises.
+What the controller watching is doing, as readable text, for a diagnostic line in a log. It is not for comparing: a module learns that the watcher cannot see pads from what `list`, `state` and `on` answer. `watcher` is `"not started"` until the first `list`, `state` or `on`, `"running"` after that, or `"failed: "` and the reason. The other keys are the platform's, below, and appear once watching has started. Calling this does not start anything.
 
 ```luau
 local s = host.gamepad.status()
 host.log.info("gamepad " .. s.watcher .. ", " .. (s.mode or s.background or ""))
 ```
 
-### Windows
+### Returns {#host-gamepad-status-returns}
 
-Also `xinput` (which DLL, and whether the Guide button can be read — or `unavailable` and why, when no XInput DLL could be loaded: the watcher runs, and no pad is ever listed), `arrival` (whether Windows agreed to announce devices being plugged in), `timer` (whether the 4 ms period is a high-resolution one) and `mode` (parked, probing every two seconds, or polling every 4 ms). `thread` appears only when the pad thread has stopped — it could not create its window, or it failed — and says why; nothing is read from then on.
+A table of strings, every time. `watcher` is always there: `"not started"`, `"running"`, or `"failed: "` and the start's message. The platform's keys come only once watching has started. A failure after the start, a stopped thread or a missing XInput, leaves `watcher` at `"running"`: Windows says it under `thread` or `xinput`.
 
-### macOS
+### Errors {#host-gamepad-status-errors}
+
+None. It never answers an error value. It never raises.
+
+### Windows {#host-gamepad-status-windows}
+
+Also `xinput` (which DLL, and whether the Guide button can be read — or `unavailable` and why, when no XInput DLL could be loaded: the watcher runs, no pad is ever listed, and `list`, `state` and `on` answer `unavailable`), `arrival` (whether Windows agreed to announce devices being plugged in), `timer` (whether the 4 ms period is a high-resolution one) and `mode` (parked, probing every two seconds, or polling every 4 ms). `thread` appears only when the pad thread has stopped — it could not create its window, or it failed — and says why; nothing is read from then on, and `list`, `state` and `on` answer `failed` with the reason.
+
+### macOS {#host-gamepad-status-macos}
 
 Also `bundle` (the application's bundle identifier), `gamecontroller` (how many controllers were known at start), `background` (what macOS reported after the background request) and, once a `down`, `up`, `axis` or `chord` listener has existed, `activity` (whether the App Nap activity is held, and for what, as it was when a listener last came or went: `held (latency-critical, while a button or axis listener exists)`; `held while …; no button or axis listener`, naming what still held it then — `keys are captured`, `Screen Recording's own request waits for Accessibility to be granted`, or both joined by `and`; or `not held`).
 

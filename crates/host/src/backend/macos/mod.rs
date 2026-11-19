@@ -14,20 +14,22 @@
 //! **Cocoa's other origin never escapes.** `NSScreen`/`NSWindow` frames and Vision's
 //! normalised boxes are bottom-left. They are flipped where they are read, never later.
 //!
-//! Everything here runs on the main thread with exactly one exception, the capture function
-//! handed to the image worker ([`Backend::capture_fn`]), which is a bare `fn` for that
-//! reason. OS callbacks — the event tap, the Carbon hotkey handler, the accessibility
-//! observers — arrive on the main run loop, which wxWidgets already runs, and they only
-//! ever push onto a queue and return. Dispatching from inside them is what gets an event
-//! tap disabled for being slow.
+//! Everything here runs on the main thread with two exceptions: the capture function handed to
+//! the image worker ([`Backend::capture_fn`]), which is a bare `fn` for that reason, and the
+//! event tap, which answers on a thread and run loop of its own (`tap.rs`) and hands what it
+//! takes over through a queue behind one lock (`tap_queue.rs`). The other OS callbacks — the
+//! Carbon hotkey handler, the accessibility observers — arrive on the main run loop, which
+//! wxWidgets already runs. All of them only ever push onto a queue and return. Dispatching from
+//! inside them is what gets an event tap disabled for being slow.
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     Backend, CaptureFn, CaptureSource, CapturedImage, ControlInfo, ElementAnswer, ElementAsk,
-    ElementOutcome, HostEvents, MouseButton, WinInfo,
+    ElementOutcome, HostEvents, KeyRefusal, MouseButton, WinInfo,
 };
+use crate::errors::HostError;
 
 /// Whether a scroll has been sent yet in this run — so the first one is always recorded and
 /// the rest are not. A Mac has never sent one, so the first is worth a line on its own.
@@ -49,6 +51,9 @@ mod capture;
 /// which path answered — with `--older-functions`, the older two alone. See the file.
 /// `pub(super)` for `backend::capture_check`.
 pub(super) mod capture_check;
+/// What the log says of a click through the input, and of an application that comes to the front
+/// after one without naming a window. Pure; see the file.
+mod click_notes;
 mod enrol;
 /// Whether Screen Recording is granted and Input Monitoring needed, judged by what this run has
 /// seen. Pure; see the file.
@@ -83,11 +88,25 @@ pub(crate) mod perm;
 /// `host.input.click`'s `via = "post"`, its part with nothing macOS in it — see the file.
 mod post_click;
 mod queue;
+/// What a module's accessibility question is told when it is not answered in full. Pure; see the
+/// file.
+mod question;
 /// Sleep and wake, the lock, the session, the displays, applications quitting — heard, queued
 /// and handed to the host as `SystemEvent`s. See the file.
 mod system;
 mod tap;
-mod watch;
+/// Whether the application in front is still the one the event tap was told of. Pure; see the
+/// file.
+mod tap_front;
+/// What the event tap's callback leaves for the run-loop observer to write down. Pure; see the
+/// file.
+mod tap_handoff;
+/// What the event tap's thread hands the main thread, and how. Pure; see the file.
+mod tap_queue;
+/// The reads an application could not complete inside one accessibility walk, counted for the
+/// log. Pure; see the file.
+mod unanswered;
+pub(crate) mod watch;
 
 /// The backing-store image a snapshot keeps; `backend::frame` names it as the platform's.
 pub use capture::NativeImage;
@@ -108,9 +127,9 @@ impl MacBackend {
         perm::request_screen_recording_once();
         // Vision's first pass in a process costs what no later one does — the warm-up over bars
         // it made until 2026-10 took 0.2–0.33 s on a Mac mini M1 and 1.7–1.8 s on an Intel
-        // MacBook Air. It was made for the reads that ran on the thread that carries the
-        // keyboard, where a first pass could stall the pump long enough for the system to switch
-        // off the event tap; every read runs on the recognise thread now, and whether this
+        // MacBook Air. It was made for the reads that ran on the main thread, which carried the
+        // event tap until 2026-10, where a first pass could stall the pump long enough for the
+        // system to switch off the tap; every read runs on the recognise thread now, and whether this
         // warm-up is still needed is open (TODO.md).
         // Before the recognise thread starts: its own warm-up, once it has read the languages,
         // waits for this one to end (`ocr::warm_up_recognise`), and the two lines time a first
@@ -151,7 +170,7 @@ impl Backend for MacBackend {
         ax::foreground_window()
     }
 
-    fn focus_window(&self, id: isize) -> bool {
+    fn focus_window(&self, id: isize) -> Result<(), crate::errors::HostError> {
         ax::focus_window(id)
     }
 
@@ -166,10 +185,26 @@ impl Backend for MacBackend {
     // Asked on the event loop, as every accessibility question here always was: this platform has
     // no thread of its own for them (`element_runner` is the trait's `None`). Accessibility's own
     // per-call bound (`MESSAGING_TIMEOUT`, ax.rs) and the not-answering quarantine stay what they
-    // were, and a question that ran into either reads as "not found" here, as before — the answer
-    // is never "not known" on this platform yet. A press is not there yet.
+    // were. A question that met either, or a walk stopped at its bound, is "not known" as on
+    // Windows: what it found stands, nothing found is `nil, err`, and a dump says why it is not all
+    // (`question.rs`, `ElementAnswer::settled`). A press is not there yet.
     fn element_ask(&self, ask: &ElementAsk) -> ElementOutcome {
-        Ok(match ask {
+        if matches!(ask, ElementAsk::Press { .. } | ElementAsk::FocusPut { .. }) {
+            return ask.nothing();
+        }
+        // An application one of whose walks ran out of time earlier in this turn is not walked
+        // again in it: the question is told so at once (`budget::SlowThisTurn`). A dump, which
+        // a person asks for and which has a deadline of its own, is walked all the same.
+        let walks = !matches!(ask, ElementAsk::Dump { .. } | ElementAsk::RawDump { .. });
+        let pid = ax::pid_of_handle(ask.hwnd());
+        if let Some(pid) = pid.filter(|&p| walks && ax::slow_this_turn(p)) {
+            crate::logging::trace("macos", || format!("{}: not walking pid {pid}, too slow in this turn", ask.call_name()));
+            return ask
+                .nothing()
+                .and_then(|a| a.settled(Some((HostError::of(&crate::errors::element::HOT_TOO_SLOW), false))));
+        }
+        question::begin();
+        let answer = match ask {
             ElementAsk::Find { hwnd, name, ctype } => ElementAnswer::Found(ax::find(*hwnd, name, *ctype)),
             ElementAsk::FindAny { hwnd, names, types } => ElementAnswer::Index(ax::find_any(*hwnd, names, types)),
             ElementAsk::Locate { hwnd, name, ctype } => ElementAnswer::Point(ax::locate(*hwnd, name, *ctype)),
@@ -190,12 +225,27 @@ impl Backend for MacBackend {
             }
             ElementAsk::FocusStep { hwnd, direction } => ElementAnswer::Step(ax::focus_step(*hwnd, *direction)),
             ElementAsk::FocusWithin { hwnd, x, y, w, h } => ElementAnswer::Within(ax::focus_within(*hwnd, *x, *y, *w, *h)),
+            // Answered above, before the question began.
             ElementAsk::Press { .. } | ElementAsk::FocusPut { .. } => return ask.nothing(),
-        })
+        };
+        let why = question::end();
+        if let (Some(pid), true) = (pid, walks && why == Some(HostError::of(&crate::errors::element::HOT_TOO_SLOW))) {
+            ax::ran_out_this_turn(pid);
+        }
+        // No question waits behind another here, so none is left unasked behind this one.
+        answer.settled(why.map(|why| (why, false)))
     }
 
     fn screen_size(&self) -> (i32, i32) {
         capture::screen_size()
+    }
+
+    /// 1 and 1, wherever it is asked (the maintainer's D5 of 2026-10-31): every coordinate here is
+    /// in points, and so is what a program draws — a Retina display's two pixels per point lie
+    /// below anything a coordinate addresses. Nothing is asked of the system, and the window is
+    /// not looked up.
+    fn display_scaling(&self, _at: crate::backend::ScalingAt) -> Result<crate::backend::DisplayScaling, HostError> {
+        Ok(crate::backend::DisplayScaling { scale: 1.0, system: 1.0 })
     }
 
     // The capture source is accepted and ignored on this platform. `[screen] capture =
@@ -204,7 +254,7 @@ impl Backend for MacBackend {
     // resolves such a module to the standard source before it ever gets this far. A failed capture
     // says only that it failed: an empty region, one past `MAX_POINTS` (logged once by
     // `capture.rs`), a region wholly off the desktop, or a capture the window server refused. The
-    // module is told `CAPTURE_FAILED`, as on the Windows standard path.
+    // module is told `capture_failed`, as on the Windows standard path.
     fn capture_fn(&self) -> CaptureFn {
         capture_many
     }
@@ -231,35 +281,54 @@ impl Backend for MacBackend {
         input::cursor_pos()
     }
 
-    fn mouse_move(&self, x: i32, y: i32) {
-        input::mouse_move(x, y);
+    fn mouse_move(&self, x: i32, y: i32) -> Result<(), crate::errors::HostError> {
+        input::mouse_move(x, y)
     }
 
-    fn mouse_click(&self, x: i32, y: i32, button: MouseButton) {
-        input::mouse_click(x, y, button);
+    fn mouse_click(&self, x: i32, y: i32, button: MouseButton) -> Result<(), crate::errors::HostError> {
+        input::mouse_click(x, y, button)
+    }
+
+    /// The window the hit test names at the point, and whether it is the one the click is for, in the
+    /// log; the click noted for the activation after it (`input::note_click`).
+    fn note_click(&self, x: i32, y: i32, window: Option<isize>) {
+        input::note_click(x, y, window);
     }
 
     /// The events handed to the window's process, routed inside it by the window's number and
     /// the place in the window they carry (`post_click.rs`, `input::post_click`); its `[input]`
     /// line once they are posted. `via = "noactivate"` stays the trait's "not supported": it is a
     /// Windows window style.
-    fn mouse_click_posted(&self, window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<(), String> {
+    fn mouse_click_posted(&self, window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<(), crate::errors::HostError> {
         input::post_click(window, x, y, button, move_pointer).map(|line| crate::logging::line("input", &line))
     }
 
-    fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) {
-        input::mouse_drag(x1, y1, x2, y2, button);
+    /// The window the hit test names at the point, read here on the main thread — its owner is the
+    /// gesture thread's to look up — and the job that makes the double-click on the host's
+    /// `input-gesture` thread with click states 1 and 2 (`input::double_click`).
+    fn mouse_double_click(
+        &self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        interval: std::time::Duration,
+    ) -> Result<crate::backend::ActJob, crate::errors::HostError> {
+        Ok(input::double_click(x, y, button, ax::hit_window_at(x, y), interval))
     }
 
-    fn mouse_down(&self, x: i32, y: i32, button: MouseButton) {
-        input::mouse_down(x, y, button);
+    fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) -> Result<(), crate::errors::HostError> {
+        input::mouse_drag(x1, y1, x2, y2, button)
     }
 
-    fn mouse_up(&self, x: i32, y: i32, button: MouseButton) {
-        input::mouse_up(x, y, button);
+    fn mouse_down(&self, x: i32, y: i32, button: MouseButton) -> Result<(), crate::errors::HostError> {
+        input::mouse_down(x, y, button)
     }
 
-    fn mouse_scroll(&self, x: i32, y: i32, delta: i32) {
+    fn mouse_up(&self, x: i32, y: i32, button: MouseButton) -> Result<(), crate::errors::HostError> {
+        input::mouse_up(x, y, button)
+    }
+
+    fn mouse_scroll(&self, x: i32, y: i32, delta: i32) -> Result<(), crate::errors::HostError> {
         // The trait counts what Windows counts — 120 units to a notch — and Quartz counts
         // lines, so this is where the two meet. Kept on the Windows unit because that is the
         // finer of the two: a fraction of a notch is expressible there and not here, and a
@@ -304,23 +373,28 @@ impl Backend for MacBackend {
             );
         }
 
-        input::mouse_scroll(x, y, lines);
+        input::mouse_scroll(x, y, lines)
     }
 
-    fn key_post(&self, hwnd: isize, key: &str) -> Result<(), String> {
+    fn key_post(&self, hwnd: isize, key: &str) -> Result<(), super::KeyRefusal> {
         input::key_post(hwnd, key)
     }
 
-    fn key_send(&self, combo: &str) -> Result<(), String> {
-        input::key_send(combo)
+    // Every event is made before the first is posted, so a send that is refused sent nothing.
+    fn key_send(&self, combo: &str) -> super::KeySend {
+        super::KeySend::all_or_nothing(input::key_send(combo))
     }
 
-    fn type_text(&self, text: &str) {
-        input::type_text(text);
+    fn type_text(&self, text: &str) -> Result<(), crate::errors::HostError> {
+        input::type_text(text)
     }
 
-    fn register_hotkey(&self, id: i32, spec: &str) -> Result<(), String> {
+    fn register_hotkey(&self, id: i32, spec: &str) -> Result<(), KeyRefusal> {
         hotkey::register(id, spec)
+    }
+
+    fn hotkey_parked(&self, id: i32) -> Option<HostError> {
+        hotkey::parked(id)
     }
 
     fn unregister_hotkey(&self, id: i32) {
@@ -391,6 +465,25 @@ impl Backend for MacBackend {
         input::modifiers_down()
     }
 
+    /// `NSEvent.doubleClickInterval`: the user's setting, in seconds, read afresh — a class method
+    /// that reads the user's defaults, no question to another process. One that is not a positive
+    /// number of seconds, which is not expected, is read as the default.
+    fn double_click_time(&self) -> std::time::Duration {
+        let secs = objc2_app_kit::NSEvent::doubleClickInterval();
+        if secs.is_finite() && secs > 0.0 {
+            std::time::Duration::from_secs_f64(secs.min(60.0))
+        } else {
+            crate::backend::DEFAULT_DOUBLE_CLICK
+        }
+    }
+
+    /// Set by the drain as it takes the captured keys, under the lock the tap's thread queues them
+    /// under with their moments; the hotkeys Carbon queued on this thread were taken before them,
+    /// in the same drain. So nothing queued before the moment can come after it.
+    fn input_taken_at(&self) -> Option<std::time::Instant> {
+        queue::taken_at()
+    }
+
     fn layout_char(&self, vk: u32, mask: u8) -> Option<(String, bool)> {
         layout::character(vk, mask)
     }
@@ -399,7 +492,7 @@ impl Backend for MacBackend {
         watch::native_menu_open()
     }
 
-    fn watch_keys(&self) -> Result<(), String> {
+    fn watch_keys(&self) -> Result<(), HostError> {
         tap::install()
     }
 
@@ -440,10 +533,10 @@ impl Backend for MacBackend {
         ax::listed_window_owns_point(id, x, y)
     }
 
-    /// The keys and hotkeys queued and not drained yet. Expected to be none: the tap and the
-    /// Carbon handler run on the event loop's thread, which the stall held, and the system switches
-    /// the tap off after about 300 ms, so keys typed meanwhile reach the application in front
-    /// (unverified on a Mac: TODO.md).
+    /// The keys and hotkeys queued and not drained yet: the keys the tap took during the stall,
+    /// on its own thread, while this one was held. Carbon's hotkeys reach this thread only after
+    /// the stall; one whose key-down the tap stamped during it is dropped as it is drained
+    /// (`queue::drop_pending`). Unverified on a Mac (TODO.md).
     fn drop_queued_input(&self) -> crate::backend::DroppedInput {
         queue::drop_pending()
     }
@@ -453,10 +546,9 @@ impl Backend for MacBackend {
     }
 
     fn pump_pending(&self, events: &mut dyn HostEvents) {
-        // Belt and braces. The tap re-enables itself from a run-loop observer, but the
-        // moment it most needs to is the moment this thread was too busy to answer — so it
-        // is also asked here, where being busy has just finished. Rate-limited inside.
-        tap::health_check();
+        // A turn of the event loop begins: an application whose walk ran out of time in the last
+        // one is walked again (`ax::next_turn`).
+        ax::next_turn();
         // A busy application owed another subscription attempt gets it here, on the clock,
         // rather than only when the user next switches applications — see watch.rs.
         watch::retry_refused();
@@ -475,6 +567,9 @@ impl Backend for MacBackend {
         // A page's show still waiting for the front, and a key the tap has seen pressed elsewhere
         // since: its answer. One borrow when nothing waits.
         page::refresh();
+        // And this application's own request for the front, which the reads of where the keyboard
+        // is wait for (`ax::keyboard_is_ours`): the same answer. One cell read when nothing waits.
+        app::refresh_asked();
         // A sleep, a lock, a display change (`system.rs`) are the first thing `queue::drain`
         // delivers: before the window events, as on Windows.
         queue::drain(events);
@@ -488,12 +583,9 @@ impl Backend for MacBackend {
 /// The image worker's capture routine: each region captured on its own, in order, exactly as
 /// the worker did one at a time before it was handed several. The source is ignored — see
 /// `capture_fn` above. Never on the event loop.
-fn capture_many(regions: &[(i32, i32, i32, i32)], _src: CaptureSource) -> Vec<Result<CapturedImage, String>> {
+fn capture_many(regions: &[(i32, i32, i32, i32)], _src: CaptureSource) -> Vec<Result<CapturedImage, HostError>> {
     crate::loop_guard::off_loop_screen("the image worker's capture");
-    regions
-        .iter()
-        .map(|&(x, y, w, h)| capture::capture_region(x, y, w, h).ok_or_else(|| super::CAPTURE_FAILED.to_string()))
-        .collect()
+    regions.iter().map(|&(x, y, w, h)| capture::capture_region(x, y, w, h).ok_or_else(super::capture_failed)).collect()
 }
 
 /// The backend, as `platform()` hands it out.

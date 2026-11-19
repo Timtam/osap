@@ -62,6 +62,7 @@ use objc2_vision::{
 
 use crate::backend::paddle_ocr::{self, Polled, Qos};
 use crate::backend::{CaptureSource, OcrLine, OcrText, OcrThread, OcrWord, Recognise};
+use crate::errors::{ocr as reasons, HostError};
 use crate::ocr::cost::{self, Answered, Capture, Check, CheckWait, PaddleWait, Pass, Stage, Waited};
 use crate::ocr::ladder::{Answer, Level, PaddleUse, Path, Shape};
 use crate::ocr::merge::{self, Pick};
@@ -152,7 +153,7 @@ const LADDER_BUDGET: std::time::Duration = std::time::Duration::from_millis(250)
 /// treatment is observable from Lua (it changes which of two adjacent read-outs is legible),
 /// so the two platforms have to draw the line in the same place — one constant, in
 /// `ocr/policy.rs`, for both.
-use crate::ocr::policy::{SMALL_H, SMALL_W};
+use crate::ocr::policy::{pass_through_up, within_budget, ONE_PIXEL_A_POINT_UNDER, SMALL_H, SMALL_W};
 
 /// The slack the content crop leaves round the ink, in capture pixels. A physical distance, not
 /// a pixel count: three pixels of slack round the ink at 1x is one and a half at 2x, and the
@@ -178,7 +179,7 @@ fn recognize_captured(
     capture: Capture,
     debug: bool,
     ladder: &Ladder,
-) -> Result<OcrText, String> {
+) -> Result<OcrText, HostError> {
     recognize_noted(native, scale, x, y, w, h, lang, started, capture, debug, ladder).map(|(text, _)| text)
 }
 
@@ -204,7 +205,11 @@ impl Note {
     }
 }
 
-/// [`recognize_captured`], and what the read did ([`Note`]).
+/// [`recognize_captured`], and what the read did ([`Note`]). Three failures are answered rather
+/// than read as nothing (D33 of the typed-errors plan): pixels CoreGraphics could not read back, a
+/// small region's content crop it could not draw for Vision (`Rungs::climb`), and a read whose
+/// answer was a pass Vision refused — the first accurate pass, or the last rung the ladder climbed
+/// to — with Vision's reason. Each is said in the log once a thread.
 #[allow(clippy::too_many_arguments)]
 fn recognize_noted(
     native: &CGImage,
@@ -218,7 +223,7 @@ fn recognize_noted(
     capture: Capture,
     debug: bool,
     ladder: &Ladder,
-) -> Result<(OcrText, Note), String> {
+) -> Result<(OcrText, Note), HostError> {
     let nw = CGImage::width(Some(native));
     let nh = CGImage::height(Some(native));
     // How long Vision has been idle, taken before this read's own passes, and the journal they
@@ -226,31 +231,57 @@ fn recognize_noted(
     // back — made no pass, and says nothing about its cost.
     let idle = idle_now();
     journal_open();
+    // A read that ended early leaves none of its look-alike lines to the next.
+    LOOK_ALIKES.with(|l| l.borrow_mut().clear());
 
     let small = w <= SMALL_W && h <= SMALL_H;
     let (result, climbed, merged) = if !small {
         // A whole window, or something like it. Multi-word layout and speed matter more
         // than the last per-glyph pixel, and cropping to content would be meaningless.
-        let plan = Plan::identity(nw, nh);
+        //
+        // Not cropped, but ENLARGED where the text in it is small (`policy::pass_through_up`): at
+        // one pixel a point, or with its tallest line of ink under 16 pixels — what the second Mac
+        // test met, a 344x268 area of names about 5 pixels tall (`Avenger 80 closed.png`) read as
+        // captured into garbage. Three times, or two, while the picture stays within the budget; a
+        // whole window seldom does.
+        let (plan, enlarged, line) = pass_through(native, scale);
+        crate::logging::trace("macos", || {
+            format!(
+                "ocr: {w}x{h} pt handed on as captured, {nw}x{nh} px at scale {scale:.2}{}",
+                if plan.up > 1 {
+                    format!(", enlarged {}x (tallest line {})", plan.up, line.map_or("not measured".into(), |l| format!("{l} px")))
+                } else {
+                    String::new()
+                }
+            )
+        });
         if debug {
-            // Vision is handed the capture itself here, so the raw image and the processed
-            // one are the same file.
-            if let Some((rgba, dw, dh)) = cgimage_to_rgba(native) {
-                debug_dump("ocr-debug.bmp", &rgba, dw, dh);
+            // Vision is handed the capture itself here, or that enlarged, so the raw image and the
+            // processed one are the same file.
+            match &enlarged {
+                Some((_, buf)) => {
+                    let (pw, ph) = plan.out_size();
+                    debug_dump("ocr-debug.bmp", buf, pw, ph);
+                }
+                None => {
+                    if let Some((rgba, dw, dh)) = cgimage_to_rgba(native) {
+                        debug_dump("ocr-debug.bmp", &rgba, dw, dh);
+                    }
+                }
             }
         }
-        (
-            run_vision(native, lang, ACCURATE, Stage::AsCaptured, &|bb| map_box(&plan, scale, bb)),
-            Climbed::default(),
-            None,
-        )
+        let image: &CGImage = enlarged.as_ref().map_or(native, |(img, _)| img);
+        let read = run_vision(image, lang, ACCURATE, Stage::AsCaptured, &|bb| map_box(&plan, scale, bb));
+        // The buffer behind the enlarged image, kept until Vision has read it.
+        drop(enlarged);
+        (read, Climbed::default(), None)
     } else {
         let Some((rgba, px_w, px_h)) = cgimage_to_rgba(native) else {
             warn_once(
                 "ocr-convert",
                 "ocr: could not read the captured pixels back out of CoreGraphics",
             );
-            return Ok((empty(), Note::none()));
+            return Err(HostError::of(&reasons::NOT_READ_BACK));
         };
         if debug {
             // One file per region and content, named for both, rather than one file every read
@@ -322,12 +353,14 @@ fn recognize_noted(
             w,
             h,
         };
-        let (result, climbed) = rungs.climb(neural.as_mut());
+        let (result, climbed) = rungs.climb(neural.as_mut())?;
         (result, climbed, neural.map(|n| (n, rgba, px_w, px_h)))
     };
 
     let Climbed { paddle, crop, agreed, today, compared } = climbed;
     let by_paddle = paddle.is_some();
+    // Nothing answered: neither a pass of Vision's nor the neural recogniser.
+    let unanswered = !by_paddle && result.is_none();
     let (text, words, lines, fallback) = match paddle {
         // The neural recogniser's text, which locates nothing: no words and no lines, and the
         // content crop it read as the box, as Windows' fallback answers.
@@ -342,6 +375,9 @@ fn recognize_noted(
     // The last pass that could answer: the fast pass made only for the counts, right after the
     // first, never does.
     let last = passes.iter().rev().find(|p| p.stage != Stage::FastCompared);
+    // The answer was that pass, and Vision refused it: no reading of nothing.
+    let refused = unanswered && last.is_some_and(|p| p.words.is_none());
+    let refusal = refusal_take();
     let answer = if by_paddle { Answer::Paddle } else { Answer::of_last_pass(last.map(|p| (p.stage, p.words))) };
     let answered = Answered {
         path: Path::of(answer),
@@ -368,10 +404,14 @@ fn recognize_noted(
     }
     note_cost(ms, w, h, idle, passes.iter().any(|p| p.beside), answered);
     note_slow(ms, (x, y, w, h), capture, &passes, answered);
+    look_alike_line((x, y, w, h));
     if let Some((neural, rgba, px_w, px_h)) = merged {
         // Vision's ladder read nothing where the recogniser answered alone.
         let ladder_text = if by_paddle { "" } else { text.as_str() };
         neural.count(answered.path, ladder_text, &passes, compared, (x, y, w, h), debug.then_some((rgba.as_slice(), px_w, px_h)));
+    }
+    if let (true, Some(why)) = (refused, refusal) {
+        return Err(HostError::with(&reasons::VISION_REFUSED, format!("the text recogniser refused the request: {why}")));
     }
     let note = Note { passes, answer, agreed, today };
     Ok((OcrText { text, words, lines, fallback, skipped: false }, note))
@@ -651,11 +691,20 @@ impl Rungs<'_, '_> {
     /// is [`Rungs::accurate`] with the fast rung last: an accurate pass over the crop, the whole
     /// region when that read nothing and the plan cropped, then the enlarged crop and the fast
     /// model within the budget. The application's, wherever the neural recogniser has loaded, is
-    /// [`Rungs::merged`], with `neural` asked already. A crop that could not be rendered reads as
-    /// nothing, and no rung runs.
-    fn climb(&self, neural: Option<&mut Neural>) -> (Option<VisionRead>, Climbed) {
+    /// [`Rungs::merged`], with `neural` asked already. A crop that could not be rendered is no
+    /// reading of nothing: no rung runs, and the read fails with why, said once a thread in the log.
+    fn climb(&self, neural: Option<&mut Neural>) -> Result<(Option<VisionRead>, Climbed), HostError> {
         let Some((tight, buf)) = render(self.native, self.plan) else {
-            return (None, Climbed::default());
+            let (pw, ph) = self.plan.out_size();
+            warn_once(
+                "ocr-render",
+                &format!(
+                    "ocr: could not draw the {}x{} pt region's content crop ({pw}x{ph} px) for the recogniser; \
+                     the read fails",
+                    self.w, self.h
+                ),
+            );
+            return Err(HostError::of(&reasons::NOT_DRAWN));
         };
         if self.debug {
             let (pw, ph) = self.plan.out_size();
@@ -683,7 +732,7 @@ impl Rungs<'_, '_> {
         // use-after-free that only shows up on the machine nobody here owns: so after every pass
         // over it.
         drop(buf);
-        out
+        Ok(out)
     }
 
     /// The accurate ladder from its first rung, over the rendered content crop `tight`; the fast
@@ -718,8 +767,8 @@ impl Rungs<'_, '_> {
     ///    and here the recogniser is the ladder's last resort. It read "o" for sforzando's "0" on CI's
     ///    macOS 26 Mac, and text on a level meter, where the recogniser reads the digit
     ///    (`ocr-bench`, 2026-10-03).
-    /// 4. When Vision refused the first accurate pass, the read answers nothing, as a refusal always
-    ///    has here, and the recogniser's answer is not used: Windows' read fails then.
+    /// 4. When Vision refused the first accurate pass, the read fails with Vision's reason
+    ///    (`recognize_noted`), and the recogniser's answer is not used: Windows' read fails then too.
     /// 5. When the ladder read anything, that is the answer, and the recognition is cancelled with
     ///    the read; when it read nothing, the recogniser's text, waited for within what is left of
     ///    the budget — its text locates nothing, so the content crop is its box (`merge::pick`). A
@@ -821,7 +870,7 @@ impl Rungs<'_, '_> {
                     crate::logging::trace("macos", || {
                         "ocr: tightened pass read nothing, trying the whole region".to_string()
                     });
-                    let whole = Plan::whole_with_ink(self.rgba, self.px_w, self.px_h, plan.ink_h);
+                    let whole = Plan::whole_with_ink(self.rgba, self.px_w, self.px_h, plan.ink_h, plan.line_h);
                     render(self.native, &whole).and_then(|(img, buf)| {
                         if self.debug {
                             let (pw, ph) = whole.out_size();
@@ -1007,7 +1056,7 @@ pub enum Shot {
     /// Per region, in order: its capture and scale, or `None` when it could not be taken.
     Each(Vec<Option<(CFRetained<CGImage>, f64)>>),
     /// Nothing to read, and why: a snapshot that kept no backing image.
-    Failed(String),
+    Failed(HostError),
 }
 
 impl Default for Shot {
@@ -1099,7 +1148,7 @@ pub fn frames_for_round(
     regions: &[(i32, i32, i32, i32)],
     _src: CaptureSource,
     poll: bool,
-) -> Vec<Result<crate::backend::frame::Frame, String>> {
+) -> Vec<Result<crate::backend::frame::Frame, crate::errors::HostError>> {
     crate::loop_guard::off_loop_screen("a snapshot round");
     regions.iter().map(|&(x, y, w, h)| super::capture::frame(x, y, w, h, poll)).collect()
 }
@@ -1113,7 +1162,7 @@ pub fn shot_of(frame: &crate::backend::frame::Frame, _regions: &[(i32, i32, i32,
     crate::loop_guard::off_loop("a snapshot's pixels for a text read");
     match &frame.native {
         Some(n) => Shot::Shared { big: n.image.clone(), scale: n.scale, origin: (n.on.x, n.on.y) },
-        None => Shot::Failed("this snapshot kept no picture at the display's resolution to read text from".to_string()),
+        None => Shot::Failed(HostError::of(&reasons::NO_DISPLAY_PICTURE)),
     }
 }
 
@@ -1159,7 +1208,7 @@ pub fn recognise_shot(
     shot: &Shot,
     regions: &[(i32, i32, i32, i32)],
     ctx: &Recognise,
-) -> Vec<Result<OcrText, String>> {
+) -> Vec<Result<OcrText, HostError>> {
     crate::loop_guard::off_loop("the recognise stage of a text read");
     let ladder = Ladder { fast_ok: ctx.fast_ok, preempt: ctx.preempt, counts: true, shape: Ladder::shape_now() };
     let debug = crate::appcfg::ocr_debug();
@@ -1176,6 +1225,7 @@ pub fn recognise_shot(
                         up: 1,
                         pad: 0,
                         ink_h: 1,
+                        line_h: 1,
                         ink_w: 1,
                         lines: 0,
                         bg: [0.0; 3],
@@ -1194,7 +1244,7 @@ pub fn recognise_shot(
                             drop(buf);
                             r
                         }
-                        None => Err("could not cut this region out of the shared capture".to_string()),
+                        None => Err(HostError::of(&reasons::NOT_CUT)),
                     }
                 }
                 Shot::Failed(why) => Err(why.clone()),
@@ -1202,11 +1252,7 @@ pub fn recognise_shot(
                     Some((native, scale)) => recognize_captured(
                         native, *scale, x, y, w, h, ctx.lang, started, Capture::Apart, debug, &ladder,
                     ),
-                    None => Err(
-                        "screen capture failed — if every read fails, grant this application \
-                         Screen Recording and restart it"
-                            .to_string(),
-                    ),
+                    None => Err(HostError::of(&reasons::MAC_CAPTURE_FAILED)),
                 },
             }
         })
@@ -1521,6 +1567,9 @@ thread_local! {
     static SLOWEST: Cell<Option<f64>> = const { Cell::new(None) };
     /// The passes of the recognition under way on this thread, while one is (`journal_open`).
     static JOURNAL: RefCell<Option<Vec<Pass>>> = const { RefCell::new(None) };
+    /// Vision's reason for refusing the last pass of that recognition that could answer it — any
+    /// but the one made only for the counts: what a read whose answer that pass was fails with.
+    static REFUSAL: RefCell<Option<String>> = const { RefCell::new(None) };
     /// When a slow read's line was last said on this thread, per region.
     static SLOW_SAID: RefCell<HashMap<(i32, i32, i32, i32), Instant>> = RefCell::new(HashMap::new());
 }
@@ -1544,9 +1593,17 @@ fn idle_now() -> cost::Before {
     }
 }
 
-/// Starts writing down this thread's passes, forgetting any a read that ended early left.
+/// Starts writing down this thread's passes, forgetting any a read that ended early left, and
+/// the refusal of one.
 fn journal_open() {
     JOURNAL.with(|j| *j.borrow_mut() = Some(Vec::new()));
+    REFUSAL.with(|r| *r.borrow_mut() = None);
+}
+
+/// The reason Vision refused the last pass since `journal_open` that could answer the read, if it
+/// refused it; taken, so the next read starts without it.
+fn refusal_take() -> Option<String> {
+    REFUSAL.with(|r| r.borrow_mut().take())
 }
 
 /// The passes written down since `journal_open`, and the writing stopped.
@@ -1668,9 +1725,10 @@ fn bigger_then_faster(
         y0: tight.y0,
         cw: tight.cw,
         ch: tight.ch,
-        up: (tight.up * 2).min(10),
+        up: within_budget(tight.cw, tight.ch, (tight.up * 2).min(10)),
         pad: OCR_PAD * 2,
         ink_h: tight.ink_h,
+        line_h: tight.line_h,
         ink_w: tight.ink_w,
         lines: tight.lines,
         bg: tight.bg,
@@ -1739,10 +1797,13 @@ fn run_vision(
     let paddle_then = paddle_ocr::running();
     let began = Instant::now();
     let request = new_request(lang, level);
-    let out = match perform(image, &request, map) {
+    let out = match perform(image, &request, map, lang.is_some_and(crate::ocr::lang::latin_script)) {
         Ok(read) => Some(read),
         Err(why) => {
             warn_once("ocr-perform", &format!("ocr: Vision refused the request — {why}"));
+            if stage != Stage::FastCompared {
+                REFUSAL.with(|r| *r.borrow_mut() = Some(why));
+            }
             None
         }
     };
@@ -1814,10 +1875,16 @@ thread_local! {
 
 /// One pass of `request` over `image`, and its answer; `Err` carries Vision's reason for
 /// refusing it, which `run_vision` logs.
+/// `latin`: the language asked for is written in the Latin script, so a line whose best candidate
+/// holds a letter of another script — Vision, asked for en-US, read "Macтo 2" and "Масrо 3" in the
+/// second Mac test (2026-10-24) — takes the first of its next candidates that holds none
+/// (`LOOK_ALIKE_CANDIDATES`), and keeps its best where none of them does. Either is noted for the
+/// read's line (`LOOK_ALIKES`).
 fn perform(
     image: &CGImage,
     request: &VNRecognizeTextRequest,
     map: &dyn Fn(CGRect) -> (i32, i32, i32, i32),
+    latin: bool,
 ) -> Result<VisionRead, String> {
     let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
     let handler = unsafe {
@@ -1838,11 +1905,24 @@ fn perform(
     // No results at all is the ordinary "there was no text here" answer, not a failure.
     let mut lines: Vec<Line> = Vec::new();
     for observation in request.results().into_iter().flatten() {
-        let candidates = observation.topCandidates(1);
-        let Some(top) = candidates.firstObject() else {
+        let candidates = observation.topCandidates(if latin { LOOK_ALIKE_CANDIDATES } else { 1 });
+        let Some(mut top) = candidates.firstObject() else {
             continue;
         };
-        let line = top.string().to_string();
+        let mut line = top.string().to_string();
+        if latin && crate::ocr::lang::non_latin_letter(&line) {
+            let best = line.clone();
+            let other = candidates
+                .iter()
+                .skip(1)
+                .find(|c| !crate::ocr::lang::non_latin_letter(&c.string().to_string()));
+            let taken = other.is_some();
+            if let Some(c) = other {
+                line = c.string().to_string();
+                top = c;
+            }
+            LOOK_ALIKES.with(|l| l.borrow_mut().push((best, taken.then(|| line.clone()))));
+        }
         if line.is_empty() {
             continue;
         }
@@ -1897,6 +1977,57 @@ fn perform(
         ordered.iter().map(|l| OcrLine { text: l.text.clone(), words: l.words.clone() }).collect();
     let words = ordered.into_iter().flat_map(|l| l.words).collect();
     Ok((text, words, out_lines))
+}
+
+/// How many candidates of a line are looked at for one without letters of another script, where the
+/// language asked for is written in the Latin script (`perform`).
+const LOOK_ALIKE_CANDIDATES: usize = 3;
+
+thread_local! {
+    /// The lines of this read whose best candidate held a letter of another script than the Latin
+    /// language asked for: that candidate, and the one taken instead, or `None` where none of the
+    /// next ones held only Latin letters (`perform`). Taken by the read's line (`look_alike_line`).
+    static LOOK_ALIKES: RefCell<Vec<(String, Option<String>)>> = const { RefCell::new(Vec::new()) };
+    /// The regions a look-alike line was said for, so each is said once per thread.
+    static LOOK_ALIKES_SAID: RefCell<HashSet<(i32, i32, i32, i32)>> = RefCell::new(HashSet::new());
+}
+
+/// How many regions' look-alike lines are kept said at most; past it the set starts again.
+const LOOK_ALIKES_SAID_CAP: usize = 256;
+
+/// The read of region `(x, y, w, h)` is done: one line, the first time a region's read met letters of
+/// another script, naming what Vision read and what was taken.
+fn look_alike_line(region: (i32, i32, i32, i32)) {
+    let met = LOOK_ALIKES.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if met.is_empty() {
+        return;
+    }
+    let first = LOOK_ALIKES_SAID.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() >= LOOK_ALIKES_SAID_CAP {
+            s.clear();
+        }
+        s.insert(region)
+    });
+    if !first {
+        return;
+    }
+    let (x, y, w, h) = region;
+    let each: Vec<String> = met
+        .iter()
+        .map(|(best, taken)| match taken {
+            Some(t) => format!("'{best}' read as '{t}'"),
+            None => format!("'{best}' kept, no other candidate without them"),
+        })
+        .collect();
+    crate::logging::line(
+        "macos",
+        &format!(
+            "ocr: letters of another script than the language's in the {w}x{h} pt region at {x},{y}: {} \
+             (said once a region)",
+            each.join("; ")
+        ),
+    );
 }
 
 /// One observation: a run of text Vision read, and where it put it.
@@ -1989,9 +2120,13 @@ struct Plan {
     up: usize,
     /// Background border around the upscaled crop, in processed pixels.
     pad: usize,
-    /// How tall the ink was, before any margin. Carried so a later rung can upscale for the
-    /// glyph rather than for the rectangle it was found in.
+    /// How tall the ink was, before any margin: with `ink_w` and `lines`, whether the region is
+    /// the neural recogniser's to read (`paddle_pre::fits`).
     ink_h: usize,
+    /// How tall its tallest line of ink was (`paddle_pre::tallest_line`): what the upscale is taken
+    /// from, here and in a later rung — the glyph's height rather than the rectangle's it was found
+    /// in, or the block's of several lines.
+    line_h: usize,
     /// How wide the ink was, before any margin: with `ink_h` and `lines`, whether the region is
     /// the neural recogniser's to read (`paddle_pre::fits`).
     ink_w: usize,
@@ -2024,6 +2159,7 @@ impl Plan {
             up: 1,
             pad: 0,
             ink_h: nh,
+            line_h: nh,
             ink_w: nw,
             lines: 0,
             bg: [0.0; 3],
@@ -2034,7 +2170,7 @@ impl Plan {
 
     /// The whole capture, upscaled and framed but not cropped.
     fn whole(rgba: &[u8], nw: usize, nh: usize) -> Plan {
-        Plan::whole_with_ink(rgba, nw, nh, nh)
+        Plan::whole_with_ink(rgba, nw, nh, nh, nh)
     }
 
     /// The whole region, but upscaled for ink of a known height rather than for the region's.
@@ -2044,16 +2180,18 @@ impl Plan {
     /// second attempt and a weaker one. Measured on the two fields this was chased through:
     /// a 22-point region got `64/22 = 2` where its 20-point neighbour got 3, so the safety
     /// net was thinnest exactly where it was needed. `nh` remains the answer for the only
-    /// other caller, the flat-colour fallback, where no ink was found to measure.
-    fn whole_with_ink(rgba: &[u8], nw: usize, nh: usize, ink_h: usize) -> Plan {
+    /// other caller, the flat-colour fallback, where no ink was found to measure. `line_h`, the
+    /// tallest line's, is what the upscale is taken from, held to the budget.
+    fn whole_with_ink(rgba: &[u8], nw: usize, nh: usize, ink_h: usize, line_h: usize) -> Plan {
         Plan {
             x0: 0,
             y0: 0,
             cw: nw,
             ch: nh,
-            up: upscale_for(ink_h),
+            up: within_budget(nw, nh, upscale_for(line_h)),
             pad: OCR_PAD,
             ink_h,
+            line_h,
             ink_w: nw,
             lines: 0,
             bg: corner_background(rgba, nw, nh),
@@ -2131,6 +2269,7 @@ impl Plan {
         // will not agree, and nothing changes.
         let mut bg = bg;
         let mut lines = paddle_pre::ink_lines(&rows[y0..=y1], margin);
+        let mut line_h = paddle_pre::tallest_line(&rows[y0..=y1], margin);
         let panel = ink_inside_panel(rgba, nw, x0, y0, x1, y1, bg);
         if matches!(panel, Panel::Empty) {
             // A value field with no value in it. The crop found the WELL, so `cropped` would
@@ -2161,6 +2300,7 @@ impl Plan {
                 });
                 bg = inner_bg;
                 lines = paddle_pre::ink_lines(&inner_rows[iy0 - y0..=iy1 - y0], margin);
+                line_h = paddle_pre::tallest_line(&inner_rows[iy0 - y0..=iy1 - y0], margin);
                 x0 = ix0;
                 y0 = iy0;
                 x1 = ix1;
@@ -2176,6 +2316,11 @@ impl Plan {
         // roughly 33 px. This file's own header promises about 64 (`TARGET_CONTENT_PX`), so
         // every lone digit was being handed over at half the height the preprocessing aims for.
         // From the ink it is 64/11 = 5, and the glyph arrives at 55.
+        //
+        // And from the tallest LINE of it, not the block (the second Mac test, 2026-10-24): three
+        // lines of names 10 pixels tall at 1x are a block of about 40, which came to 64/40 = 1 — a
+        // small region of several lines was never enlarged. From the line it is 6, held to the
+        // budget (`policy::within_budget`) for a crop of 400x200.
         let ink_h = y1 - y0 + 1;
         let ink_w = x1 - x0 + 1;
         let x0 = x0.saturating_sub(margin);
@@ -2188,9 +2333,10 @@ impl Plan {
             y0,
             cw,
             ch,
-            up: upscale_for(ink_h),
+            up: within_budget(cw, ch, upscale_for(line_h.max(1))),
             pad: OCR_PAD,
             ink_h,
+            line_h,
             ink_w,
             lines,
             bg,
@@ -2283,6 +2429,48 @@ enum Panel {
     /// A box, and the bounds of what is drawn on it, plus the box's own colour, and which of the
     /// box's rows (from its top) hold any of it.
     Ink(usize, usize, usize, usize, [f64; 3], Vec<bool>),
+}
+
+/// What a region handed on as captured is read as: the capture, or the capture enlarged where its
+/// text is small (`policy::pass_through_up`) — the plan, the enlarged picture with the buffer behind
+/// it when there is one, and the tallest line of ink when it was measured. The line is measured only
+/// on a capture of more than one pixel a point that could be enlarged at all within the budget: at
+/// one pixel a point the capture alone decides. One function, because `ocr-bench` hands its pictures
+/// as a read does.
+fn pass_through(native: &CGImage, scale: f64) -> (Plan, Option<(CFRetained<CGImage>, Vec<u8>)>, Option<usize>) {
+    let nw = CGImage::width(Some(native));
+    let nh = CGImage::height(Some(native));
+    let mut plan = Plan::identity(nw, nh);
+    let line = (scale >= ONE_PIXEL_A_POINT_UNDER && within_budget(nw, nh, 2) > 1)
+        .then(|| cgimage_to_rgba(native))
+        .flatten()
+        .map(|(rgba, w, h)| paddle_pre::tallest_line(&ink_rows(&rgba, w, h), content_margin(scale)));
+    plan.up = pass_through_up(nw, nh, scale, line);
+    let enlarged = (plan.up > 1).then(|| render(native, &plan)).flatten();
+    if enlarged.is_none() {
+        plan.up = 1;
+    }
+    (plan, enlarged, line)
+}
+
+/// Which pixel rows of a capture hold ink: a pixel far from the four corners' colour, by the content
+/// crop's own rule (`Plan::content`). For the tallest line of a region handed on as captured.
+fn ink_rows(rgba: &[u8], nw: usize, nh: usize) -> Vec<bool> {
+    let bg = corner_background(rgba, nw, nh);
+    let (bgr, bgg, bgb) = (bg[0] * 255.0, bg[1] * 255.0, bg[2] * 255.0);
+    let threshold_sq = 55.0f64 * 55.0;
+    if nw == 0 {
+        return Vec::new();
+    }
+    rgba.chunks_exact(nw * 4)
+        .take(nh)
+        .map(|row| {
+            row.chunks_exact(4).any(|px| {
+                let (dr, dg, db) = (px[0] as f64 - bgr, px[1] as f64 - bgg, px[2] as f64 - bgb);
+                dr * dr + dg * dg + db * db > threshold_sq
+            })
+        })
+        .collect()
 }
 
 /// The integer upscale that brings content of this height to roughly the target.

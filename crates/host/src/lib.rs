@@ -41,12 +41,21 @@ mod overlay_host_panel_tests;
 /// The runtime's coordinate scaling (O:scale), and ARC ON:EAR held to its old geometry on it.
 #[cfg(test)]
 mod overlay_scale_tests;
+/// The second Mac test of VPS Avenger's page (2026-10-24), its findings in the overlay runtime and
+/// daw-hosts: Logic's file panels, the focus key's own click, the page from a plug-in window, the
+/// window given back after a dialog, a frozen drawn popup and the ring's hold of keys.
+#[cfg(test)]
+mod overlay_mac_test2_tests;
 /// Choosing an item from a plug-in's own popup menu, once a menu test sees it.
 #[cfg(test)]
 mod overlay_menu_item_tests;
 /// A popup painted inside the plug-in, seen by `O.menuTests.drawn`; and `O.doubleClick`'s button.
 #[cfg(test)]
 mod overlay_drawn_menu_tests;
+/// A menu item that opens a submenu, chosen in it (`O:chooseMenuItem`'s `submenu`): newWindow and
+/// drawn following it through their `chained` hook.
+#[cfg(test)]
+mod overlay_submenu_tests;
 /// VPS Avenger's module loaded against the same scripted host: its header read, its zoom and
 /// scale, its clicks, its menus and its warning box.
 #[cfg(test)]
@@ -68,6 +77,27 @@ mod avenger_rename_tests;
 /// hand-over of the keys, one move per key, the release on every end, and the knob read after.
 #[cfg(test)]
 mod avenger_amount_tests;
+/// VPS Avenger's Drums tab (the plan's slice 8, its drums): nothing clicked off the Drums tab, the
+/// drumkit table read after every click, a slot menu's submenu, Browse and a slot's knobs.
+#[cfg(test)]
+mod avenger_drums_tests;
+/// VPS Avenger's sample editor (the plan's slice 8, its other half): nothing clicked off the editor
+/// or off a control's own tab, its menus opened with the left button, its fields and browser handed
+/// over, everything read after.
+#[cfg(test)]
+mod avenger_sample_tests;
+/// VPS Avenger's DRUM SQ (the plan's slice 8, its other half): nothing clicked off DRUM SQ, the
+/// pattern menu's COPY as a fact, LENGTH dragged from what it reads, the watcher and the ring's group.
+#[cfg(test)]
+mod avenger_drumsq_tests;
+/// VPS Avenger's expansion browser (the plan's slice 9): every click on the words read, the lists
+/// moved a notch at a time with a change wait each, and Avenger's own list read for the session.
+#[cfg(test)]
+mod avenger_browser_tests;
+/// VPS Avenger's page Settings section (the plan's slice 10): the module's settings written from the
+/// page and from the dialog, always posted back, the key checked, the Mac page mode and Reset.
+#[cfg(test)]
+mod avenger_settings_tests;
 /// The HTML page probe (tools/html-probe) against the same scripted host, with a scripted page:
 /// its keys, its report, W3's round trip, W7's landing and the automatic show.
 #[cfg(test)]
@@ -149,6 +179,11 @@ mod stops_tests;
 /// Who wants this application to have a Dock icon on a Mac: the claims of its windows, counted by
 /// owner — see the file. Borrowed by crates/macos-check.
 mod dock;
+/// What a call answers when something it was asked to do was not done: the codes, every reason
+/// the host can give and the error it carries until a VM has it, pure — see the file.
+mod errors;
+/// The error value a module gets, `host.errors` and the text calls that take one — see the file.
+mod errors_lua;
 mod gui;
 mod image_search;
 mod modal_spans;
@@ -192,6 +227,9 @@ mod template;
 mod template_store;
 /// `host.timer`: pending timers, their tokens, and the firing rules — see the file.
 mod timers;
+/// Quick repeats of a key: the count every press carries, and the sequence a `taps = "final"`
+/// binding hears once it is over — see the file.
+mod taps;
 /// `host.gamepad`: listeners, dispatch rules and bindings — see the file.
 mod gamepad_api;
 /// `host.gui.webview` (experimental): the rules, pure — which answer `show` gives, which file is
@@ -214,6 +252,7 @@ use anyhow::{Context, Result};
 use mlua::{Function, IntoLuaMulti, Lua, LuaSerdeExt, RegistryKey, Table};
 
 use backend::{Backend, ControlInfo, HostEvents, MouseButton, WinInfo};
+use errors::HostError;
 use image_search::{ImageResult, ImageTask};
 use mailbox::{Event, Opened};
 use module_manifest::LoadedModule;
@@ -244,12 +283,15 @@ struct HotkeyReg {
     /// set. Liveness that is stored goes stale; liveness that is derived cannot.
     live: bool,
     /// Registered with `{ foreground = true }`: left to the operating system's own hotkey
-    /// delivery rather than matched in the keyboard hook — see `hotkey_foreground`.
+    /// delivery rather than matched in the keyboard hook — see `hotkey_opts`.
     foreground: bool,
+    /// Its options for quick repeats, `taps` and `within` (taps.rs).
+    taps: taps::Taps,
 }
 
-/// `host.hotkey.register`'s options: `{ foreground = true }` or nothing. Experimental, for the
-/// HTML probe's test W2(b) (tools/html-probe).
+/// `host.hotkey.register`'s options: `foreground`, and `taps` and `within` for its quick repeats
+/// (taps.rs, `read_opts`); any other key raises. `foreground = true` is experimental, for the HTML
+/// probe's test W2(b) (tools/html-probe).
 ///
 /// On Windows a hotkey is matched in the host's own keyboard hook as well (hotkey_hook.rs), and
 /// the hook swallows the press, so Windows never turns it into a `WM_HOTKEY`. But `WM_HOTKEY`
@@ -259,23 +301,10 @@ struct HotkeyReg {
 /// hook. Its price is the protection the hook gives: a program that switches `WM_HOTKEY` off
 /// while it is in front (`RIDEV_NOHOTKEYS`, as WinUAE does) silences that one key. On macOS it
 /// changes nothing — a Carbon hotkey is the system's own delivery already.
-fn hotkey_foreground(opts: Option<&Table>) -> mlua::Result<bool> {
+fn hotkey_opts(opts: Option<&Table>) -> mlua::Result<(bool, taps::Taps)> {
     const CALL: &str = "host.hotkey.register";
-    if let Some(t) = opts {
-        for pair in t.clone().pairs::<mlua::Value, mlua::Value>() {
-            let (k, _) = pair?;
-            if !matches!(&k, mlua::Value::String(s) if s.to_str().is_ok_and(|s| &*s == "foreground")) {
-                let name = match &k {
-                    mlua::Value::String(s) => format!("'{}'", s.to_string_lossy()),
-                    other => format!("a {} key", json::luau_type(other)),
-                };
-                return Err(mlua::Error::external(format!(
-                    "{CALL}: {name} is not an option; the only one is foreground"
-                )));
-            }
-        }
-    }
-    opt_bool(opts, "foreground", false, CALL)
+    taps::only_options(opts, CALL, &["foreground", "taps", "within"])?;
+    Ok((opt_bool(opts, "foreground", false, CALL)?, taps::read_opts(opts, CALL)?))
 }
 
 /// One overlay's claim on an arbiter slot: which module/VM owns it, how specific
@@ -288,6 +317,36 @@ struct ArbiterClaim {
     on_activate: RegistryKey,
     on_deactivate: RegistryKey,
     matching: bool,
+}
+
+/// The module whose claim `handle` on `slot` is, while it stands; `None` for an unknown slot, or a
+/// handle that is no claim on it.
+fn claim_owner(map: &HashMap<String, ArbiterSlot>, slot: &str, handle: i64) -> Option<usize> {
+    map.get(slot)?.claims.iter().find(|c| c.handle == handle).map(|c| c.module_idx)
+}
+
+/// What `host.arbiter.<call>` raises for claim `handle` on `slot`, which module `owner` holds.
+fn foreign_claim(call: &str, slot: &str, handle: i64, owner: &str) -> String {
+    format!(
+        "host.arbiter.{call}: claim {handle} on slot '{slot}' belongs to module '{owner}'; a module \
+         reports and withdraws only its own claims"
+    )
+}
+
+/// `Shared::own_claim`'s decision for module `idx` (`ids` names the modules): the message to raise
+/// when claim `handle` on `slot` is another module's, `None` when it is the caller's own or no
+/// claim at all.
+fn foreign_claim_of(
+    map: &HashMap<String, ArbiterSlot>,
+    ids: &[String],
+    call: &str,
+    slot: &str,
+    handle: i64,
+    idx: usize,
+) -> Option<String> {
+    let other = claim_owner(map, slot, handle).filter(|&o| o != idx)?;
+    let owner = ids.get(other).map(String::as_str).unwrap_or("?");
+    Some(foreign_claim(call, slot, handle, owner))
 }
 
 /// A competition group of overlays: at most one claim (the matching one of
@@ -323,6 +382,10 @@ struct Shared {
     /// reason. Its press needs no module list, so it is answered where it arrives
     /// ([`Shared::quit_by_key`]), and the window's tick that ran it ends the window loop.
     quit_hotkey_id: Cell<i32>,
+    /// The app's own reload and quit keys the backend refused in `run`: another program held one,
+    /// or a Mac's hotkey handler would not install. `refresh_hotkeys` tries them again, before
+    /// any module's claim, as it tries a module's claim the system refused ([`retry_own_keys`]).
+    own_keys_unheld: RefCell<Vec<OwnKey>>,
     /// Audio output, opened lazily on first `host.sound.play` so we don't hold
     /// the audio device at startup — this tool overlays audio software, and
     /// grabbing the device can interrupt it. Opened again when it failed, when the default
@@ -365,6 +428,9 @@ struct Shared {
     /// collide on (vk, mask, module_idx), so the first to deactivate would release the key the
     /// second still needs. Keyed by token, one overlay's release can't drop another's.
     captures: captures::Captures,
+    /// The count of quick repeats every hotkey press and captured key carries, and the sequence a
+    /// `taps = "final"` binding waits to hear — see taps.rs.
+    taps: taps::Counter,
     /// Unified portable store: per-module enabled-state + settings.
     store: RefCell<settings::Store>,
     /// module_idx → (setting key → schema), for validation + the GUI. Not persisted.
@@ -484,6 +550,9 @@ struct Shared {
     /// (`release_held_buttons`). A held button belongs to the whole desktop, so this lets go of
     /// it for everyone.
     held_buttons: RefCell<BTreeMap<usize, Vec<MouseButton>>>,
+    /// How many buttons each module has pressed with `host.input.mouseDown`, by module index: what
+    /// a no-activate click's outcome is held against, as it comes after the call (`after_release`).
+    presses: RefCell<HashMap<usize, u64>>,
     /// module_idx → the generation of the VM it runs now (see `image_search::VmOwner`). A map,
     /// not a fifth parallel vector: `populate_vm` overwrites the entry for its index, so a
     /// rollback has nothing here to keep aligned.
@@ -491,6 +560,9 @@ struct Shared {
     /// Set by `host.window.recheck()`; drained on the tick to fire a cross-VM overlay
     /// re-check (as an OS focus event would), for state changes an overlay itself caused.
     recheck_requested: Cell<bool>,
+    /// The module's own click a `host.window.recheck { entered = … }` of this tick told of, the
+    /// newest: handed to every `onFocus` callback of the round it asked for, and of no other.
+    recheck_entered: RefCell<Option<Rc<Entered>>>,
     /// Modules owed a report of the window already in front — `onTrigger { initial = true }` —
     /// as (module_idx, reprime), at most one entry per module. Filled by the prelude's
     /// `_requestInitial` (reprime false) and by `apply_enabled(true)` (reprime true: every
@@ -518,6 +590,33 @@ struct Shared {
 /// whose programs answer, each within its half second; what is not given back by then, the next
 /// start gives back.
 const GIVE_BACK_AT_EXIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// How long the end of the application waits for the double-click the host's input-gesture thread
+/// is making to end (`Shared::end_gestures_at_exit`): one takes about a hundred milliseconds, and
+/// ends with its release, and those queued behind it are not begun; the process does not end
+/// between a press and its release unless that one gesture holds the thread past this.
+const GESTURE_AT_EXIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The epoch's foreground window out of `obs`, asking `ask` only when the epoch has none yet: the
+/// first question of an epoch reaches the system, and every later one is served what it answered.
+/// The cache is let go of while `ask` runs, as every observation does, since the backend's answer
+/// can take long.
+fn kept_active<'a>(
+    obs: impl Fn() -> std::cell::RefMut<'a, Observations>,
+    ask: impl FnOnce() -> Option<backend::WinInfo>,
+) -> Option<backend::WinInfo> {
+    {
+        let mut o = obs();
+        o.asked += 1;
+        if let Some(w) = o.active.clone() {
+            o.served += 1;
+            return w;
+        }
+    }
+    let w = ask();
+    obs().active = Some(w.clone());
+    w
+}
 
 /// Names a single OS observation that blocked the pump thread for a long time.
 ///
@@ -567,11 +666,12 @@ struct Observations {
     /// input, window activate), so pairing it with `epoch` makes a stale click impossible
     /// while leaving the read-only questions as cheap as before.
     input_epoch: u64,
-    /// `host.element.find`, `findAny` and `pluginLocate`, by question: what the tree answered —
-    /// a "not known" too, kept as not known for the rest of the epoch, never as a no
-    /// (element_lua.rs, `kept`). `pluginLocate` is the expensive one — it walks the RAW tree, the
-    /// only view that reaches into a DAW-embedded plugin's hosted fragment — and one of them sits
-    /// in Kontakt 7's `isRackView`, which its cells consult on every recheck.
+    /// `host.element.find`, `findAny`, `pluginLocate`, `locate` and `locateVia`, by question: what
+    /// the tree answered — a "not known" too, kept as not known for the rest of the epoch, never as
+    /// a no (element_lua.rs, `kept`); a poll's `locate` is asked again and replaces what is here
+    /// (`served`). `pluginLocate` is the expensive one — it walks the RAW tree, the only view that
+    /// reaches into a DAW-embedded plugin's hosted fragment — and one of them sits in Kontakt 7's
+    /// `isRackView`, which its cells consult on every recheck.
     elements: HashMap<backend::ElementAsk, backend::ElementOutcome>,
     /// hwnd → its child controls. Rc so handing it out does not copy the vector.
     controls: HashMap<isize, Rc<Vec<backend::ControlInfo>>>,
@@ -734,6 +834,21 @@ impl Shared {
         obs
     }
 
+    /// The foreground window as this epoch saw it: asked of the backend once, and kept, a `None`
+    /// included. `host.window.active()` answers it, and so does `controls()` asked without a
+    /// window, so the two never name different windows in one epoch.
+    fn epoch_active(&self) -> Option<backend::WinInfo> {
+        kept_active(
+            || self.observations(),
+            || {
+                let t = Instant::now();
+                let w = self.backend.active_window();
+                slow_observation("window.active", "", t);
+                w
+            },
+        )
+    }
+
     /// Marks the world as possibly changed (see the `epoch` field).
     fn bump_epoch(&self) {
         self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -776,9 +891,10 @@ impl Shared {
     /// two kinds of user, instead of a voice that talks at people who did not ask for one.
     ///
     /// Speech is only the way out where there is nothing to show it in — macOS has no
-    /// balloon — and even then only if a screen reader is actually listening. With none
-    /// running, the application says nothing at all, which is the right amount for an
-    /// audience that is not there.
+    /// balloon, and on Windows none is shown once the application quits, since the tray icon
+    /// goes before it could be read (`Tray::notify` in gui.rs) — and even then only if a screen
+    /// reader is actually listening. With none running, the application says nothing at all,
+    /// which is the right amount for an audience that is not there.
     ///
     /// Module speech is not routed through here. `host.speech` always speaks: whoever
     /// installed and enabled that module decided so.
@@ -910,7 +1026,7 @@ impl Shared {
     ///
     /// For a hotkey, called for the first refusal only: `refresh_hotkeys` tries the claim again
     /// at every register and unregister, and counts a refusal that repeats (`os_refused`).
-    fn report_os_conflict(&self, idx: usize, kind: &str, spec: &str, err: &str) {
+    fn report_os_conflict(&self, idx: usize, kind: &str, spec: &str, err: &dyn std::fmt::Display) {
         let me = self.ids.borrow().get(idx).cloned().unwrap_or_default();
         logging::line(
             "conflict",
@@ -1049,6 +1165,72 @@ fn hotkey_winners(
     best.into_iter().map(|(b, (_, _, id))| (b, id)).collect()
 }
 
+/// One of the app's own keys `run` could not register: its id, its canonical spelling and what it
+/// does, for the log line ("reloads every module").
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnKey {
+    id: i32,
+    shown: String,
+    does: &'static str,
+}
+
+/// The app's own keys `unheld`, tried again: one `register` takes now is said, `<key> <does> —
+/// held now, refused at start`, and the rest are answered, for the next refresh. Lifted out of
+/// `refresh_hotkeys`, as `hotkey_winners` is, so the retry is tested without an OS.
+fn retry_own_keys(unheld: Vec<OwnKey>, register: impl Fn(i32, &str) -> Result<(), backend::KeyRefusal>) -> Vec<OwnKey> {
+    let mut still = Vec::new();
+    for key in unheld {
+        match register(key.id, &key.shown) {
+            Ok(()) => logging::line("manager", &format!("{} {} — held now, refused at start", key.shown, key.does)),
+            Err(_) => still.push(key),
+        }
+    }
+    still
+}
+
+/// Why hotkey `id` of `regs`, just registered and refreshed, is not held at the system now — what
+/// `host.hotkey.register` answers beside its id, a partial answer (D32 of the typed-errors plan) —
+/// or `None` when it is. `None` for a disabled module too (`enabled`): its claims are not made
+/// until it is enabled. `refused` is what that refresh was refused (`Shared::refresh_hotkeys`);
+/// `module_id` names a module, `parked` is the backend's `hotkey_parked`.
+///
+/// Held but parked — a macOS letter no key of the current layout types — is the backend's to say
+/// (`not_supported`). Not held: refused itself, by the system (`taken`); or another claim of the
+/// combination wins, one that holds it — `module '…' holds this combination`, `taken` — or one the
+/// system refused in the same refresh, whose refusal is this one's too.
+fn hotkey_not_held(
+    regs: &HashMap<i32, HotkeyReg>,
+    enabled: impl Fn(usize) -> bool,
+    module_id: impl Fn(usize) -> String,
+    parked: impl Fn(i32) -> Option<HostError>,
+    id: i32,
+    refused: &[(i32, backend::KeyRefusal)],
+) -> Option<HostError> {
+    let reg = regs.get(&id)?;
+    if !enabled(reg.module_idx) {
+        return None;
+    }
+    if reg.live {
+        return parked(id);
+    }
+    // A refusal the backend could not word as an answer — a spec its own parser refused, which
+    // `hotkey_claim_for` lets through only for a spec that does not parse here either — is in the
+    // log and the dialog alone.
+    let answered = |r: &backend::KeyRefusal| match r {
+        backend::KeyRefusal::Answer(e) => Some(e.clone()),
+        backend::KeyRefusal::Mistake(_) => None,
+    };
+    if let Some((_, r)) = refused.iter().find(|(i, _)| *i == id) {
+        return answered(r);
+    }
+    let binding = reg.binding?;
+    if let Some(holder) = regs.values().find(|r| r.binding == Some(binding) && r.live) {
+        let who = module_id(holder.module_idx);
+        return Some(HostError::with(&errors::hotkey::MODULE_HOLDS, format!("module '{who}' holds this combination")));
+    }
+    refused.iter().find(|(i, _)| regs.get(i).is_some_and(|r| r.binding == Some(binding))).and_then(|(_, r)| answered(r))
+}
+
 /// `Shared::on_change`: (setting owner, key) → [(VM owner, VM, callback, registration id)]. The
 /// id is how a queued `Event::Setting` finds its registration again when it runs.
 pub(crate) type OnChangeMap = HashMap<(usize, String), Vec<(usize, Lua, RegistryKey, u64)>>;
@@ -1137,6 +1319,11 @@ fn rollback_on_change(map: &mut OnChangeMap, n: usize) {
     drop_on_change_from(map, |owner| owner >= n);
 }
 
+/// What `host.settings.get`, `set` and `onChange` raise for a key the module never defined.
+fn undefined_setting(key: &str) -> mlua::Error {
+    mlua::Error::external(format!("setting '{key}' was not defined"))
+}
+
 /// Files an `onChange` callback registered from `lua`: under `setting_of`, the module whose
 /// setting it watches, and owned by the module whose VM `lua` is — for a code dependency's
 /// code, the dependent's. The one place an entry is made, so the rule is tested here.
@@ -1175,7 +1362,12 @@ impl Shared {
     /// Release before claim, in two passes. The OS refuses a combination that is already
     /// held, and the previous holder is usually one of ours: claiming first would fail on our
     /// own registration and leave the key belonging to nobody.
-    fn refresh_hotkeys(&self) {
+    ///
+    /// The claims the backend refused in this pass, each with its refusal: what
+    /// `host.hotkey.register` answers beside an id it could not have held now
+    /// ([`hotkey_not_held`](Self::hotkey_not_held)). Every other caller lets them go; the
+    /// refusals are said in the log and the dialog here.
+    fn refresh_hotkeys(&self) -> Vec<(i32, backend::KeyRefusal)> {
         // Who should hold what.
         let want = {
             let map = self.hotkeys.borrow();
@@ -1227,6 +1419,15 @@ impl Shared {
                 reg.live = false;
             }
         }
+        // The app's own keys `run` could not register, before any module's claim: a key the user
+        // has no other way to press than the one combination. Taken out of the cell for the OS
+        // calls, so no borrow is held across them.
+        let unheld = std::mem::take(&mut *self.own_keys_unheld.borrow_mut());
+        if !unheld.is_empty() {
+            let still = retry_own_keys(unheld, |id, spec| self.backend.register_hotkey(id, spec));
+            self.own_keys_unheld.borrow_mut().extend(still);
+        }
+        let mut refused_now = Vec::new();
         for (id, spec, idx, foreground) in claim {
             let claimed = if foreground {
                 self.backend.register_foreground_hotkey(id, &spec)
@@ -1264,12 +1465,29 @@ impl Shared {
                     if first {
                         self.report_os_conflict(idx, "hotkey", &spec, &e);
                     }
+                    refused_now.push((id, e));
                 }
             }
         }
         for (idx, owner, spec) in losers {
             self.report_conflict(idx, owner, "hotkey", &spec);
         }
+        refused_now
+    }
+
+    /// Why hotkey `id`, just registered and refreshed, is not held at the system now — what
+    /// `host.hotkey.register` answers beside its id ([`hotkey_not_held`]).
+    fn hotkey_not_held(&self, id: i32, refused: &[(i32, backend::KeyRefusal)]) -> Option<HostError> {
+        let enabled = self.enabled.borrow();
+        let ids = self.ids.borrow();
+        hotkey_not_held(
+            &self.hotkeys.borrow(),
+            |idx| enabled.get(idx).copied().unwrap_or(false),
+            |idx| ids.get(idx).cloned().unwrap_or_default(),
+            |id| self.backend.hotkey_parked(id),
+            id,
+            refused,
+        )
     }
 
     /// Hands the hook the captures of *enabled* modules, in registration order, and their
@@ -1563,12 +1781,38 @@ impl Shared {
         logging::line("arbiter", &format!("{which} of {id} {what}"));
     }
 
-    /// Notes that module `idx` pressed `button` with `host.input.mouseDown` and has not let go.
+    /// Notes that module `idx` pressed `button` with `host.input.mouseDown` and has not let go —
+    /// or that a click or a drag of it left the button down (`after_release`).
     fn hold_button(&self, idx: usize, button: MouseButton) {
+        *self.presses.borrow_mut().entry(idx).or_default() += 1;
         let mut held = self.held_buttons.borrow_mut();
         let v = held.entry(idx).or_default();
         if !v.contains(&button) {
             v.push(button);
+        }
+    }
+
+    /// How many buttons module `idx` has pressed so far ([`Shared::hold_button`]).
+    fn presses_of(&self, idx: usize) -> u64 {
+        self.presses.borrow().get(&idx).copied().unwrap_or(0)
+    }
+
+    /// What module `idx`'s click or drag of `button`, which ends with its release, did to the
+    /// buttons it holds, by what it `made` ([`held_after`]): a click made at the call, or a drag,
+    /// with `presses` `None`; a no-activate click's outcome, which comes later, with the module's
+    /// presses at the hand-over. A press left down by a module that no longer runs is let go of at
+    /// once, as its stop would have.
+    fn after_release(&self, idx: usize, button: MouseButton, made: &Result<(), HostError>, presses: Option<u64>) {
+        let pressed_since = presses.is_some_and(|p| self.presses_of(idx) != p);
+        let running = self.enabled.borrow().get(idx).copied().unwrap_or(false);
+        match held_after(made, pressed_since, running) {
+            Held::LetGo => self.let_go_button(idx, button),
+            Held::Hold => self.hold_button(idx, button),
+            Held::Keep => {}
+            Held::ReleaseNow => {
+                self.hold_button(idx, button);
+                self.release_held_buttons(idx, "its click was made after it stopped running");
+            }
         }
     }
 
@@ -1620,8 +1864,12 @@ impl Shared {
             "manager",
             &format!("{} was pressed: the application quits, as the tray's Quit does", quit_hotkey_shown()),
         );
-        self.announce(QUIT_SENTENCE);
+        // Asked first, so the sentence is spoken rather than shown: the tray icon is taken away
+        // before the window loop ends, and its balloon with it (`Tray` in gui.rs), while what is
+        // handed to speech is waited for on the way out. Still in this turn, before it goes.
+        instance::quit_because("the quit key");
         instance::request_quit();
+        self.announce(QUIT_SENTENCE);
     }
 
     /// Every key back to the program in front once the window loop has ended, on the way out:
@@ -1631,6 +1879,7 @@ impl Shared {
     /// would be swallowed and a hotkey's press lost.
     fn give_keys_back_at_exit(&self) {
         self.backend.set_captured_keys(&[]);
+        self.own_keys_unheld.borrow_mut().clear();
         let held: Vec<i32> = self.hotkeys.borrow().iter().filter(|(_, r)| r.live).map(|(id, _)| *id).collect();
         for id in held.into_iter().chain([self.reload_hotkey_id.get(), self.quit_hotkey_id.get()]) {
             self.backend.unregister_hotkey(id);
@@ -1655,11 +1904,17 @@ impl Shared {
         let mut names = Vec::new();
         for b in buttons {
             let name = button_name(b);
-            self.backend.mouse_up(x, y, b);
-            logging::line(
-                "input",
-                &format!("[{id}] released the {name} mouse button it had pressed with host.input.mouseDown: {why}"),
-            );
+            match self.backend.mouse_up(x, y, b) {
+                Ok(()) => logging::line(
+                    "input",
+                    &format!("[{id}] released the {name} mouse button it had pressed with host.input.mouseDown: {why}"),
+                ),
+                // Tried once: the module is stopping, and nothing is left to try it again.
+                Err(e) => logging::line(
+                    "input",
+                    &format!("[{id}] could not release the {name} mouse button it had pressed with host.input.mouseDown ({why}): {e}"),
+                ),
+            }
             names.push(name);
         }
         names
@@ -1686,18 +1941,34 @@ impl Shared {
         }
     }
 
+    /// At exit: the double-click the host's input-gesture thread is making ends first, with its
+    /// release, and every one queued behind it is not begun (`acting::Acting::end_and_wait`) — waited
+    /// for at most [`GESTURE_AT_EXIT`], which one gesture fits in however many were queued. Nothing is
+    /// waited for where no double-click was ever made: the lane's thread is not started for it.
+    fn end_gestures_at_exit(&self) {
+        if self.acting.started(acting::Lane::Gesture) {
+            self.acting.end_and_wait(acting::Lane::Gesture, GESTURE_AT_EXIT);
+        }
+    }
+
     /// The outcomes of what modules asked other programs for, for the callbacks that wait for them —
     /// a click made, or refused (acting.rs), and an accessibility tree's answer, an element pressed
     /// among them (element.rs) — each to its module's mailbox, in the lane it was asked from. Both
-    /// ticks drive it. An answer of the program's to `find`, `findAny` or `pluginLocate` that comes
-    /// while the epoch and the input epoch it was asked in still stand is kept for the epoch, as one
-    /// the event loop waited for is (element_lua.rs); what the host told without asking the program
-    /// never is (element.rs, `Due::program`).
+    /// ticks drive it. An answer of the program's to a question of a kind kept for the epoch — `find`,
+    /// `findAny`, `pluginLocate`, `locate`, `locateVia` — that comes while the epoch and the input
+    /// epoch it was asked in still stand is kept for the epoch, as one the event loop waited for is
+    /// (element_lua.rs); what the host told without asking the program never is (element.rs,
+    /// `Due::program`).
     fn fire_acted(&self) {
         self.fire_focus_puts();
         for due in self.acting.take_due() {
+            // What a no-activate click made decides what its module holds, answered or not.
+            if let Some(r) = due.release {
+                self.after_release(r.idx, r.button, &due.result, Some(r.presses));
+            }
+            let Some(answer) = due.answer else { continue };
             let _prio = ocr::types::enter_priority(due.prio);
-            let acting::Answer { idx, lua, cb, what } = due.answer;
+            let acting::Answer { idx, lua, cb, what } = answer;
             mailbox::deliver(self, idx, &lua, Event::Acted { cb, result: due.result, what });
         }
         for due in self.elements.take_due() {
@@ -1726,7 +1997,7 @@ impl Shared {
             let took = match outcome {
                 Ok(backend::ElementAnswer::Put(took)) => Ok(took),
                 Ok(other) => Err(format!("answered {other:?}")),
-                Err(f) => Err(f.why),
+                Err(f) => Err(f.why.to_string()),
             };
             self.backend.focus_put_answered(landing, took);
         }
@@ -1855,6 +2126,17 @@ impl Shared {
             matching: false,
         });
         handle
+    }
+
+    /// `host.arbiter.setMatching`'s and `unregister`'s check, before either acts: a claim another
+    /// module holds raises (`foreign_claim_of`). Handles are small numbers, and one module must not
+    /// move a slot for another, or withdraw its claim, by guessing one. An unknown slot or handle is
+    /// not refused here: the call answers it as it always did.
+    fn own_claim(&self, call: &str, slot: &str, handle: i64, idx: usize) -> mlua::Result<()> {
+        match foreign_claim_of(&self.arbiter.borrow(), &self.ids.borrow(), call, slot, handle, idx) {
+            Some(message) => Err(mlua::Error::external(message)),
+            None => Ok(()),
+        }
     }
 
     /// Reports whether claim `handle` currently matches in `slot`; re-elects the
@@ -2095,8 +2377,12 @@ impl Shared {
     }
 
     /// Fires the timers whose time has come (driven by the loop tick) — see
-    /// `timers::Timers::fire_due` for the order and for what a callback may do to the others.
+    /// `timers::Timers::fire_due` for the order and for what a callback may do to the others. First
+    /// the sequence a `taps = "final"` binding waits to hear, once it is due (taps.rs): the press it
+    /// ended on came before any timer it armed. Due by the moment the pump took the presses queued,
+    /// not by now: one made before the deadline may have waited in the queue until the next pump.
     fn fire_due_timers(&self) {
+        taps::tick(self);
         self.timers.fire_due(
             Instant::now(),
             |idx| match (self.module_on(idx), mailbox::busy(self, idx)) {
@@ -2124,18 +2410,20 @@ impl Shared {
     /// Applies a setting change from the GUI: validates against the schema,
     /// updates the store (auto-persisted on the next tick), and fires onChange.
     fn set_setting(&self, idx: usize, key: &str, value: settings::Value) {
-        let valid = {
+        let refused = {
             let schemas = self.schemas.borrow();
-            schemas
-                .get(idx)
-                .and_then(|m| m.get(key))
-                .map(|f| f.validate(&value).is_ok())
-                .unwrap_or(false)
+            match schemas.get(idx).and_then(|m| m.get(key)) {
+                Some(f) => f.validate(&value).err(),
+                None => Some("it is not defined".to_string()),
+            }
         };
-        if !valid {
+        let id = self.ids.borrow().get(idx).cloned().unwrap_or_else(|| "?".to_string());
+        // Not a module's answer, so only the log says it, where it used to be dropped without a
+        // word.
+        if let Some(why) = refused {
+            logging::line("settings", &format!("{id} {key}: the value {value} from the dialog was not taken: {why}"));
             return;
         }
-        let id = self.ids.borrow()[idx].clone();
         let old = self.store.borrow_mut().set(&id, key, value.clone());
         self.dirty.set(true);
         // A line per change, as the Application settings tab writes for its own: otherwise the log
@@ -2668,6 +2956,110 @@ pub(crate) fn quiet_expected_panics() {
 mod hotkey_conflict_tests {
     use super::*;
 
+    /// `host.arbiter.setMatching` and `unregister` act on the calling module's own claims only: a
+    /// claim another module holds raises, naming that module, before the slot is touched. An unknown
+    /// slot, or a handle that is no claim on the slot named, is not refused by the check (the calls
+    /// answer those as they did). Until 2026-10-24 any module could report or withdraw any claim.
+    #[test]
+    fn a_module_reports_and_withdraws_only_its_own_arbiter_claims() {
+        let lua = Lua::new();
+        let f = lua.create_function(|_, ()| Ok(())).unwrap();
+        let claim = |handle: i64, module_idx: usize| ArbiterClaim {
+            handle,
+            module_idx,
+            specificity: 20,
+            lua: lua.clone(),
+            on_activate: lua.create_registry_value(f.clone()).unwrap(),
+            on_deactivate: lua.create_registry_value(f.clone()).unwrap(),
+            matching: false,
+        };
+        let mut map: HashMap<String, ArbiterSlot> = HashMap::new();
+        map.entry("kontakt".into()).or_default().claims.extend([claim(1, 3), claim(2, 4)]);
+        assert_eq!(claim_owner(&map, "kontakt", 1), Some(3));
+        assert_eq!(claim_owner(&map, "kontakt", 2), Some(4));
+        assert_eq!(claim_owner(&map, "kontakt", 7), None, "no such claim");
+        assert_eq!(claim_owner(&map, "other", 1), None, "not a claim on that slot");
+        assert_eq!(
+            foreign_claim("setMatching", "kontakt", 2, "com.example.b"),
+            "host.arbiter.setMatching: claim 2 on slot 'kontakt' belongs to module 'com.example.b'; a module reports and \
+             withdraws only its own claims"
+        );
+        let api = super::ocr_wiring_tests::body(include_str!("lib.rs"), concat!("fn install", "_host_api("));
+        for (check, act) in [
+            ("sh.own_claim(\"setMatching\", &slot, handle, idx)?;", "sh.arbiter_set_matching(&slot, handle, matching);"),
+            ("sh.own_claim(\"unregister\", &slot, handle, idx)?;", "sh.arbiter_unregister(&slot, handle);"),
+        ] {
+            let at = api.find(check).unwrap_or_else(|| panic!("{check}"));
+            assert!(at < api.find(act).unwrap_or_else(|| panic!("{act}")), "{check} before {act}");
+        }
+        let ids: Vec<String> = ["a", "b", "c", "com.example.a", "com.example.b"].map(String::from).into();
+        assert_eq!(foreign_claim_of(&map, &ids, "unregister", "kontakt", 1, 3), None, "the caller's own claim");
+        assert_eq!(
+            foreign_claim_of(&map, &ids, "unregister", "kontakt", 2, 3),
+            Some(foreign_claim("unregister", "kontakt", 2, "com.example.b")),
+            "another module's claim"
+        );
+        assert_eq!(foreign_claim_of(&map, &ids, "setMatching", "kontakt", 7, 3), None, "no such claim");
+        assert_eq!(foreign_claim_of(&map, &ids, "setMatching", "other", 2, 3), None, "not a claim on that slot");
+        let own = super::ocr_wiring_tests::body(include_str!("lib.rs"), concat!("fn own", "_claim("));
+        assert!(own.contains("Some(message) => Err(mlua::Error::external(message)),"));
+    }
+
+    /// No module may claim the application's own reload and quit keys, on any platform, in any
+    /// spelling of their combination: `taken`, naming the application and what the key does there.
+    /// A combination that is the other platform's own key, or one key off, is a module's like any.
+    /// The keys are no combination the system keeps, so this is the refusal they meet; and the
+    /// binding asks before anything is recorded or registered. Until 2026-10-24 a module's claim
+    /// was made, and on Windows took the key from the application, whose keys are registered after
+    /// the modules have loaded.
+    #[test]
+    fn a_module_cannot_claim_the_applications_own_keys() {
+        use backend::KeyOs;
+        for (os, spec, does) in [
+            (KeyOs::Windows, "Ctrl+Alt+Shift+Win+F5", "reloads every module"),
+            (KeyOs::Windows, "win+shift+alt+ctrl+q", "quits the application"),
+            (KeyOs::Linux, "Ctrl+Shift+Win+Alt+F5", "reloads every module"),
+            (KeyOs::Macos, "Cmd+Shift+F5", "reloads every module"),
+            (KeyOs::Macos, "Ctrl+Shift+F5", "reloads every module"),
+            (KeyOs::Macos, "Meta+Cmd+Shift+Q", "quits the application"),
+        ] {
+            let e = own_key_refusal(os, spec).unwrap_or_else(|| panic!("{spec} on {os:?} was not refused"));
+            assert_eq!(e.reason(), &errors::hotkey::APP_KEY);
+            assert_eq!(e.code(), errors::Code::Taken);
+            let said = e.to_string();
+            assert!(said.starts_with(&format!("the hotkey '{spec}' (")), "{said}");
+            assert!(
+                said.ends_with(&format!(") is Automation Platform's own key, which {does}, and cannot be registered. Choose another combination")),
+                "{said}"
+            );
+        }
+        for (os, spec) in [
+            (KeyOs::Windows, "Cmd+Shift+F5"),
+            (KeyOs::Macos, "Ctrl+Alt+Shift+Win+F5"),
+            (KeyOs::Windows, "Ctrl+Alt+Shift+Win+F6"),
+            (KeyOs::Windows, "Ctrl+Alt+Shift+F5"),
+            (KeyOs::Macos, "Cmd+Shift+Q"),
+            (KeyOs::Windows, "Ctrl+Alt+Shift+Win+"),
+        ] {
+            assert!(own_key_refusal(os, spec).is_none(), "{spec} on {os:?}");
+        }
+        for os in [KeyOs::Windows, KeyOs::Macos, KeyOs::Linux] {
+            for (spec, _) in own_keys_for(os) {
+                assert!(backend::hotkey_refusal_for(os, spec).is_none(), "{spec} on {os:?} is kept by the system");
+            }
+        }
+        assert_eq!(own_keys_for(backend::KeyOs::CURRENT).map(|(s, _)| s), [RELOAD_HOTKEY_SPEC, QUIT_HOTKEY_SPEC]);
+        // Split, so that the first place the signature is written stays the function's
+        // (`ocr_wiring_tests::body`).
+        let api = super::ocr_wiring_tests::body(include_str!("lib.rs"), concat!("fn install", "_host_api("));
+        let register = &api[api.find("host_call!(\"host.hotkey.register\");").expect("register")..];
+        let refused = register.find("if let Some(e) = own_key_refusal(backend::KeyOs::CURRENT, &spec) {").expect("the own keys");
+        assert!(register[refused..].starts_with(
+            "if let Some(e) = own_key_refusal(backend::KeyOs::CURRENT, &spec) {\n                return errors_lua::with_error(lua, mlua::Value::Nil, &e);"
+        ));
+        assert!(refused < register.find("let id = sh.alloc_id();").expect("the id"), "before anything is recorded");
+    }
+
     /// Where a press of a hotkey goes when it runs — at once, or after it waited in its busy
     /// module's mailbox: to its registration while that is there, holds the combination and the
     /// module is on; else to the module's own new registration of the same combination, while the
@@ -2684,6 +3076,7 @@ mod hotkey_conflict_tests {
             binding,
             live,
             foreground: false,
+            taps: taps::Taps::default(),
         };
         const V: (u32, u8) = (0x56, 0b010);
         const W1: isize = 0x111;
@@ -2732,6 +3125,7 @@ mod hotkey_conflict_tests {
             binding: Some(F8),
             live,
             foreground,
+            taps: taps::Taps::default(),
         };
         const F8: (u32, u8) = (0x77, 0b1111);
         const W1: isize = 0x111;
@@ -2749,6 +3143,93 @@ mod hotkey_conflict_tests {
         regs.clear();
         regs.insert(12, reg(2, true, true));
         assert_eq!(hotkey_target(&regs, on, 0, 1, 5, Some(F8), None), Target::Gone(Gone::TakenOver));
+    }
+
+    /// What `host.hotkey.register` answers beside an id it could not have held now: nothing for a
+    /// claim that holds or a disabled module's; parked, the backend's word; refused by the system,
+    /// its refusal; held by another module, that module named; and lost to a claim the system
+    /// refused in the same refresh, that refusal. A refusal the backend could not word stays in
+    /// the log.
+    #[test]
+    fn a_claim_not_held_now_says_why() {
+        use crate::backend::KeyRefusal;
+        use crate::errors::hotkey;
+        let lua = Lua::new();
+        let reg = |module_idx: usize, binding: Option<(u32, u8)>, live: bool| HotkeyReg {
+            module_idx,
+            lua: lua.clone(),
+            cb: lua.create_registry_value(lua.create_function(|_, ()| Ok(())).unwrap()).unwrap(),
+            spec: "Ctrl+Alt+H".to_string(),
+            binding,
+            live,
+            foreground: false,
+            taps: taps::Taps::default(),
+        };
+        let refusal = || HostError::with(&hotkey::REGISTER_REFUSED, "RegisterHotKey failed for 'Ctrl+Alt+H' (already in use by another app?)".into());
+        let parked = HostError::of(&hotkey::PARKED);
+        let not_held = |regs: &HashMap<i32, HotkeyReg>, on: &[bool], parked_id: Option<i32>, id: i32, refused: &[(i32, KeyRefusal)]| {
+            hotkey_not_held(
+                regs,
+                |i| on.get(i).copied().unwrap_or(false),
+                |i| format!("com.example.m{i}"),
+                |i| (Some(i) == parked_id).then(|| HostError::of(&hotkey::PARKED)),
+                id,
+                refused,
+            )
+        };
+        let mut regs: HashMap<i32, HotkeyReg> = HashMap::new();
+        regs.insert(1, reg(0, Some(H), true));
+        assert_eq!(not_held(&regs, &[true], None, 1, &[]), None, "held");
+        assert_eq!(not_held(&regs, &[true], Some(1), 1, &[]), Some(parked.clone()), "held, parked by the backend");
+        regs.insert(2, reg(1, Some(H), false));
+        assert_eq!(
+            not_held(&regs, &[true, true], None, 2, &[]),
+            Some(HostError::with(&hotkey::MODULE_HOLDS, "module 'com.example.m0' holds this combination".into()))
+        );
+        assert_eq!(not_held(&regs, &[true, false], None, 2, &[]), None, "a disabled module's claim is not made");
+        let refused = [(2, KeyRefusal::Answer(refusal()))];
+        assert_eq!(not_held(&regs, &[true, true], None, 2, &refused), Some(refusal()), "its own refusal first");
+        // Nobody holds it: the winner's claim was refused by the system in the same refresh.
+        regs.get_mut(&1).unwrap().live = false;
+        let refused = [(1, KeyRefusal::Answer(refusal()))];
+        assert_eq!(not_held(&regs, &[true, true], None, 2, &refused), Some(refusal()), "the winner's refusal is this one's");
+        assert_eq!(not_held(&regs, &[true, true], None, 2, &[(2, KeyRefusal::Mistake("no".into()))]), None, "a mistake stays in the log");
+        assert_eq!(not_held(&regs, &[true, true], None, 9, &[]), None, "no such claim");
+        regs.insert(3, reg(0, Some(J), false));
+        assert_eq!(not_held(&regs, &[true], None, 3, &[]), None, "nobody else wants J: nothing to say");
+    }
+
+    /// The app's own keys `run` could not register are tried again at every refresh: one the
+    /// backend takes now leaves the list, one it refuses again stays for the next, and a key taken
+    /// is not asked for again (where they are tried: `ocr_wiring_tests`, after `run` in this file,
+    /// which `body` must find first).
+    #[test]
+    fn the_apps_own_keys_refused_at_start_are_tried_again_at_every_refresh() {
+        use crate::backend::KeyRefusal;
+        use crate::errors::hotkey;
+        use std::cell::RefCell;
+        let key = |id: i32, shown: &str, does: &'static str| OwnKey { id, shown: shown.to_string(), does };
+        let asked = RefCell::new(Vec::new());
+        let refusing = |taken: &'static [i32]| {
+            let asked = &asked;
+            move |id: i32, spec: &str| {
+                asked.borrow_mut().push((id, spec.to_string()));
+                if taken.contains(&id) {
+                    Ok(())
+                } else {
+                    Err(KeyRefusal::Answer(HostError::with(&hotkey::NO_HANDLER, "could not install the Carbon hotkey handler (InstallEventHandler returned -50); no global shortcut works until it is installed, which the next refresh tries again".into())))
+                }
+            }
+        };
+        let both = vec![key(1, "Ctrl+Alt+Shift+Win+F5", "reloads every module"), key(2, "Ctrl+Alt+Shift+Win+Q", "quits the application")];
+        let still = retry_own_keys(both.clone(), refusing(&[]));
+        assert_eq!(still, both, "refused again: both stay");
+        let still = retry_own_keys(still, refusing(&[2]));
+        assert_eq!(still, vec![key(1, "Ctrl+Alt+Shift+Win+F5", "reloads every module")], "the quit key is held now");
+        asked.borrow_mut().clear();
+        let still = retry_own_keys(still, refusing(&[1, 2]));
+        assert!(still.is_empty());
+        assert_eq!(*asked.borrow(), vec![(1, "Ctrl+Alt+Shift+Win+F5".to_string())], "a key held is not asked for again");
     }
 
     /// Ctrl+Alt+H, wanted by two modules.
@@ -3657,6 +4138,10 @@ mod initial_trigger_tests {
             ("host.window.onTrigger({ windows = 'Game' }, function() end)", "matcher.windows is a table, not a string"),
             ("host.window.onTrigger({ macos = { app = 'Game' } }, function() end)", "matcher.macos.app is a table, not a string"),
             ("host.window.onTrigger({ where = true }, {}, function() end)", "matcher.where is a function, not a boolean"),
+            // And a key no matcher has, as find, findAll and test raise for it.
+            ("host.window.onTrigger({ titel = 'Game' }, function() end)", "matcher has no key 'titel'"),
+            ("host.window.onTrigger({ class = 'GameWindow' }, function() end)", "matcher has no key 'class'"),
+            ("host.window.onTrigger({ title = { equals = 'Game' } }, function() end)", "matcher.title has no key 'equals'"),
             ("host.window.onFocus(nil)", "onFocus: the callback is a function, not a nil"),
         ] {
             let e = raise(call);
@@ -3693,27 +4178,76 @@ mod initial_trigger_tests {
         assert_eq!(count(&lua, "shapedHits"), 1);
     }
 
-    /// `test` (like `find` and `findAll`) does not check a matcher's shape, as window.md's
-    /// Matchers section says: a string `app`, or a string block for this platform, constrains
-    /// nothing; a `where` that is not a function is skipped; an `os` that is not a table raises
-    /// from inside the call.
+    /// `find`, `findAll` and `test` check the matcher as `onTrigger` does, at the caller's line and
+    /// before anything is listed (window.md, Matchers): a matcher that is not a table, a key no
+    /// matcher has at any level — a block for another platform's too — and a key of the wrong type
+    /// raise. Until the answer of 2026-10-24 a string matcher and a string `app` matched every
+    /// window, a `class` at the top level and a misspelt key were read by nobody, and a `where`
+    /// that is not a function was skipped. A well-formed matcher answers as before.
     #[test]
-    fn test_takes_a_misshapen_matcher_as_window_md_says() {
+    fn find_find_all_and_test_raise_for_a_matcher_no_window_could_be_judged_by() {
         let (lua, full) = vm(&["window"]);
         let win = win_to_table(&lua, &window_titled("Desktop")).unwrap();
-        let test = |m: &str| -> mlua::Result<bool> {
-            lua.load(format!("local host, win = ...\nreturn host.window.test({m}, win)"))
-                .call::<bool>((&full, &win))
+        // What `find` and `findAll` list from, counted: a matcher that raises lists nothing.
+        lua.globals().set("listed", 0).unwrap();
+        lua.load(
+            r#"local host, win = ...
+            host.window.list = function() listed += 1 return { win } end
+            host.window.apps = function() return { { pid = 42, name = "game", exe = "game.exe", bundleId = "" } } end"#,
+        )
+        .call::<()>((&full, &win))
+        .unwrap();
+        let ask = |call: &str, m: &str| -> mlua::Result<mlua::Value> {
+            lua.load(format!("local host, win = ...\nreturn {call}({m}{})", if call.ends_with("test") { ", win" } else { "" }))
+                .set_name("=game.luau")
+                .call::<mlua::Value>((&full, &win))
         };
-        assert_eq!(test("{ app = 'game.exe', title = 'Desktop' }").unwrap(), true);
-        assert_eq!(test("{ app = 'nothing.exe' }").unwrap(), true, "a string app constrains nothing");
-        assert_eq!(test("{ windows = 'NoSuchClass' }").unwrap(), true, "nor does a string block for this platform");
-        assert_eq!(test("{ macos = 'x' }").unwrap(), false, "a block for another platform still gates");
-        assert_eq!(test("{ where = 1 }").unwrap(), true, "a where that is not a function is skipped");
-        assert!(test("{ os = 'windows' }").is_err(), "an os that is not a table raises");
-        assert!(test("{ app = 5 }").is_err(), "an app that is a number raises");
-        assert!(test("{ windows = true }").is_err(), "so does a boolean block for this platform");
-        assert_eq!(test("{ macos = 5 }").unwrap(), false, "one for another platform only gates");
+        for (m, says) in [
+            ("'Desktop'", "the matcher is a table, not a string"),
+            ("nil", "the matcher is a table, not a nil"),
+            ("{ app = 'game.exe' }", "matcher.app is a table, not a string"),
+            ("{ titel = 'Desktop' }", "matcher has no key 'titel'; its keys are title, app, os, windows, macos, linux and where"),
+            ("{ 'Desktop' }", "matcher has no key 1; its keys are"),
+            ("{ app = { name = 'game' }, class = 'GameWindow' }", "matcher has no key 'class'; a window class goes in the block of its platform: windows = { class = … }"),
+            ("{ app = { nmae = 'game' } }", "matcher.app has no key 'nmae'; its keys are name, exe, bundleId and pid"),
+            ("{ app = { pid = '42' } }", "matcher.app.pid is a number, not a string"),
+            ("{ windows = { clas = 'GameWindow' } }", "matcher.windows has no key 'clas'; a platform block's keys are title, app, class, axRole, axSubrole and axIdentifier"),
+            ("{ macos = { axRol = 'AXWindow' } }", "matcher.macos has no key 'axRol'"),
+            ("{ windows = 'NoSuchClass' }", "matcher.windows is a table, not a string"),
+            ("{ macos = 5 }", "matcher.macos is a table, not a number"),
+            ("{ title = { equals = 'Desktop' } }", "matcher.title has no key 'equals'; a field matcher's keys are not, exact, contains, prefix, suffix, pattern and regex"),
+            ("{ title = 5 }", "matcher.title is a string or a table, not a number"),
+            ("{ title = { contains = 5 } }", "matcher.title.contains is a string, not a number"),
+            ("{ title = { ['not'] = { exactly = 'x' } } }", "matcher.title.not has no key 'exactly'"),
+            ("{ title = { windows = 'Desktop', exact = 'x' } }", "matcher.title has no key 'exact'; a field matcher keyed by platform has windows, macos and linux"),
+            ("{ title = { windows = { macos = 'x' } } }", "matcher.title.windows has no key 'macos'"),
+            ("{ windows = { class = { prefix = true } } }", "matcher.windows.class.prefix is a string, not a boolean"),
+            ("{ os = 'windows' }", "matcher.os is a table, not a string"),
+            ("{ os = { 'windows', 5 } }", "matcher.os[2] is a string, not a number"),
+            ("{ os = { windows = true } }", "matcher.os has no key 'windows'; it is a list of platform names"),
+            ("{ where = 1 }", "matcher.where is a function, not a number"),
+        ] {
+            for call in ["host.window.find", "host.window.findAll", "host.window.test"] {
+                let e = ask(call, m).expect_err(&format!("{call}({m})")).to_string();
+                assert!(e.contains(&format!("{call}: {says}")), "{call}({m}): {e}");
+                assert!(e.contains("game.luau:2:"), "{call}({m}) should point at the caller: {e}");
+            }
+        }
+        assert_eq!(count(&lua, "listed"), 0, "a matcher that raises lists nothing");
+        // Well-formed: answered as before.
+        let yes = |call: &str, m: &str| ask(call, m).unwrap();
+        assert_eq!(yes("host.window.test", "{ app = { exe = 'game.exe' }, title = 'Desktop' }"), mlua::Value::Boolean(true));
+        assert_eq!(yes("host.window.test", "{ macos = { axRole = 'AXWindow' } }"), mlua::Value::Boolean(false), "a block for another platform gates");
+        assert_eq!(yes("host.window.test", "{}"), mlua::Value::Boolean(true));
+        assert_eq!(
+            yes("host.window.test", "{ title = { windows = { ['not'] = { prefix = 'Arcade' } }, macos = 'x' }, os = { 'windows' }, where = function(w) return true end }"),
+            mlua::Value::Boolean(true)
+        );
+        assert!(matches!(yes("host.window.find", "{ windows = { class = 'GameWindow', app = { pid = 42 } } }"), mlua::Value::Table(_)));
+        assert!(matches!(yes("host.window.findAll", "{ title = { contains = 'desk' } }"), mlua::Value::Table(t) if t.raw_len() == 1));
+        // `test` takes a window table, nothing else, whatever the matcher reads.
+        let e = lua.load("local host = ...\nreturn host.window.test({}, nil)").set_name("=game.luau").call::<bool>(&full).unwrap_err().to_string();
+        assert!(e.contains("host.window.test: the window is a table, not a nil") && e.contains("game.luau:2:"), "{e}");
     }
 
     /// The host's queue: one entry per module, `reprime` sticks, and only enabled modules
@@ -4290,6 +4824,14 @@ fn populate_vm(
     // Which picture this VM's screen and OCR reads see, from the manifests just read — so a
     // reload after editing `[screen]` needs nothing else refreshed. Before any code runs.
     capture_source::apply(lua, id, &module.manifest, &mut code_deps);
+    // What this VM's code may ask `host.require` for by the data path: every id its module and
+    // its code dependencies declare, as the code path has every code module among them (`required`).
+    let declared = lua.create_table()?;
+    let own = module.manifest.dependencies.iter().chain(&module.manifest.optional_dependencies);
+    for spec in own.chain(code_deps.iter().flat_map(|d| &d.deps)) {
+        declared.set(module_manifest::dep_id(spec), true)?;
+    }
+    lua.set_named_registry_value(DECLARED_DEPS, declared)?;
     for capture_source::CodeDep { id: dep_id, entry: dep_entry, entry_rel: dep_rel, .. } in &code_deps {
         let dep_code = read_luau_source(dep_entry).with_context(|| {
             format!("dependency '{dep_id}' entry not readable: {}", dep_entry.display())
@@ -5076,6 +5618,7 @@ impl Manager {
             reload_hotkey_id: Cell::new(0),
             reload_all: Cell::new(false),
             quit_hotkey_id: Cell::new(0),
+            own_keys_unheld: RefCell::new(Vec::new()),
             audio: RefCell::new(None),
             next_id: Cell::new(0),
             roots: RefCell::new(Vec::new()),
@@ -5085,6 +5628,7 @@ impl Manager {
             excluded: RefCell::new(Vec::new()),
             hotkeys: RefCell::new(HashMap::new()),
             captures: captures::Captures::default(),
+            taps: taps::Counter::default(),
             store: RefCell::new(store),
             schemas: RefCell::new(Vec::new()),
             on_change: RefCell::new(HashMap::new()),
@@ -5118,8 +5662,10 @@ impl Manager {
             module_changes: RefCell::new(Vec::new()),
             module_rows: RefCell::new(None),
             held_buttons: RefCell::new(BTreeMap::new()),
+            presses: RefCell::new(HashMap::new()),
             vm_gens: RefCell::new(HashMap::new()),
             recheck_requested: Cell::new(false),
+            recheck_entered: RefCell::new(None),
             initial_pending: RefCell::new(Vec::new()),
             notify: RefCell::new(None),
             pages: webview_lua::Pages::default(),
@@ -5169,8 +5715,9 @@ impl Manager {
     }
 
     /// At exit, after the event loop: the watchdog stops, the `[cpu]` summary of the whole run is
-    /// written — what each module took of the event loop — every mouse button a module still
-    /// holds down is let go of, and every window given the no-activate style gets it taken off.
+    /// written — what each module took of the event loop — a double-click on its way ends, every
+    /// mouse button a module still holds down is let go of, and every window given the no-activate
+    /// style gets it taken off.
     fn stop_guard(&mut self) {
         if let Some(mut w) = self.watchdog.take() {
             w.stop();
@@ -5178,6 +5725,8 @@ impl Manager {
         for line in self.shared.guard.cpu_summary() {
             logging::line("cpu", &line);
         }
+        // A double-click on its way ends with its release before the buttons left held are let go.
+        self.shared.end_gestures_at_exit();
         self.shared.release_all_held_buttons();
         // And every window given the no-activate style for a click gets its activation back, on
         // the thread that gave it, waited for a bounded time (what is not given back by then, the
@@ -5298,7 +5847,8 @@ impl Manager {
                 // Registered HERE, not in `new`: on Windows a hotkey is delivered to the
                 // thread that registered it, and this is the thread whose loop pumps below.
                 // A failure is logged rather than fatal — the combination could already be
-                // held by something else, and everything apart from this key still works.
+                // held by something else, and everything apart from this key still works — and
+                // the key is tried again at every refresh of the hotkeys (`own_keys_unheld`).
                 // Logged either way: the key has no visible presence at all, so "did it
                 // even register" is otherwise unanswerable after the fact. The quit key the same
                 // way, on the line after the reload key's.
@@ -5310,7 +5860,10 @@ impl Manager {
                     // one chord once rather than the token and the chord side by side.
                     match self.shared.backend.register_hotkey(id, &shown) {
                         Ok(()) => logging::line("manager", &format!("{shown} {does}")),
-                        Err(e) => logging::line("manager", &format!("{which} hotkey {shown} unavailable: {e}")),
+                        Err(e) => {
+                            logging::line("manager", &format!("{which} hotkey {shown} unavailable: {e}; tried again at every refresh of the hotkeys"));
+                            self.shared.own_keys_unheld.borrow_mut().push(OwnKey { id, shown, does });
+                        }
                     }
                 }
                 let module_infos = all_rows(&self.shared, &self.modules.borrow());
@@ -5452,6 +6005,9 @@ impl Manager {
                         backend.pump_pending(&mut dispatcher);
                         let events_ms = pump_started.elapsed().as_millis();
                         let (act_n, act_ms, focus_ms, _, pad_ms) = shared.ev_counts.get();
+                        // A Mac's subscriptions to an application's notifications, made as it
+                        // comes to the front, each under the messaging timeout: named on their own.
+                        let subscribe_ms = backend::take_subscribe_ms();
                         // What the two named phases do NOT account for, printed rather than
                         // left to be inferred as zero.
                         //
@@ -5466,7 +6022,8 @@ impl Manager {
                         let other_ms = events_ms
                             .saturating_sub(act_ms)
                             .saturating_sub(focus_ms)
-                            .saturating_sub(pad_ms);
+                            .saturating_sub(pad_ms)
+                            .saturating_sub(subscribe_ms);
                         let t = std::time::Instant::now();
                         shared.fire_due_timers();
                         shared.fire_pad_tick();
@@ -5518,17 +6075,17 @@ impl Manager {
                             // The hazard is different on each platform, and the line has to
                             // name the right one: a Mac tester's log full of "Windows stops
                             // waiting for our keyboard hook" was a puzzle before it was a
-                            // diagnosis. On macOS the system switches off an event tap whose
-                            // thread stops answering; the watchdog in tap.rs re-enables it
-                            // and logs that it did, so the two lines can be read together.
+                            // diagnosis. Since 2026-10 the Mac's event tap answers on a thread
+                            // of its own as the Windows hook does, and the hazard is the same:
+                            // the keys wait for their callbacks, not for the tap.
                             #[cfg(windows)]
                             let hazard = "every captured key and hotkey pressed meanwhile \
                                           waited this long for its callback (the keyboard hook \
                                           itself answers on its own thread)";
                             #[cfg(target_os = "macos")]
-                            let hazard = "a stall this long is what gets the event tap \
-                                          switched off, and keys go uncaptured until the \
-                                          watchdog re-enables it";
+                            let hazard = "every captured key and hotkey pressed meanwhile \
+                                          waited this long for its callback (the event tap \
+                                          itself answers on its own thread)";
                             #[cfg(not(any(windows, target_os = "macos")))]
                             let hazard = "keys can be delivered without us while the pump \
                                           is this busy";
@@ -5537,8 +6094,9 @@ impl Manager {
                                 &format!(
                                     "one iteration took {pump_ms} ms (os events {events_ms} \
                                      = {act_n}x window-activate {act_ms} + focus-change \
-                                     {focus_ms} + gamepad {pad_ms} + everything else \
-                                     {other_ms}, which is mostly key and hotkey dispatch; \
+                                     {focus_ms} + gamepad {pad_ms} + subscribing to applications' \
+                                     notifications {subscribe_ms} + everything else {other_ms}, \
+                                     which is mostly key and hotkey dispatch; \
                                      timers {timers_ms}, image results {images_ms}, text \
                                      recognition results {ocr_ms} ({} callback(s)), snapshot results \
                                      {snapshots_ms}, outcomes of acting {acted_ms}, queued module events \
@@ -5555,7 +6113,7 @@ impl Manager {
                         // changing plugin UI itself — dispatch it like an OS focus event.
                         // Its callbacks can stop a module too, settled in this same turn.
                         if shared.recheck_requested.replace(false) {
-                            dispatcher.on_focus_change();
+                            dispatcher.recheck_round();
                             shared.settle_stops();
                         }
                         shared.log_housekeeping();
@@ -5602,8 +6160,9 @@ impl Manager {
                             }
                         }
                         // The pages a `show` asked for, built last and outside Luau: WebView2's
-                        // start pumps window messages while it runs, and this tick's
-                        // re-entrancy guard keeps the nested ticks from running modules.
+                        // start pumps window messages while it runs, and the tick's timer is
+                        // stopped meanwhile (gui.rs, `without_ticks`), so no tick runs modules
+                        // inside it.
                         webview_lua::build_pending(&shared);
                     },
                     move || errors_shared.drain_errors(),
@@ -5813,6 +6372,7 @@ fn run_set(sources: module_set::Sources) -> Result<()> {
     // Every folder under `modules/` that will not load, and why. The launcher read that list
     // before the log was open, so the reasons it met went nowhere.
     registry::log_unloadable();
+    registry::sweep_staging_at_start();
     settings::sweep_leftovers_at_start();
     match &instance {
         Some(p) => p.log_notes(),
@@ -6026,6 +6586,37 @@ fn quit_hotkey_shown() -> String {
 /// canonical spelling on this platform, like every module hotkey's.
 fn own_hotkey_shown(spec: &str) -> String {
     backend::normalize_spec_for(backend::KeyOs::CURRENT, spec).unwrap_or_else(|| spec.to_string())
+}
+
+/// The application's own keys on `os`, each with what it does: the reload key and the quit key.
+fn own_keys_for(os: backend::KeyOs) -> [(&'static str, &'static str); 2] {
+    match os {
+        backend::KeyOs::Macos => [(RELOAD_HOTKEY_MACOS, "reloads every module"), (QUIT_HOTKEY_MACOS, "quits the application")],
+        backend::KeyOs::Windows | backend::KeyOs::Linux => {
+            [(RELOAD_HOTKEY_WINDOWS, "reloads every module"), (QUIT_HOTKEY_WINDOWS, "quits the application")]
+        }
+    }
+}
+
+/// `host.hotkey.register`'s answer for `spec` when it is one of the application's own keys on
+/// `os`, by its combination in any spelling: `taken`, naming the application and what the key does.
+///
+/// Refused by the host itself, on every platform, rather than left to the system. Modules load
+/// before the application registers its keys (`run`), so a module's claim of one was made first:
+/// on Windows `RegisterHotKey` then refused the application its own key, and on a Mac what Carbon
+/// does with a second registration of a combination was never measured. Either way the key that
+/// reloads or quits from anywhere would be a module's, and the user's way out gone.
+fn own_key_refusal(os: backend::KeyOs, spec: &str) -> Option<HostError> {
+    let (vk, mask) = backend::key_spec(spec)?;
+    let (_, does) = own_keys_for(os).into_iter().find(|(own, _)| backend::key_spec(own) == Some((vk, mask)))?;
+    let shown = backend::describe_key_for(os, vk, mask, backend::KeyStyle::Short);
+    Some(HostError::with(
+        &errors::hotkey::APP_KEY,
+        format!(
+            "the hotkey '{spec}' ({shown}) is Automation Platform's own key, which {does}, and cannot be \
+             registered. Choose another combination"
+        ),
+    ))
 }
 
 /// What a stall's stop finds among the hotkey presses it drops (`Shared::answer_own_keys`).
@@ -6595,7 +7186,7 @@ impl HostEvents for Dispatcher<'_> {
         self.dispatch_initial();
         self.shared.settle_stops();
         if self.shared.recheck_requested.replace(false) {
-            self.on_focus_change();
+            self.recheck_round();
             self.shared.settle_stops();
         }
         self.shared.log_housekeeping();
@@ -6679,7 +7270,7 @@ impl HostEvents for Dispatcher<'_> {
         self.shared.dispatch_gamepad(events);
     }
 
-    fn on_hotkey(&mut self, id: i32, seq: u32) {
+    fn on_hotkey(&mut self, id: i32, press: backend::HotkeyPress) {
         // Somebody is waiting for what this dispatch does: a read or a timer it asks for goes
         // in the interactive lane (ocr/types.rs, `enter_priority`).
         let _prio = ocr::types::enter_priority(ocr::types::Priority::Interactive);
@@ -6712,21 +7303,9 @@ impl HostEvents for Dispatcher<'_> {
             self.shared.quit_by_key();
             return;
         }
-        let found = {
-            let map = self.shared.hotkeys.borrow();
-            map.get(&id)
-                .filter(|reg| self.enabled(reg.module_idx))
-                .map(|reg| (reg.module_idx, reg.lua.clone(), reg.binding, reg.spec.clone()))
-        };
-        if let Some((owner, lua, binding, spec)) = found {
-            // The window in front now, noted only for a module that is busy: if its registration
-            // is made again while the press waits, the new one takes it only when the module's
-            // scope is this window or everywhere (`hotkey_target`). The window the hook or the tap
-            // compares keys with (`key_front`), never `resolve_key_scope`: on a Mac that asks the
-            // frontmost application, on the tap's thread, and notes a pin nobody made.
-            let front = mailbox::busy(self.shared, owner).then(|| self.shared.backend.key_front());
-            mailbox::deliver(self.shared, owner, &lua, Event::Hotkey { id, owner, front, seq, binding, spec });
-        }
+        // Counted, and to the module's mailbox: `hotkey_arrive_in`, which the key-scope tests' holder
+        // runs too.
+        hotkey_arrive_in(self.shared, &self.shared.hotkeys, id, press);
     }
 
     fn on_key(&mut self, vk: u32, mods: u8, owner: u32, repeat: bool, pressed: backend::Pressed) {
@@ -6806,6 +7385,21 @@ impl HostEvents for Dispatcher<'_> {
     }
 
     fn on_focus_change(&mut self) {
+        self.focus_round(None);
+    }
+}
+
+impl Dispatcher<'_> {
+    /// The round a `host.window.recheck()` of this tick asked for, with the module's own click
+    /// the newest of them told of (`entered`), which goes to this round and to no other.
+    fn recheck_round(&mut self) {
+        let entered = self.shared.recheck_entered.take();
+        self.focus_round(entered);
+    }
+
+    /// A focus round: every enabled module's `onFocus` callbacks, through its mailbox, handed
+    /// `entered` where a recheck told of a module's own click.
+    fn focus_round(&mut self, entered: Option<Rc<Entered>>) {
         // Somebody is waiting for what this dispatch does: a read or a timer it asks for goes
         // in the interactive lane (ocr/types.rs, `enter_priority`).
         let _prio = ocr::types::enter_priority(ocr::types::Priority::Interactive);
@@ -6815,7 +7409,7 @@ impl HostEvents for Dispatcher<'_> {
             if !self.enabled(idx) || !window_has_triggers(&m.lua) {
                 continue;
             }
-            mailbox::deliver(self.shared, idx, &m.lua, Event::Focus);
+            mailbox::deliver(self.shared, idx, &m.lua, Event::Focus { entered: entered.clone() });
         }
         let mut c = self.shared.ev_counts.get();
         c.2 += started.elapsed().as_millis();
@@ -6833,6 +7427,44 @@ impl HostEvents for Dispatcher<'_> {
 pub(crate) fn hotkey_holds(regs: &HashMap<i32, HotkeyReg>, vk: u32, mask: u8) -> bool {
     [RELOAD_HOTKEY_SPEC, QUIT_HOTKEY_SPEC].iter().any(|spec| backend::key_spec(spec) == Some((vk, mask)))
         || regs.values().any(|r| r.live && r.binding == Some((vk, mask)))
+}
+
+/// A hotkey press as it arrives (`HostEvents::on_hotkey`), for the registration `id` in `regs`:
+/// counted (taps.rs) — a key went down, whatever becomes of it: an id no registration has now, a
+/// disabled module's — and handed to its module's mailbox while the module is on, with its count:
+/// at once, or, for a registration with `taps = "final"`, once its sequence is over. `None` when
+/// nothing was handed on. The host's `on_hotkey` and the key-scope tests' holder both run this.
+pub(crate) fn hotkey_arrive_in<H: captures::KeyHost + mailbox::MailHost>(
+    h: &H,
+    regs: &RefCell<HashMap<i32, HotkeyReg>>,
+    id: i32,
+    press: backend::HotkeyPress,
+) -> Option<taps::Handed> {
+    let found = regs.borrow().get(&id).map(|r| (r.module_idx, r.lua.clone(), r.binding, r.spec.clone(), r.taps));
+    let t = found.as_ref().map_or_else(taps::Taps::default, |f| f.4);
+    // By its combination, so a registration made again — an overlay at every focus move — counts
+    // on; by its id only for a spec only the system read.
+    let key = match found.as_ref().and_then(|f| f.2) {
+        Some((vk, mask)) => taps::Key::Combo(vk, mask),
+        None => taps::Key::Id(id),
+    };
+    let within = t.interval(|| h.key_backend().double_click_time());
+    let n = taps::count(h, key, press.at, press.taps_seq, press.own, false, within);
+    // The registration found before the count stands, though a sequence the count handed on may
+    // have run at once and released it: the press was made on this id, and `hotkey_target` decides
+    // again as it runs, as for any registration made again between a press and its delivery.
+    // Looked up again here, a released id would drop the press without a word.
+    let (owner, lua, binding, spec, _) = found.filter(|f| h.key_module_enabled(f.0))?;
+    let fin = t.mode == taps::Mode::Final;
+    // The window in front now, noted for a module that is busy — and for a sequence kept for its
+    // end, whose module may be busy by then: if its registration is made again while the press
+    // waits, the new one takes it only when the module's scope is this window or everywhere
+    // (`hotkey_target`). The window the hook or the tap compares keys with (`key_front`), never
+    // `resolve_key_scope`: on a Mac that asks the frontmost application, on the tap's thread, and
+    // notes a pin nobody made.
+    let front = (fin || mailbox::busy(h, owner)).then(|| h.key_backend().key_front());
+    let ev = Event::Hotkey { id, owner, front, seq: press.seq, binding, spec, press: taps::Press { count: n, ended: fin } };
+    Some(taps::hand_on(h, key, owner, &lua, ev, t.mode, false, press.at + within))
 }
 
 /// The hotkey registration a press of hotkey `id`, for module `owner`, goes to as it runs: `id`
@@ -6880,7 +7512,10 @@ fn hotkey_target(
 /// the next module that captures the combination in the window in front when it arrived, as that
 /// module's key, or else to the program in front — while that window still is, and no key-down has
 /// reached the program since it came in (`seq`). The host's own `open` and the key-scope tests'
-/// holder both run this, so the tests run the host's rule and not a copy of it.
+/// holder both run this, so the tests run the host's rule and not a copy of it. The callback is
+/// handed the press's count (`press`, taps.rs). A sequence a `"final"` registration heard once it was
+/// over (`press.ended`) stands for all of its presses: one whose registration went is dropped and
+/// said, never passed on as one key.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_hotkey_in<H: captures::KeyHost + mailbox::MailHost>(
     h: &H,
@@ -6891,6 +7526,7 @@ pub(crate) fn open_hotkey_in<H: captures::KeyHost + mailbox::MailHost>(
     seq: u32,
     binding: Option<(u32, u8)>,
     spec: &str,
+    press: taps::Press,
 ) -> Opened {
     let target = hotkey_target(
         &regs.borrow(),
@@ -6918,9 +7554,15 @@ pub(crate) fn open_hotkey_in<H: captures::KeyHost + mailbox::MailHost>(
         // when it arrived, or to the program in front while that window still is
         // (`captures::pass_on_released`). No physical key: the system matched the press. Not a
         // repeat, and no module let go of it before this one.
+        captures::Target::Gone(gone) if press.ended => {
+            if gone != captures::Gone::Disabled && h.captures().say_dropped(owner, Instant::now()) {
+                logging::line("keys", &captures::final_dropped_line(&h.key_module_id(owner), spec, press.count, gone));
+            }
+            return Opened::Gone;
+        }
         captures::Target::Gone(captures::Gone::Released) if queued => {
-            let pressed = backend::Pressed { front: front.unwrap_or(0), seq, phys: None, queued: None };
-            captures::pass_on_released(h, owner, spec, binding, (false, pressed), Vec::new());
+            let pressed = backend::Pressed { front: front.unwrap_or(0), seq, ..backend::Pressed::default() };
+            captures::pass_on_released(h, owner, spec, binding, (false, pressed, press), Vec::new());
             return Opened::Gone;
         }
         captures::Target::Gone(gone) => {
@@ -6935,17 +7577,30 @@ pub(crate) fn open_hotkey_in<H: captures::KeyHost + mailbox::MailHost>(
             return Opened::Gone;
         }
     };
-    let f = regs.borrow().get(&id).and_then(|r| r.lua.registry_value::<Function>(&r.cb).ok());
+    let f = regs.borrow().get(&id).and_then(|r| r.lua.registry_value::<Function>(&r.cb).ok().map(|f| (f, r.lua.clone())));
     match f {
-        Some(f) => Opened::Run { f, args: mlua::MultiValue::new(), ctx: task::Ctx::new("hotkey", owner) },
+        Some((f, lua)) => {
+            let args = taps::table(&lua, press).map_or_else(|_| mlua::MultiValue::new(), |p| mlua::MultiValue::from_vec(vec![mlua::Value::Table(p)]));
+            Opened::Run { f, args, ctx: task::Ctx::new("hotkey", owner) }
+        }
         None => Opened::Gone,
     }
 }
 
 impl Shared {
     /// A hotkey as it runs (`Event::Hotkey`), by [`open_hotkey_in`].
-    fn open_hotkey(&self, id: i32, owner: usize, front: Option<isize>, seq: u32, binding: Option<(u32, u8)>, spec: &str) -> Opened {
-        open_hotkey_in(self, &self.hotkeys, id, owner, front, seq, binding, spec)
+    #[allow(clippy::too_many_arguments)]
+    fn open_hotkey(
+        &self,
+        id: i32,
+        owner: usize,
+        front: Option<isize>,
+        seq: u32,
+        binding: Option<(u32, u8)>,
+        spec: &str,
+        press: taps::Press,
+    ) -> Opened {
+        open_hotkey_in(self, &self.hotkeys, id, owner, front, seq, binding, spec, press)
     }
 
     /// The tick's phase for the events that waited in busy modules' mailboxes
@@ -6988,9 +7643,11 @@ impl mailbox::MailHost for Shared {
 
     fn open(&self, idx: usize, lua: &Lua, ev: Event) -> Opened {
         match ev {
-            Event::Hotkey { id, owner, front, seq, binding, spec } => self.open_hotkey(id, owner, front, seq, binding, &spec),
-            Event::Key { owner, token, vk, mods, repeat, pressed, let_go } => {
-                captures::open_key(self, owner, token, vk, mods, repeat, pressed, let_go)
+            Event::Hotkey { id, owner, front, seq, binding, spec, press } => {
+                self.open_hotkey(id, owner, front, seq, binding, &spec, press)
+            }
+            Event::Key { owner, token, vk, mods, repeat, pressed, let_go, press } => {
+                captures::open_key(self, owner, token, vk, mods, repeat, pressed, let_go, press)
             }
             Event::Pad { token, event, delivery, .. } => self.open_pad(token, &event, &delivery),
             Event::Activate { win, upto } => self.window_opened(idx, "window trigger", activate_call(lua, &win, Some(upto))),
@@ -6998,7 +7655,7 @@ impl mailbox::MailHost for Shared {
                 let call = capture_source::prewarm_hook(lua).and_then(|before| initial_call(lua, win.as_deref(), reprime, before));
                 self.window_opened(idx, "window trigger", call)
             }
-            Event::Focus => self.window_opened(idx, "focus change", focus_call(lua)),
+            Event::Focus { entered } => self.window_opened(idx, "focus change", focus_call(lua, entered.as_deref())),
             Event::After { token } => match self.timers.take_queued(token) {
                 Some(f) => Opened::Run { f, args: mlua::MultiValue::new(), ctx: task::Ctx::new("timer", idx) },
                 None => Opened::Gone,
@@ -7040,9 +7697,10 @@ impl mailbox::MailHost for Shared {
 /// Which `host.<key>` a manifest's capability name unlocks.
 ///
 /// Everything not in here is free: `os`, `require`, `tryRequire`, `include`, `epoch`, `now`,
-/// `inputEpoch`, `match`, `json`. A clock, a counter, a platform name, a way to reach a declared
-/// dependency and a parser of strings the module already holds are not worth asking permission
-/// for, and gating them would mean every manifest names them, which is the same as naming none.
+/// `inputEpoch`, `match`, `json`, `errors`. A clock, a counter, a platform name, a way to reach a
+/// declared dependency, a parser of strings the module already holds and the codes every answer
+/// is compared with are not worth asking permission for, and gating them would mean every
+/// manifest names them, which is the same as naming none.
 ///
 /// `config` is the second name of the settings table, so it answers to the same capability
 /// rather than to one of its own — nothing declares `"config"` and nothing should have to.
@@ -7157,6 +7815,40 @@ fn hands_over_its_host(exported: &Table, host_dep: &Table) -> bool {
         .any(|(_, v)| matches!(v, mlua::Value::Table(t) if &t == host_dep))
 }
 
+/// The named-registry key of the ids a VM's code declares as dependencies: what its module and
+/// each code dependency evaluated into it name under `dependencies` or `optional_dependencies`
+/// (`populate_vm`). Out of reach of Luau code, as `__module_exports` is.
+const DECLARED_DEPS: &str = "__module_declared";
+
+/// What `host.require` (`must`) and `host.tryRequire` answer for `id` in `lua`'s VM: the code
+/// module evaluated into it, its functions intact; else the data export of a module this VM's code
+/// declares; else a raise, or `nil`.
+///
+/// The data path reads the declaration as the code path does. A code module is in
+/// `__module_exports` only when something in the VM declares it, but a data export used to come
+/// back for any module that had loaded, declared or not — so a module that leaned on one it never
+/// named worked until the other was uninstalled, and nothing said why it stopped. Undeclared, the
+/// id raises in `require`, naming the fix, and is `nil` to `tryRequire`, as an undeclared code
+/// module always was.
+fn required(lua: &Lua, exports: &HashMap<String, serde_json::Value>, id: &str, must: bool) -> mlua::Result<mlua::Value> {
+    if let Ok(reg) = lua.named_registry_value::<Table>("__module_exports") {
+        let m: mlua::Value = reg.get(id)?;
+        if !m.is_nil() {
+            return Ok(m);
+        }
+    }
+    let declared = lua.named_registry_value::<Table>(DECLARED_DEPS).is_ok_and(|t| t.get::<bool>(id).unwrap_or(false));
+    match exports.get(id) {
+        Some(v) if declared => lua.to_value(v),
+        _ if !must => Ok(mlua::Value::Nil),
+        _ if !declared => Err(mlua::Error::external(format!(
+            "required module '{id}' is not a declared dependency: list it under dependencies (or \
+             optional_dependencies) in the module.toml of the module that requires it"
+        ))),
+        _ => Err(mlua::Error::external(format!("required module '{id}' is not loaded or exports nothing"))),
+    }
+}
+
 /// A view over `full` that refuses the gated namespaces `caps` does not name.
 ///
 /// A VIEW rather than a trimmed table, because `full` is also what a code dependency's
@@ -7223,10 +7915,23 @@ fn install_key_captures<H: captures::KeyHost>(lua: &Lua, keys: &Table, idx: usiz
     let sh = h.clone();
     keys.set(
         "capture",
-        lua.create_function(move |lua, (spec, cb): (String, Function)| {
+        lua.create_function(move |lua, (spec, cb, opts): (String, Function, Option<Table>)| {
             host_call!("host.keys.capture");
             // The parser's own error, which names the part it could not read.
             let (vk, mask) = backend::parse_key_spec(&spec).map_err(mlua::Error::external)?;
+            // The quick repeats' `taps` and `within` (taps.rs), and `menu`, whether a menu flag lets
+            // the key through (captures.rs); a bad option raises, before the hook is asked for.
+            taps::only_options(opts.as_ref(), "host.keys.capture", &["menu", "taps", "within"])?;
+            let taps = taps::read_opts(opts.as_ref(), "host.keys.capture")?;
+            let menu_taken = captures::read_menu(opts.as_ref(), "host.keys.capture")?;
+            // The hook or the tap first: without it no key is captured, so nothing is recorded and
+            // the module is answered `nil, err` — `denied` on a Mac that has not granted
+            // Accessibility, `failed` otherwise (D30 of the typed-errors plan). It used to raise
+            // after the capture was recorded, and the token went with the raise. The next capture
+            // tries again.
+            if let Err(e) = sh.key_backend().watch_keys() {
+                return errors_lua::with_error(lua, mlua::Value::Nil, &e);
+            }
             // No cross-module conflict surfacing here: captured keys are routinely
             // shared by window-scoped overlays (each active only while its own
             // window is focused), so a duplicate is usually legitimate, not a clash.
@@ -7239,10 +7944,9 @@ fn install_key_captures<H: captures::KeyHost>(lua: &Lua, keys: &Table, idx: usiz
             // unique token, returned to the caller so `release` can target THIS exact
             // registration and not another overlay's re-capture of the same key.
             let key = lua.create_registry_value(cb)?;
-            let token = sh.captures().capture(idx, vk, mask, lua.clone(), key);
+            let token = sh.captures().capture(idx, vk, mask, lua.clone(), key, taps, menu_taken);
             sh.refresh_captured();
-            sh.key_backend().watch_keys().map_err(mlua::Error::external)?;
-            Ok(token)
+            one_value(mlua::Value::Integer(token))
         })?,
     )?;
     let sh = h.clone();
@@ -7252,9 +7956,14 @@ fn install_key_captures<H: captures::KeyHost>(lua: &Lua, keys: &Table, idx: usiz
         // the token, not (vk, mask, module_idx), means one overlay deactivating cannot
         // drop a key another overlay in the same module has since re-captured. An
         // unknown/stale token (already superseded by a later capture) is a harmless
-        // no-op.
+        // no-op. A token of a capture another module holds raises, as a mistake in the call:
+        // tokens are small numbers, and one module must not drop another's key by guessing one
+        // (`host.gamepad.off` keeps its listeners the same way, answering `false`).
         lua.create_function(move |_, token: i64| {
             host_call!("host.keys.release");
+            if let Some(other) = sh.captures().owner_of(token).filter(|&o| o != idx) {
+                return Err(mlua::Error::external(foreign_capture(token, &sh.key_module_id(other))));
+            }
             if sh.captures().release(token) {
                 sh.refresh_captured();
             }
@@ -7324,9 +8033,17 @@ fn install_key_captures<H: captures::KeyHost>(lua: &Lua, keys: &Table, idx: usiz
     Ok(())
 }
 
+/// What `host.keys.release` raises for the token of a capture module `owner` holds.
+fn foreign_capture(token: i64, owner: &str) -> String {
+    format!("host.keys.release: token {token} is a capture of module '{owner}'; a module releases only its own captures")
+}
+
 impl captures::KeyHost for Shared {
     fn captures(&self) -> &captures::Captures {
         &self.captures
+    }
+    fn taps(&self) -> &taps::Counter {
+        &self.taps
     }
     fn key_backend(&self) -> &dyn Backend {
         &*self.backend
@@ -7351,13 +8068,16 @@ impl captures::KeyHost for Shared {
 fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table> {
     let host = lua.create_table()?;
 
-    // host.log.info(msg)
+    // host.errors: the codes an error value carries, and `new` (errors_lua.rs). Ungated.
+    errors_lua::install(lua, &host)?;
+
+    // host.log.info(msg) — a string, a number, or an error value, which logs its message.
     let log = lua.create_table()?;
     log.set(
         "info",
-        lua.create_function(|_, msg: String| {
+        lua.create_function(|_, msg: errors_lua::Text| {
             host_call!("host.log.info");
-            logging::line("module", &msg);
+            logging::line("module", &msg.0);
             Ok(())
         })?,
     )?;
@@ -7393,25 +8113,14 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     // is evaluated *inside this VM* (top-down loading), so this returns its module
     // object with functions intact (looked up in the per-VM `__module_exports`
     // registry). Otherwise it falls back to the legacy cross-VM path: the
-    // dependency's serialized data export (functions can't cross VMs that way).
+    // dependency's serialized data export (functions can't cross VMs that way) — for an id
+    // this VM's code declares only, as the code path has only what was declared (`required`).
     let sh = shared.clone();
     host.set(
         "require",
         lua.create_function(move |lua, id: String| -> mlua::Result<mlua::Value> {
             host_call!("host.require");
-            if let Ok(reg) = lua.named_registry_value::<mlua::Table>("__module_exports") {
-                let m: mlua::Value = reg.get(id.as_str())?;
-                if !m.is_nil() {
-                    return Ok(m);
-                }
-            }
-            let exports = sh.exports.borrow();
-            match exports.get(&id) {
-                Some(v) => lua.to_value(v),
-                None => Err(mlua::Error::external(format!(
-                    "required module '{id}' is not loaded or exports nothing"
-                ))),
-            }
+            required(lua, &sh.exports.borrow(), &id, true)
         })?,
     )?;
 
@@ -7423,17 +8132,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "tryRequire",
         lua.create_function(move |lua, id: String| -> mlua::Result<mlua::Value> {
             host_call!("host.tryRequire");
-            if let Ok(reg) = lua.named_registry_value::<mlua::Table>("__module_exports") {
-                let m: mlua::Value = reg.get(id.as_str())?;
-                if !m.is_nil() {
-                    return Ok(m);
-                }
-            }
-            let exports = sh.exports.borrow();
-            match exports.get(&id) {
-                Some(v) => lua.to_value(v),
-                None => Ok(mlua::Value::Nil),
-            }
+            required(lua, &sh.exports.borrow(), &id, false)
         })?,
     )?;
 
@@ -7446,13 +8145,15 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     // Kontakt → Komplete Kontrol). Neither needs contract discovery.)
 
     // host.speech.output(text, { interrupt = true })  (do not echo to console:
-    // a screen reader would read the terminal and double the speech)
+    // a screen reader would read the terminal and double the speech). An error value speaks its
+    // message.
     let speech = lua.create_table()?;
     let sh = shared.clone();
     speech.set(
         "output",
-        lua.create_function(move |_, (text, opts): (String, Option<Table>)| {
+        lua.create_function(move |_, (text, opts): (errors_lua::Text, Option<Table>)| {
             host_call!("host.speech.output");
+            let text = text.0;
             // A missing `interrupt` — no table, `{}`, `{ interrupt = nil }` — interrupts, as the
             // page promises. It used to be `get::<bool>(…).unwrap_or(true)`, and mlua reads nil
             // as `false`, so the default only applied when `opts` itself was left out: `{}`
@@ -7488,10 +8189,10 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         })?,
     )?;
 
-    // host.speech.use(id | nil) -> boolean ; host.speech.engine() -> id | nil
+    // host.speech.use(id | nil) -> true | false, err ; host.speech.engine() -> id | nil
     //
-    // A module chooses what speaks for IT. Refused when the engine is not there, because
-    // accepting and quietly speaking somewhere else would be a promise not kept. Choosing
+    // A module chooses what speaks for IT. Refused when the engine is not there, with why,
+    // because accepting and quietly speaking somewhere else would be a promise not kept. Choosing
     // costs the engine's opening time on its own thread — 2.0 s for SAPI, 3.5 s for OneCore —
     // which the lines queue behind rather than being lost to.
     // Registered wherever `Speech` can honour them, which since 2026-09-04 is macOS as well.
@@ -7503,9 +8204,9 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         let sh = shared.clone();
         speech.set(
             "use",
-            lua.create_function(move |_, id: Option<String>| {
+            lua.create_function(move |lua, id: Option<String>| {
                 host_call!("host.speech.use");
-                Ok(sh.speech.use_engine(idx, id.as_deref()))
+                errors_lua::done(lua, &sh.speech.use_engine(idx, id.as_deref()))
             })?,
         )?;
         let sh = shared.clone();
@@ -7524,8 +8225,9 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "register",
         lua.create_function(move |lua, (spec, cb, opts): (String, Function, Option<Table>)| {
             host_call!("host.hotkey.register");
-            // `{ foreground = true }`, experimental: see `hotkey_foreground`.
-            let foreground = hotkey_foreground(opts.as_ref())?;
+            // `{ foreground = true }`, experimental, and the quick repeats' `taps` and `within`: see
+            // `hotkey_opts`. A bad option raises before anything is claimed.
+            let (foreground, taps) = hotkey_opts(opts.as_ref())?;
             // What the operating system can never hold is refused here and now, loudly, rather
             // than recorded as a claim: a tap, a key the platform has no code for, and a
             // combination the system keeps for itself. Command+Q on a Mac would REGISTER, and
@@ -7543,8 +8245,20 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             // the Mac's own words there (`dialog_key_words_for`). An unparseable spec keeps the
             // author's spelling for the OS to refuse. Both in `hotkey_claim_for`, where the
             // refusal comes first.
-            let (binding, spec) = backend::hotkey_claim_for(backend::KeyOs::CURRENT, &spec)
-                .map_err(mlua::Error::external)?;
+            //
+            // A tap raises: a mistake in the call on every platform. A key this platform keeps or
+            // has no key code for is answered `nil, err` (D31 of the typed-errors plan): the same
+            // spec is fine on the other platform, so it is the platform that decides.
+            //
+            // The application's own reload and quit keys are answered `nil, err` (`taken`) the same
+            // way, before anything is recorded: no module may hold them (`own_key_refusal`).
+            if let Some(e) = own_key_refusal(backend::KeyOs::CURRENT, &spec) {
+                return errors_lua::with_error(lua, mlua::Value::Nil, &e);
+            }
+            let (binding, spec) = match backend::hotkey_claim_for(backend::KeyOs::CURRENT, &spec) {
+                Ok(claim) => claim,
+                Err(refusal) => return hotkey_refused(lua, refusal),
+            };
             let id = sh.alloc_id();
             // Only an ENABLED module actually claims the OS combo and can clash. A
             // disabled (persisted-off) module just records its binding here so a
@@ -7562,8 +8276,8 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
                 } else {
                     sh.backend.register_hotkey(id, &spec)
                 };
-                if let Err(e) = claimed {
-                    return Err(mlua::Error::external(e));
+                if let Err(refusal) = claimed {
+                    return hotkey_refused(lua, refusal);
                 }
             }
 
@@ -7584,12 +8298,23 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
                     // Set by the refresh below; for an unparseable spec, by the OS call above.
                     live: binding.is_none(),
                     foreground,
+                    taps,
                 },
             );
             // Which also reports the clash, so a module that lost the contest is told once
             // here rather than in two places that could disagree.
-            sh.refresh_hotkeys();
-            Ok(id)
+            let refused = sh.refresh_hotkeys();
+            // The claim stands and is tried again at every later refresh, as it always was; the
+            // module is told beside its id when it is not held now (D32 of the typed-errors plan).
+            // Nothing on a platform without hotkeys could ever hold it, so there it is not kept.
+            match sh.hotkey_not_held(id, &refused) {
+                None => one_value(mlua::Value::Integer(id as i64)),
+                Some(e) if e.reason() == &errors::hotkey::STUB => {
+                    sh.hotkeys.borrow_mut().remove(&id);
+                    errors_lua::with_error(lua, mlua::Value::Nil, &e)
+                }
+                Some(e) => errors_lua::with_error(lua, mlua::Value::Integer(id as i64), &e),
+            }
         })?,
     )?;
     let sh = shared.clone();
@@ -7753,7 +8478,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     // (find/findAll/onTrigger via prelude)
     let win = lua.create_table()?;
 
-    // host.window.focus(id) -> boolean
+    // host.window.focus(id) -> true | false, err
     //
     // Brings a window to the front. It exists because of a gap a tester named: on Windows a
     // screen-reader user returns to a plugin's window with OSARA's F6, and macOS offers no
@@ -7761,9 +8486,10 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     // DAW can be genuinely hard to get back to. Nothing here could offer one either, because
     // nothing here could focus a window.
     //
-    // Returns whether the system accepted it, and a module must believe that answer: both
-    // platforms can decline, and a module that announces "back in the plugin" when the focus
-    // did not move has told somebody who cannot check that they are somewhere they are not.
+    // Returns whether the system accepted it, and why not when it did not, and a module must
+    // believe that answer: both platforms can decline, and a module that announces "back in the
+    // plugin" when the focus did not move has told somebody who cannot check that they are
+    // somewhere they are not.
     let sh = shared.clone();
     win.set(
         "focus",
@@ -7773,6 +8499,14 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             // front (said once in the log).
             sh.note_acting(lua, "host.window.focus");
             let accepted = sh.backend.focus_window(id);
+            // A decline says what was in front and which input came last, as a page's declined
+            // `show` does (webview_lua.rs): Windows lets a program take the front when it took the
+            // last input. Asked as soon as the answer is in, for the system's refusal alone.
+            if accepted.as_ref().is_err_and(|e| e.reason() == &errors::common::DECLINED) {
+                let module = sh.ids.borrow().get(idx).cloned().unwrap_or_default();
+                let said = webview_lua::window_focus_declined(id, sh.backend.foreground_window(), sh.backend.input_times());
+                logging::line("window", &format!("[{module}] {said}"));
+            }
             // A focus change is a fresh observation of the world, so the cache that served
             // the last one is turned over — the same way a click does it. Without this, a
             // module asking `focusChain()` right after this call, to find out whether the
@@ -7780,7 +8514,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             // reads share the epoch the hotkey dispatch began, and the answer is the one
             // thing the caller is asking for.
             sh.bump_epoch();
-            Ok(accepted)
+            errors_lua::done(lua, &accepted)
         })?,
     )?;
 
@@ -7863,25 +8597,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "active",
         lua.create_function(move |lua, ()| {
             host_call!("host.window.active");
-            let cached = {
-                let mut obs = sh.observations();
-                obs.asked += 1;
-                match obs.active.clone() {
-                    Some(w) => {
-                        obs.served += 1;
-                        w
-                    }
-                    None => {
-                        drop(obs);
-                        let t = Instant::now();
-                        let w = sh.backend.active_window();
-                        slow_observation("window.active", "", t);
-                        sh.observations().active = Some(w.clone());
-                        w
-                    }
-                }
-            };
-            match cached {
+            match sh.epoch_active() {
                 Some(w) => Ok(Some(win_to_table(lua, &w)?)),
                 None => Ok(None),
             }
@@ -7893,7 +8609,8 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     let sh = shared.clone();
     win.set("foreground", foreground_fn(lua, move || sh.backend.foreground_window())?)?;
     // host.window.controls(win?) — child controls (class + geometry) of a window
-    // (the active one if omitted), for detecting embedded plugins.
+    // (the active one if omitted, the epoch's, as `active()` answers it), for detecting embedded
+    // plugins.
     let sh = shared.clone();
     win.set(
         "controls",
@@ -7901,7 +8618,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             host_call!("host.window.controls");
             let hwnd: isize = match win_arg {
                 Some(t) => t.get("id")?,
-                None => match sh.backend.active_window() {
+                None => match sh.epoch_active() {
                     Some(w) => w.hwnd,
                     None => return Ok(lua.create_table()?),
                 },
@@ -7997,17 +8714,24 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             Ok(t)
         })?,
     )?;
-    // host.window.recheck() — request a cross-VM overlay re-check on the next tick
+    // host.window.recheck(opts?) — request a cross-VM overlay re-check on the next tick
     // (same effect as an OS focus event). For use after an overlay action that changes
     // the plugin's detectable UI WITHOUT a focus event — e.g. Komplete Kontrol
     // auto-closing its browser reveals the nested Kontakt, which nothing else would
     // notice until the library landmark poll (~500 ms). Coalesced: any number of calls
-    // in one tick cost a single re-check.
+    // in one tick cost a single re-check. `opts.entered = { window, x, y }` tells that round's
+    // `onFocus` callbacks of the caller's own click at x,y into that window — daw-hosts' focus
+    // key, after which Logic reports no focus at all (see `Entered`).
     let sh = shared.clone();
     win.set(
         "recheck",
-        lua.create_function(move |_, ()| {
+        lua.create_function(move |_, opts: mlua::Value| {
             host_call!("host.window.recheck");
+            if let Some(e) = recheck_entered(&opts)? {
+                let module = sh.ids.borrow().get(idx).cloned().unwrap_or_default();
+                let at = clock_origin().elapsed().as_millis() as i64;
+                *sh.recheck_entered.borrow_mut() = Some(Rc::new(Entered { window: e.0, x: e.1, y: e.2, module, at }));
+            }
             sh.recheck_requested.set(true);
             Ok(())
         })?,
@@ -8053,6 +8777,20 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             t.set("w", w)?;
             t.set("h", h)?;
             Ok(t)
+        })?,
+    )?;
+    // host.screen.scaling(x, y) | host.screen.scaling(win) -> { scale, system } | nil, err — the
+    // display scaling of the monitor that holds a point, or of the one a window is on: on Windows
+    // that monitor's effective DPI and the system DPI, each over 96; 1 and 1 on a Mac, whose
+    // coordinates are points (the maintainer's D5 of 2026-10-31, for TODO.md's item on a misread
+    // zoom caption: a factor learned from what a program draws is its own only where the display
+    // scaling is known). Local calls, on the event loop (`screen_scaling`).
+    let sh = shared.clone();
+    screen.set(
+        "scaling",
+        lua.create_function(move |lua, args: mlua::MultiValue| {
+            host_call!("host.screen.scaling");
+            screen_scaling(lua, &*sh.backend, args)
         })?,
     )?;
     // host.screen.profile{ region = {x1,y1,x2,y2}, axes = "both"|"columns"|"rows" }
@@ -8134,11 +8872,15 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "languages",
         lua.create_function(move |lua, ()| { host_call!("host.ocr.languages"); ocr::lua::languages_value(&*sh, lua) })?,
     )?;
-    // host.ocr.resolveLanguage(tag | { tag } | nil) -> string? — what `lang` would read with.
+    // host.ocr.resolveLanguage(tag | { tag } | nil) -> string | nil, err — what `lang` would read
+    // with, or why nothing would.
     let sh = shared.clone();
     ocr.set(
         "resolveLanguage",
-        lua.create_function(move |_, v: mlua::Value| { host_call!("host.ocr.resolveLanguage"); ocr::lua::resolve_value(&*sh, &v) })?,
+        lua.create_function(move |lua, v: mlua::Value| {
+            host_call!("host.ocr.resolveLanguage");
+            ocr::lua::resolve_value(&*sh, lua, &v)
+        })?,
     )?;
 
     // host.ocr.pending(key) -> boolean — whether a read of this module with `key` is still waiting
@@ -8186,6 +8928,8 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             Ok(t)
         })?,
     )?;
+    // host.input.move(x, y) -> true | false, err — and so do mouseDown, mouseUp, drag, scroll and
+    // text: what the system did not take or make is answered (backend `mouse_move`).
     let sh = shared.clone();
     input.set(
         "move",
@@ -8194,16 +8938,17 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             // At once: a picture of this module's still out may show it (said once in the log).
             sh.note_acting(lua, "host.input.move");
             sh.bump_input_epoch();
-            sh.backend.mouse_move(x, y);
-            Ok(())
+            acting::outcome_values(lua, sh.backend.mouse_move(x, y))
         })?,
     )?;
-    // host.input.click(x, y, opts?, cb?) -> true | false, why. Three ways, the module's choice per
+    // host.input.click(x, y, opts?, cb?) -> true | false, err. Three ways, the module's choice per
     // call (acting.rs, `click_opts`): through Windows' input, as ever (the default); posted to the
     // window as messages; or through the input with the window's top-level window holding the
     // no-activate style, which a thread of the host's gives it (backend/click_win.rs). With a
-    // `window`, a click is made only where that window is drawn. The callback hears the outcome
-    // on a later tick, whichever way it went.
+    // `window`, a click is made only where that window is drawn. And `clicks = 2`, a double-click
+    // through the input, made as one gesture on the host's input-gesture thread
+    // (backend/double_click.rs). The callback hears the outcome on a later tick, whichever way it
+    // went — a double-click's once both clicks are out, or the second was not sent.
     let sh = shared.clone();
     input.set(
         "click",
@@ -8213,8 +8958,41 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             let cb = acting::callback("host.input.click", cb)?;
             let button = c.button;
             let answer = cb.map(|cb| acting::Answer { idx, lua: lua.clone(), cb, what: "input.click" });
+            if c.clicks == 2 {
+                // The window's check first, as for any click through the input; then what only the
+                // event loop can read, and the gesture handed to its thread, which makes it after
+                // the call returns — its waits there, where no turn of the event loop stretches
+                // them. The outcome decides what the module holds once it is known, as a
+                // no-activate click's does (`fire_acted`).
+                let ready = c.window.map_or(Ok(()), |w| sh.backend.click_check(w, x, y)).and_then(|()| {
+                    // What the platform writes of the click before it goes (a Mac: the window at the
+                    // point), once the window's check let it.
+                    sh.backend.note_click(x, y, c.window);
+                    sh.backend.mouse_double_click(x, y, button, sh.backend.double_click_time())
+                });
+                match ready {
+                    Ok(job) => {
+                        // At once: a picture of this module's still out may show it (said once in
+                        // the log).
+                        sh.note_acting(lua, "host.input.click");
+                        sh.bump_input_epoch();
+                        let release = acting::Release { idx, button, presses: sh.presses_of(idx) };
+                        sh.acting.run_releasing(acting::Lane::Gesture, job, answer, release);
+                        return acting::outcome_values(lua, Ok(()));
+                    }
+                    Err(why) => {
+                        if let Some(w) = c.window {
+                            logging::line("input", &format!("double-click at {x},{y} for window {w} refused: {why}"));
+                        }
+                        if let Some(answer) = answer {
+                            sh.acting.answer_now(answer, Err(why.clone()));
+                        }
+                        return acting::outcome_values(lua, Err(why));
+                    }
+                }
+            }
             // The way's own checks first: a click refused is no input, and nothing is noted.
-            let ready: Result<Option<backend::ActJob>, String> = match (c.via, c.window) {
+            let ready: Result<Option<backend::ActJob>, errors::HostError> = match (c.via, c.window) {
                 (acting::Via::NoActivate, Some(w)) => sh.backend.mouse_click_noactivate(w, x, y, button, idx).map(Some),
                 (acting::Via::Input, Some(w)) => sh.backend.click_check(w, x, y).map(|()| None),
                 // A posted click checks its window as it posts — or answers that the platform has no
@@ -8228,10 +9006,11 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
                     // At once: a picture of this module's still out may show it (said once in the log).
                     sh.note_acting(lua, "host.input.click");
                     sh.bump_input_epoch();
-                    sh.let_go_button(idx, button);
                     // Made on the thread, after the call returns; the outcome goes to the callback
-                    // from there.
-                    sh.acting.run(acting::Lane::Style, job, answer);
+                    // from there, and decides what the module holds once it is known: a held button
+                    // stays held until then (`fire_acted`).
+                    let release = acting::Release { idx, button, presses: sh.presses_of(idx) };
+                    sh.acting.run_releasing(acting::Lane::Style, job, answer, release);
                     return acting::outcome_values(lua, Ok(()));
                 }
                 Ok(None) => match (c.via, c.window) {
@@ -8249,10 +9028,26 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
                         // the log).
                         sh.note_acting(lua, "host.input.click");
                         sh.bump_input_epoch();
-                        sh.backend.mouse_click(x, y, button);
-                        // Its own release lets go of a button held down before it.
-                        sh.let_go_button(idx, button);
-                        Ok(())
+                        // What the platform writes of the click before it goes (a Mac: the window at
+                        // the point and whether it is the one the click is for).
+                        sh.backend.note_click(x, y, c.window);
+                        // A click Windows would take for a double-click's second press — inside the
+                        // double-click time and rectangle of the host's last press of the button — is
+                        // made on the input-gesture thread once that time has passed, and so is one
+                        // asked for while such a click is still on its way, behind it
+                        // (backend/held_click.rs; the maintainer's D4 of 2026-10-31). Answered at once;
+                        // the outcome decides what the module holds once it is known, and goes to the
+                        // callback, as a double-click's does.
+                        if let Some(job) = sh.backend.held_click(x, y, button) {
+                            let release = acting::Release { idx, button, presses: sh.presses_of(idx) };
+                            sh.acting.run_releasing(acting::Lane::Gesture, job, answer, release);
+                            return acting::outcome_values(lua, Ok(()));
+                        }
+                        let made = sh.backend.mouse_click(x, y, button);
+                        // Its own release lets go of a button held down before it; one not made
+                        // leaves it as it was, and a press left down is held (`after_release`).
+                        sh.after_release(idx, button, &made, None);
+                        made
                     }
                 },
             };
@@ -8268,6 +9063,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             acting::outcome_values(lua, result)
         })?,
     )?;
+    // host.input.post(hwnd, key) -> true | false, err — a key name that is not one raises.
     let sh = shared.clone();
     input.set(
         "post",
@@ -8275,9 +9071,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             host_call!("host.input.post");
             // At once: a picture of this module's still out may show it (said once in the log).
             sh.note_acting(lua, "host.input.post");
-            sh.backend
-                .key_post(hwnd as isize, &key)
-                .map_err(mlua::Error::external)
+            key_answer(lua, sh.backend.key_post(hwnd as isize, &key))
         })?,
     )?;
     let sh = shared.clone();
@@ -8289,11 +9083,13 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             sh.note_acting(lua, "host.input.mouseDown");
             sh.bump_input_epoch();
             let button = button_from(opts.as_ref());
-            sh.backend.mouse_down(x, y, button);
+            let pressed = sh.backend.mouse_down(x, y, button);
             // Held until its mouseUp — or until the module stops running, when the host lets go
-            // of it (`release_held_buttons`).
-            sh.hold_button(idx, button);
-            Ok(())
+            // of it (`release_held_buttons`). One not pressed is not held.
+            if pressed.is_ok() {
+                sh.hold_button(idx, button);
+            }
+            acting::outcome_values(lua, pressed)
         })?,
     )?;
     let sh = shared.clone();
@@ -8305,9 +9101,13 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             sh.note_acting(lua, "host.input.mouseUp");
             sh.bump_input_epoch();
             let button = button_from(opts.as_ref());
-            sh.backend.mouse_up(x, y, button);
-            sh.let_go_button(idx, button);
-            Ok(())
+            let released = sh.backend.mouse_up(x, y, button);
+            // A release not made may leave the button down: it stays held, for the module to let
+            // go of again or the host when the module stops.
+            if released.is_ok() {
+                sh.let_go_button(idx, button);
+            }
+            acting::outcome_values(lua, released)
         })?,
     )?;
     // host.input.held() -> { "left" | "right" | "middle" } — the buttons this module pressed with
@@ -8332,10 +9132,11 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             sh.note_acting(lua, "host.input.drag");
             sh.bump_input_epoch();
             let button = button_from(opts.as_ref());
-            sh.backend.mouse_drag(x1, y1, x2, y2, button);
-            // Its own release lets go of a button held down before it.
-            sh.let_go_button(idx, button);
-            Ok(())
+            let dragged = sh.backend.mouse_drag(x1, y1, x2, y2, button);
+            // Its own release lets go of a button held down before it; one not made leaves it, and
+            // a press left down is held (`after_release`).
+            sh.after_release(idx, button, &dragged, None);
+            acting::outcome_values(lua, dragged)
         })?,
     )?;
     let sh = shared.clone();
@@ -8356,19 +9157,25 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             sh.note_acting(lua, "host.input.scroll");
             sh.bump_input_epoch();
             let delta = (notches * 120.0).round() as i32;
-            sh.backend.mouse_scroll(x, y, delta);
-            Ok(())
+            acting::outcome_values(lua, sh.backend.mouse_scroll(x, y, delta))
         })?,
     )?;
+    // host.input.send(combo) -> true | false, err — a spec that does not parse raises.
     let sh = shared.clone();
     input.set(
         "send",
         lua.create_function(move |lua, combo: String| {
             host_call!("host.input.send");
-            // At once: a picture of this module's still out may show it (said once in the log).
-            sh.note_acting(lua, "host.input.send");
-            sh.bump_input_epoch();
-            sh.backend.key_send(&combo).map_err(mlua::Error::external)
+            let sent = sh.backend.key_send(&combo);
+            // Only a key event that went out acted: a send that raised, or was refused with nothing
+            // sent, turns nothing over and is noted nowhere. After the send, as a posted click is —
+            // the program has yet to read the key when the counter moves (`KeySend`).
+            if sent.went_out {
+                // A picture of this module's still out may show it (said once in the log).
+                sh.note_acting(lua, "host.input.send");
+                sh.bump_input_epoch();
+            }
+            key_answer(lua, sent.answer)
         })?,
     )?;
     let sh = shared.clone();
@@ -8379,20 +9186,30 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             // At once: a picture of this module's still out may show it (said once in the log).
             sh.note_acting(lua, "host.input.text");
             sh.bump_input_epoch();
-            sh.backend.type_text(&text);
-            Ok(())
+            acting::outcome_values(lua, sh.backend.type_text(&text))
         })?,
     )?;
     host.set("input", input)?;
 
-    // host.sound.play(path) — fire-and-forget audio asset playback
+    // host.sound.play(path) -> true | false, err — fire-and-forget audio asset playback: true once
+    // the sound is handed to the output. The file first, whatever the output, so a sound of the
+    // package that is missing or broken raises with no device too (sound.rs, `source`); the rest
+    // is answered, and said in the log as it always was.
     let sound = lua.create_table()?;
     let sh = shared.clone();
     sound.set(
         "play",
-        lua.create_function(move |_, rel: String| {
+        lua.create_function(move |lua, rel: String| {
             host_call!("host.sound.play");
-            let path = sh.root(idx).join(&rel);
+            let root = sh.root(idx);
+            let path = root.join(&rel);
+            let source = match sound::source(&root, &path)? {
+                Ok(source) => source,
+                Err(e) => {
+                    logging::line("sound", &e.to_string());
+                    return errors_lua::with_error(lua, mlua::Value::Boolean(false), &e);
+                }
+            };
             let mut audio = sh.audio.borrow_mut();
             // Opened again when its stream failed or the default device is another one now
             // (sound.rs); the manager drops it after a resume, so it is opened then too.
@@ -8409,27 +9226,25 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
                 }
             }
             if audio.is_none() {
-                // Open the audio device on first use only (see the field doc).
+                // Open the audio device on first use only (see the field doc), and again at the
+                // next sound when there is none.
                 match sound::Output::open() {
                     Ok(out) => *audio = Some(out),
-                    Err(e) => {
-                        logging::line("sound", &format!("no audio output device: {e}"));
-                        return Ok(());
+                    Err(said) => {
+                        let e = sound::no_device(said);
+                        let line = match e.detail() {
+                            Some(said) => format!("{e}: {said}"),
+                            None => e.to_string(),
+                        };
+                        logging::line("sound", &line);
+                        return errors_lua::with_error(lua, mlua::Value::Boolean(false), &e);
                     }
                 }
             }
             if let Some(out) = audio.as_ref() {
-                let play = || -> anyhow::Result<()> {
-                    let file = std::io::BufReader::new(std::fs::File::open(&path)?);
-                    let source = rodio::Decoder::new(file)?;
-                    out.play(source);
-                    Ok(())
-                };
-                if let Err(e) = play() {
-                    logging::line("sound", &format!("cannot play '{}': {e}", path.display()));
-                }
+                out.play(source);
             }
-            Ok(())
+            Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(true)]))
         })?,
     )?;
     host.set("sound", sound)?;
@@ -8481,7 +9296,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             move |lua, (key, default, opts): (String, mlua::Value, Option<Table>)| {
                 host_call!("host.settings.define");
                 let def = lua_to_value(&default)?;
-                let field = field_from(&key, &def, opts.as_ref());
+                let field = field_from(&key, &def, opts.as_ref())?;
                 let id = sh.ids.borrow()[idx].clone();
                 sh.schemas.borrow_mut()[idx].insert(key.clone(), field);
                 let current = {
@@ -8508,7 +9323,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         lua.create_function(move |lua, key: String| {
             host_call!("host.settings.get");
             if !sh.schemas.borrow()[idx].contains_key(&key) {
-                return Err(mlua::Error::external(format!("setting '{key}' was not defined")));
+                return Err(undefined_setting(&key));
             }
             let id = sh.ids.borrow()[idx].clone();
             let v = sh
@@ -8527,9 +9342,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
             let v = lua_to_value(&value)?;
             {
                 let schemas = sh.schemas.borrow();
-                let field = schemas[idx].get(&key).ok_or_else(|| {
-                    mlua::Error::external(format!("setting '{key}' was not defined"))
-                })?;
+                let field = schemas[idx].get(&key).ok_or_else(|| undefined_setting(&key))?;
                 field
                     .validate(&v)
                     .map_err(|e| mlua::Error::external(format!("setting '{key}': {e}")))?;
@@ -8548,6 +9361,11 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "onChange",
         lua.create_function(move |lua, (key, cb): (String, Function)| {
             host_call!("host.settings.onChange");
+            // A key never defined raises, as `get` and `set` do: filed, its callback would never
+            // fire, and nothing would say why (D37 of the typed-errors plan).
+            if !sh.schemas.borrow()[idx].contains_key(&key) {
+                return Err(undefined_setting(&key));
+            }
             file_on_change(&mut sh.on_change.borrow_mut(), lua, idx, key, cb)
         })?,
     )?;
@@ -8593,6 +9411,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "setMatching",
         lua.create_function(move |_, (slot, handle, matching): (String, i64, bool)| {
             host_call!("host.arbiter.setMatching");
+            sh.own_claim("setMatching", &slot, handle, idx)?;
             sh.arbiter_set_matching(&slot, handle, matching);
             Ok(())
         })?,
@@ -8602,6 +9421,7 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
         "unregister",
         lua.create_function(move |_, (slot, handle): (String, i64)| {
             host_call!("host.arbiter.unregister");
+            sh.own_claim("unregister", &slot, handle, idx)?;
             sh.arbiter_unregister(&slot, handle);
             Ok(())
         })?,
@@ -8944,6 +9764,98 @@ mod optional_code_dep_tests {
         assert_eq!(info.limit_mib(), 256 + 256 + 512 + 256);
         assert_eq!(info.name_of("com.t.a").as_deref(), Some("COM.T.A"), "names from the manifests");
     }
+
+    /// `host.require` and `host.tryRequire` by the data path read the declaration as the code path
+    /// does: a module's data comes back only for an id this VM's code declares. An id nobody here
+    /// declares raises in `require`, naming the fix, whether the other module exports data or not,
+    /// and is `nil` to `tryRequire`; a declared one that exports nothing raises as it did. A code
+    /// module evaluated into the VM comes back whatever the data says. Until 2026-10-24 any loaded
+    /// module's data came back, declared or not. `populate_vm` files the declarations of the module
+    /// and of every code dependency evaluated into its VM, by id, before any code runs.
+    #[test]
+    fn a_data_export_comes_back_only_for_a_declared_dependency() {
+        let lua = Lua::new();
+        let mut exports = HashMap::new();
+        exports.insert("com.t.data".to_string(), serde_json::json!({ "version": 3 }));
+        exports.insert("com.t.other".to_string(), serde_json::json!({ "version": 4 }));
+        let code = lua.create_table().unwrap();
+        code.set("name", "code").unwrap();
+        let reg = lua.create_table().unwrap();
+        reg.set("com.t.code", code).unwrap();
+        lua.set_named_registry_value("__module_exports", reg).unwrap();
+        let declared = lua.create_table().unwrap();
+        for id in ["com.t.data", "com.t.code", "com.t.absent"] {
+            declared.set(id, true).unwrap();
+        }
+        lua.set_named_registry_value(DECLARED_DEPS, declared).unwrap();
+
+        let got = |id: &str, must: bool| required(&lua, &exports, id, must);
+        let data = got("com.t.data", true).unwrap();
+        assert!(matches!(&data, mlua::Value::Table(t) if t.get::<i64>("version").unwrap() == 3));
+        assert!(matches!(got("com.t.data", false).unwrap(), mlua::Value::Table(_)));
+        assert!(matches!(got("com.t.code", true).unwrap(), mlua::Value::Table(t) if t.get::<String>("name").unwrap() == "code"));
+        let undeclared = got("com.t.other", true).unwrap_err().to_string();
+        assert!(
+            undeclared.contains(
+                "required module 'com.t.other' is not a declared dependency: list it under dependencies (or \
+                 optional_dependencies) in the module.toml of the module that requires it"
+            ),
+            "{undeclared}"
+        );
+        assert!(got("com.t.other", false).unwrap().is_nil(), "undeclared: nil to tryRequire");
+        assert!(got("com.t.nowhere", true).unwrap_err().to_string().contains("is not a declared dependency"));
+        let absent = got("com.t.absent", true).unwrap_err().to_string();
+        assert!(absent.contains("required module 'com.t.absent' is not loaded or exports nothing"), "{absent}");
+        assert!(got("com.t.absent", false).unwrap().is_nil());
+
+        const LIB: &str = include_str!("lib.rs");
+        let pv = super::ocr_wiring_tests::body(LIB, "fn populate_vm(");
+        let filed = pv.find("lua.set_named_registry_value(DECLARED_DEPS, declared)?;").expect("the declarations filed");
+        assert!(pv.contains("module.manifest.dependencies.iter().chain(&module.manifest.optional_dependencies);"));
+        assert!(pv.contains("for spec in own.chain(code_deps.iter().flat_map(|d| &d.deps)) {"));
+        assert!(pv.contains("declared.set(module_manifest::dep_id(spec), true)?;"));
+        assert!(filed < pv.find("for capture_source::CodeDep {").expect("the code dependencies run"), "before any code runs");
+        let api = super::ocr_wiring_tests::body(LIB, "fn install_host_api(");
+        assert!(api.contains("required(lua, &sh.exports.borrow(), &id, true)"));
+        assert!(api.contains("required(lua, &sh.exports.borrow(), &id, false)"));
+    }
+
+    /// What require.md says of a data export's arrays: each comes back with the converter's
+    /// protected metatable, so `getmetatable` answers `false` and `setmetatable`, `table.clone` and
+    /// `table.freeze` raise on it, while reading, `#`, `ipairs` and writing work. A table of keys has
+    /// no metatable. A copy made field by field is a plain table.
+    #[test]
+    fn a_data_exports_arrays_carry_a_protected_metatable() {
+        let lua = Lua::new();
+        let mut exports = HashMap::new();
+        exports.insert("com.t.data".to_string(), serde_json::json!({ "presets": ["a", "b"], "meta": { "v": 1 } }));
+        let declared = lua.create_table().unwrap();
+        declared.set("com.t.data", true).unwrap();
+        lua.set_named_registry_value(DECLARED_DEPS, declared).unwrap();
+        lua.globals().set("lib", required(&lua, &exports, "com.t.data", true).unwrap()).unwrap();
+        let said = |code: &str| lua.load(code).exec().unwrap_err().to_string();
+        assert!(lua
+            .load(
+                "local p = lib.presets\n\
+                 assert(getmetatable(p) == false and getmetatable(lib) == nil and getmetatable(lib.meta) == nil)\n\
+                 assert(#p == 2 and p[1] == 'a')\n\
+                 local n = 0 for _ in ipairs(p) do n += 1 end assert(n == 2)\n\
+                 p[3] = 'c' assert(#p == 3)\n\
+                 local copy = {} for i, v in ipairs(p) do copy[i] = v end\n\
+                 assert(getmetatable(copy) == nil and table.isfrozen(table.freeze(copy)))\n\
+                 return true"
+            )
+            .eval::<bool>()
+            .unwrap());
+        for (code, words) in [
+            ("setmetatable(lib.presets, {})", "cannot change a protected metatable"),
+            ("table.clone(lib.presets)", "table has a protected metatable"),
+            ("table.freeze(lib.presets)", "table has a protected metatable"),
+        ] {
+            let e = said(code);
+            assert!(e.contains(words), "{code}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9013,6 +9925,52 @@ mod source_and_option_tests {
     use super::*;
 
     const BOM: &str = "\u{feff}";
+
+    /// `host.settings.define`'s `opts`, read strictly: each mistake raises, naming the call and
+    /// what was wrong, and a good table fills the schema as before. A hole the list's length reaches
+    /// is an entry that is not a string, one past it a key beside the list. Until 2026-10-24 none of
+    /// these raised: a number label and a numeric-string bound were taken, the rest ignored.
+    #[test]
+    fn a_settings_definitions_bad_option_raises() {
+        let lua = Lua::new();
+        let field = |default: settings::Value, opts: &str| {
+            let t: Option<Table> = lua.load(opts).eval().unwrap();
+            field_from("speed", &default, t.as_ref())
+        };
+        let num = || settings::Value::Float(1.0);
+        let text = || settings::Value::Str("fast".into());
+        for (default, opts, said) in [
+            (num(), "return { mx = 4 }", "host.settings.define: 'mx' is not an option; the options are label, min, max and oneOf"),
+            (num(), "return { 4 }", "host.settings.define: a number key is not an option"),
+            (num(), "return { label = 5 }", "host.settings.define: label is a string, not a number"),
+            (num(), "return { min = '0' }", "host.settings.define: min is a number, not a string"),
+            (num(), "return { max = 0/0 }", "host.settings.define: max is a number, not NaN"),
+            (num(), "return { min = 5, max = 1 }", "host.settings.define: min 5 is above max 1, so no value could be set"),
+            (text(), "return { max = 3 }", "host.settings.define: max bounds a number setting, and 'speed' is a string"),
+            (num(), "return { oneOf = { 'a' } }", "host.settings.define: oneOf lists the choices of a string setting, and 'speed' is a number"),
+            (text(), "return { oneOf = 'fast' }", "host.settings.define: oneOf is a list of strings, not a string"),
+            (text(), "return { oneOf = { 'fast', 2 } }", "host.settings.define: oneOf's entry 2 is a string, not a number"),
+            (text(), "return { oneOf = { 'fast', safe = true } }", "host.settings.define: oneOf is a list of strings, and has keys of its own beside them"),
+            (text(), "return { oneOf = {} }", "host.settings.define: oneOf lists no choice"),
+            (text(), "return { oneOf = { 'fast', nil, 'safe' } }", "host.settings.define: oneOf's entry 2 is a string, not a nil"),
+            (
+                text(),
+                "local t = { 'fast' }; t[3] = 'safe'; return { oneOf = t }",
+                "host.settings.define: oneOf is a list of strings, and has keys of its own beside them",
+            ),
+        ] {
+            let e = field(default, opts).unwrap_err().to_string();
+            assert!(e.contains(said), "{opts}: {e}");
+        }
+        let f = field(num(), "return { label = 'Playback speed', min = 0.25, max = 4 }").unwrap();
+        assert_eq!((f.label.as_str(), f.min, f.max, f.choices), ("Playback speed", Some(0.25), Some(4.0), None));
+        let f = field(text(), "return { oneOf = { 'fast', 'safe' } }").unwrap();
+        assert_eq!((f.label.as_str(), f.choices), ("speed", Some(vec!["fast".to_string(), "safe".to_string()])));
+        assert!(field(num(), "return { min = 1, max = 1 }").is_ok(), "one value is a range");
+        assert!(field(settings::Value::Bool(true), "return nil").is_ok());
+        let api = super::ocr_wiring_tests::body(include_str!("lib.rs"), concat!("fn install", "_host_api("));
+        assert!(api.contains("let field = field_from(&key, &def, opts.as_ref())?;"), "raised, before anything is filed");
+    }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
         let p = dir.join(name);
@@ -9121,15 +10079,17 @@ mod source_and_option_tests {
         }
     }
 
-    /// `host.hotkey.register`'s third argument: nothing, or `{ foreground = true | false }`, and
-    /// nothing else — a misspelt option must not register an ordinary hotkey without a word.
+    /// `host.hotkey.register`'s third argument: nothing, or `{ foreground = true | false }` and
+    /// the quick repeats' `taps` and `within`, and nothing else — a misspelt option must not
+    /// register an ordinary hotkey without a word.
     #[test]
     fn a_hotkey_is_left_to_the_system_only_when_asked() {
         let lua = Lua::new();
-        let ask = |src: &str| -> mlua::Result<bool> {
+        let opts = |src: &str| -> mlua::Result<(bool, taps::Taps)> {
             let t: Option<Table> = lua.load(src).eval().unwrap();
-            hotkey_foreground(t.as_ref())
+            hotkey_opts(t.as_ref())
         };
+        let ask = |src: &str| opts(src).map(|o| o.0);
         assert!(!ask("return nil").unwrap());
         assert!(!ask("return {}").unwrap());
         assert!(!ask("return { foreground = false }").unwrap());
@@ -9137,9 +10097,17 @@ mod source_and_option_tests {
         let e = ask("return { foreground = 1 }").unwrap_err().to_string();
         assert!(e.contains("host.hotkey.register: foreground is true or false, not a number"), "{e}");
         let e = ask("return { forground = true }").unwrap_err().to_string();
-        assert!(e.contains("'forground' is not an option; the only one is foreground"), "{e}");
+        assert!(e.contains("'forground' is not an option; the options are foreground, taps and within"), "{e}");
         let e = ask("return { true }").unwrap_err().to_string();
         assert!(e.contains("a number key is not an option"), "{e}");
+        // The quick repeats' options beside it, read as taps.rs reads them.
+        let both = opts("return { foreground = true, taps = 'final', within = 400 }").unwrap();
+        assert_eq!(both, (true, taps::Taps { mode: taps::Mode::Final, within: Some(Duration::from_millis(400)) }));
+        assert_eq!(opts("return nil").unwrap().1, taps::Taps::default());
+        let e = ask("return { taps = 'double' }").unwrap_err().to_string();
+        assert!(e.contains("host.hotkey.register: taps is \"every\" or \"final\", not \"double\""), "{e}");
+        let e = ask("return { within = 20 }").unwrap_err().to_string();
+        assert!(e.contains("host.hotkey.register: within is a number of milliseconds from 100 to 5000, not 20"), "{e}");
     }
 
     /// And the binding hands the option to the claim it keeps, so a refresh claims it the same
@@ -9149,11 +10117,77 @@ mod source_and_option_tests {
         use super::ocr_wiring_tests::body;
         const LIB: &str = include_str!("lib.rs");
         let register = body(LIB, "fn install_host_api(");
-        assert!(register.contains("let foreground = hotkey_foreground(opts.as_ref())?;"));
+        assert!(register.contains("let (foreground, taps) = hotkey_opts(opts.as_ref())?;"));
         assert!(register.contains("sh.backend.register_foreground_hotkey(id, &spec)"));
-        assert!(register.contains("                    foreground,\n"), "HotkeyReg does not keep it");
+        assert!(register.contains("                    foreground,\n                    taps,\n"), "HotkeyReg does not keep them");
         let refresh = body(LIB, "fn refresh_hotkeys(&self)");
         assert!(refresh.contains("self.backend.register_foreground_hotkey(id, &spec)"));
+    }
+
+    /// `host.hotkey.register` answers what it cannot hold: `nil, err` and nothing recorded for a
+    /// spec this platform never holds, at the call and for one only the backend's parser reads;
+    /// after the refresh, `id, err` for a claim not held now (`hotkey_not_held`, tested in
+    /// `hotkey_conflict_tests`), and `nil, err` for a platform with no hotkeys, its claim dropped.
+    /// `host.keys.capture` asks for the hook before it records the capture.
+    #[test]
+    fn register_and_capture_answer_what_they_cannot_hold() {
+        use super::ocr_wiring_tests::body;
+        const LIB: &str = include_str!("lib.rs");
+        let api = body(LIB, "fn install_host_api(");
+        let register = &api[api.find("\"register\",").expect("host.hotkey.register")..api.find("\"unregister\",").expect("unregister")];
+        assert!(register.contains("Err(refusal) => return hotkey_refused(lua, refusal),"), "the spec refused before anything is recorded");
+        assert!(register.contains("if let Err(refusal) = claimed {\n                    return hotkey_refused(lua, refusal);"));
+        let refreshed = register.find("let refused = sh.refresh_hotkeys();").expect("the refusals of the refresh");
+        let inserted = register.find("sh.hotkeys.borrow_mut().insert(").expect("the claim recorded");
+        assert!(inserted < refreshed, "the claim is recorded, then claimed");
+        assert!(register[refreshed..].contains("match sh.hotkey_not_held(id, &refused) {"));
+        assert!(register[refreshed..].contains("Some(e) if e.reason() == &errors::hotkey::STUB => {\n                    sh.hotkeys.borrow_mut().remove(&id);"));
+        // The partial answer: the id that stands, and beside it why it is not held now.
+        assert!(
+            register[refreshed..].contains("Some(e) => errors_lua::with_error(lua, mlua::Value::Integer(id as i64), &e),"),
+            "a claim not held now answers its id and the error value"
+        );
+        let refused = body(LIB, "fn hotkey_refused(");
+        assert!(refused.contains("backend::KeyRefusal::Answer(e) => errors_lua::with_error(lua, mlua::Value::Nil, &e),"));
+        assert!(refused.contains("backend::KeyRefusal::Mistake(why) => Err(mlua::Error::external(why)),"));
+        let captures = body(LIB, "fn install_key_captures<");
+        let hook = captures.find("if let Err(e) = sh.key_backend().watch_keys() {").expect("the hook asked for");
+        let recorded =
+            captures.find("sh.captures().capture(idx, vk, mask, lua.clone(), key, taps, menu_taken)").expect("the capture recorded");
+        // Every option read before the hook is asked for, so a bad one raises and records nothing.
+        let read = captures.find("let menu_taken = captures::read_menu(opts.as_ref(), \"host.keys.capture\")?;").expect("menu read");
+        assert!(read < hook, "the options before the hook");
+        assert!(hook < recorded, "the hook first, so a refusal records nothing");
+        assert!(captures[hook..recorded].contains("return errors_lua::with_error(lua, mlua::Value::Nil, &e);"));
+    }
+
+    /// The other namespaces of the typed-errors plan (§4.8), where the calls are made: `speech.use`
+    /// answers `true` or `false, err`; `sound.play` reads its file before anything else and raises
+    /// for one of the package (`sound::source`, tested in sound.rs), answering the rest;
+    /// `settings.onChange` raises for a key never defined before it files anything, as `get` and
+    /// `set` do (D37); `ocr.resolveLanguage` answers in the calling VM.
+    #[test]
+    fn speech_sound_settings_and_languages_answer_or_raise_as_the_rule_says() {
+        use super::ocr_wiring_tests::body;
+        const LIB: &str = include_str!("lib.rs");
+        let api = body(LIB, "fn install_host_api(");
+        let from = |head: &str, until: &str| {
+            let at = api.find(head).unwrap_or_else(|| panic!("{head}"));
+            &api[at..at + api[at..].find(until).unwrap_or_else(|| panic!("{until} after {head}"))]
+        };
+        let speech = from("\"use\",", "\"engine\",");
+        assert!(speech.contains("errors_lua::done(lua, &sh.speech.use_engine(idx, id.as_deref()))"), "{speech}");
+        let play = from("\"play\",", "host.set(\"sound\", sound)?;");
+        let read = play.find("let source = match sound::source(&root, &path)? {").expect("the file read first");
+        assert!(read < play.find("let mut audio = sh.audio.borrow_mut();").unwrap(), "before the output, so a mistake raises with no device too");
+        assert!(play.contains("let e = sound::no_device(said);") && play.contains("Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(true)]))"));
+        assert_eq!(play.matches("return errors_lua::with_error(lua, mlua::Value::Boolean(false), &e);").count(), 2, "the file, the device");
+        let watch = from("\"onChange\",", "host.set(\"settings\"");
+        let checked = watch.find("if !sh.schemas.borrow()[idx].contains_key(&key) {\n                return Err(undefined_setting(&key));").expect("checked");
+        assert!(checked < watch.find("file_on_change(").unwrap(), "nothing filed for a key never defined");
+        assert_eq!(api.matches("undefined_setting(&key)").count(), 3, "get, set and onChange, in the same words");
+        assert!(undefined_setting("x").to_string().contains("setting 'x' was not defined"));
+        assert!(from("\"resolveLanguage\",", "\"pending\",").contains("ocr::lua::resolve_value(&*sh, lua, &v)"));
     }
 
     /// The same reader for `host.keys.check`'s `layout`.
@@ -9206,8 +10240,16 @@ fn value_to_lua(lua: &Lua, v: &settings::Value) -> mlua::Result<mlua::Value> {
     })
 }
 
-/// Builds a setting's schema from its `define(key, default, opts)` call.
-fn field_from(key: &str, default: &settings::Value, opts: Option<&Table>) -> settings::Field {
+/// The schema `host.settings.define` files for `key`, from its `default` and its `opts`, read
+/// strictly (D2): a key other than the four, a value of another type, a NaN bound, a `min` above
+/// the `max`, a bound on a setting that is no number, and a `oneOf` on one that is no string, or
+/// one that lists anything but strings, has keys beside its list, or is empty, raise — naming the
+/// call and what was wrong — before anything is filed or stored. Until 2026-10-24 a number label,
+/// a bound that is a numeric string and number entries of `oneOf` were taken as their digits or
+/// their number, and every other mistake was left without a word, so a misspelt `mx` left a
+/// setting unbounded that its module meant to bound.
+fn field_from(key: &str, default: &settings::Value, opts: Option<&Table>) -> mlua::Result<settings::Field> {
+    const CALL: &str = "host.settings.define";
     let mut field = settings::Field {
         kind: default.kind(),
         label: key.to_string(),
@@ -9216,24 +10258,65 @@ fn field_from(key: &str, default: &settings::Value, opts: Option<&Table>) -> set
         max: None,
         choices: None,
     };
-    if let Some(o) = opts {
-        if let Ok(l) = o.get::<String>("label") {
-            field.label = l;
+    let Some(o) = opts else { return Ok(field) };
+    taps::only_options(opts, CALL, &["label", "min", "max", "oneOf"])?;
+    let raise = |what: String| mlua::Error::external(format!("{CALL}: {what}"));
+    let kind = match field.kind {
+        settings::Kind::Bool => "a boolean",
+        settings::Kind::Number => "a number",
+        settings::Kind::Str => "a string",
+    };
+    match o.get::<mlua::Value>("label")? {
+        mlua::Value::Nil => {}
+        mlua::Value::String(s) => field.label = s.to_str()?.to_string(),
+        other => return Err(raise(format!("label is a string, not a {}", json::luau_type(&other)))),
+    }
+    for (name, slot) in [("min", &mut field.min), ("max", &mut field.max)] {
+        let n = match o.get::<mlua::Value>(name)? {
+            mlua::Value::Nil => continue,
+            mlua::Value::Integer(i) => i as f64,
+            mlua::Value::Number(n) => n,
+            other => return Err(raise(format!("{name} is a number, not a {}", json::luau_type(&other)))),
+        };
+        if n.is_nan() {
+            return Err(raise(format!("{name} is a number, not NaN")));
         }
-        if let Ok(m) = o.get::<f64>("min") {
-            field.min = Some(m);
+        if field.kind != settings::Kind::Number {
+            return Err(raise(format!("{name} bounds a number setting, and '{key}' is {kind}")));
         }
-        if let Ok(m) = o.get::<f64>("max") {
-            field.max = Some(m);
-        }
-        if let Ok(choices) = o.get::<Table>("oneOf") {
-            let list: Vec<String> = choices.sequence_values::<String>().flatten().collect();
-            if !list.is_empty() {
-                field.choices = Some(list);
-            }
+        *slot = Some(n);
+    }
+    if let (Some(min), Some(max)) = (field.min, field.max) {
+        if min > max {
+            return Err(raise(format!("min {min} is above max {max}, so no value could be set")));
         }
     }
-    field
+    match o.get::<mlua::Value>("oneOf")? {
+        mlua::Value::Nil => {}
+        mlua::Value::Table(list) => {
+            if field.kind != settings::Kind::Str {
+                return Err(raise(format!("oneOf lists the choices of a string setting, and '{key}' is {kind}")));
+            }
+            let n = list.raw_len();
+            let mut choices = Vec::with_capacity(n);
+            for i in 1..=n {
+                match list.raw_get::<mlua::Value>(i)? {
+                    mlua::Value::String(s) => choices.push(s.to_str()?.to_string()),
+                    other => return Err(raise(format!("oneOf's entry {i} is a string, not a {}", json::luau_type(&other)))),
+                }
+            }
+            // A key the list's length does not reach — `{ fast = true }`, a hole — would be dropped.
+            if list.clone().pairs::<mlua::Value, mlua::Value>().count() != n {
+                return Err(raise("oneOf is a list of strings, and has keys of its own beside them".to_string()));
+            }
+            if choices.is_empty() {
+                return Err(raise("oneOf lists no choice".to_string()));
+            }
+            field.choices = Some(choices);
+        }
+        other => return Err(raise(format!("oneOf is a list of strings, not a {}", json::luau_type(&other)))),
+    }
+    Ok(field)
 }
 
 /// The named-registry key under which each VM keeps the host's own handle on its
@@ -9359,15 +10442,71 @@ fn initial_call(
     Ok(Some((f, args)))
 }
 
+/// A module's own click into a window, told of by `host.window.recheck { entered = … }` and handed
+/// to the `onFocus` callbacks of the round that recheck asks for, as `info.entered`: the window,
+/// the point on the screen, the module that clicked (the VM's own) and when it told, in
+/// `host.now()`'s milliseconds. For a reading the system will not give: after a click into a
+/// plug-in's own drawn view, Logic reports no focus at all, and the overlay runtime's rule that an
+/// empty focus chain begins no stay would otherwise keep every overlay down there (the second Mac
+/// test of VPS Avenger, 2026-10-24, its finding 9; the maintainer's decision of that day).
+pub(crate) struct Entered {
+    pub(crate) window: i64,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) module: String,
+    pub(crate) at: i64,
+}
+
+/// `host.window.recheck`'s `opts`: nothing, or a table whose `entered`, when it is there, is
+/// `{ window = <integer>, x = <number>, y = <number> }`. Anything else raises, at the call.
+fn recheck_entered(opts: &mlua::Value) -> mlua::Result<Option<(i64, f64, f64)>> {
+    let bad = |what: String| Err(mlua::Error::external(format!("host.window.recheck: {what}")));
+    let t = match opts {
+        mlua::Value::Nil => return Ok(None),
+        mlua::Value::Table(t) => t,
+        other => return bad(format!("opts is a table or nil, not a {}", json::luau_type(other))),
+    };
+    let e = match t.get::<mlua::Value>("entered")? {
+        mlua::Value::Nil => return Ok(None),
+        mlua::Value::Table(e) => e,
+        other => return bad(format!("opts.entered is a table or nil, not a {}", json::luau_type(&other))),
+    };
+    let window = match e.get::<mlua::Value>("window")? {
+        mlua::Value::Integer(n) => n,
+        mlua::Value::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => n as i64,
+        other => return bad(format!("opts.entered.window is a window's id, not a {}", json::luau_type(&other))),
+    };
+    let mut point = [0.0; 2];
+    for (i, k) in ["x", "y"].into_iter().enumerate() {
+        point[i] = match e.get::<mlua::Value>(k)? {
+            mlua::Value::Integer(n) => n as f64,
+            mlua::Value::Number(n) if n.is_finite() => n,
+            other => return bad(format!("opts.entered.{k} is a number, not a {}", json::luau_type(&other))),
+        };
+    }
+    Ok(Some((window, point[0], point[1])))
+}
+
 /// The call that delivers a focus change into one VM's `onFocus` callbacks; `None`, like
-/// `activate_call`, for a VM that registered none.
-fn focus_call(lua: &Lua) -> mlua::Result<Option<(Function, mlua::MultiValue)>> {
+/// `activate_call`, for a VM that registered none. The callbacks are handed the round's `info`:
+/// `entered`, where a module's `host.window.recheck { entered = … }` asked for it.
+fn focus_call(lua: &Lua, entered: Option<&Entered>) -> mlua::Result<Option<(Function, mlua::MultiValue)>> {
     let Ok(window) = host_window(lua) else { return Ok(None) };
     if !has_triggers(&window)? {
         return Ok(None);
     }
     let f: Function = window.get("_dispatchFocus")?;
-    Ok(Some((f, waited_fn(lua).into_lua_multi(lua)?)))
+    let info = lua.create_table()?;
+    if let Some(e) = entered {
+        let t = lua.create_table()?;
+        t.set("window", e.window)?;
+        t.set("x", e.x)?;
+        t.set("y", e.y)?;
+        t.set("module", e.module.as_str())?;
+        t.set("at", e.at)?;
+        info.set("entered", t)?;
+    }
+    Ok(Some((f, (waited_fn(lua), info).into_lua_multi(lua)?)))
 }
 
 /// An activation delivered at once, as a free module's mailbox runs it: for the tests.
@@ -9382,7 +10521,7 @@ fn dispatch_activate(lua: &Lua, win: &WinInfo) -> mlua::Result<()> {
 /// A focus change delivered at once, as a free module's mailbox runs it: for the tests.
 #[cfg(test)]
 fn dispatch_focus(lua: &Lua) -> mlua::Result<()> {
-    match focus_call(lua)? {
+    match focus_call(lua, None)? {
         Some((f, args)) => f.call::<()>(args),
         None => Ok(()),
     }
@@ -9405,6 +10544,43 @@ fn button_name(button: MouseButton) -> &'static str {
         MouseButton::Left => "left",
         MouseButton::Right => "right",
         MouseButton::Middle => "middle",
+    }
+}
+
+/// What a click or a drag of a button, which ends with its release, does to its module's record of
+/// that button ([`held_after`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Let go of: the release was made.
+    LetGo,
+    /// Held: the press was made and its release refused, so the button is down.
+    Hold,
+    /// As it was.
+    Keep,
+    /// Let go of now: down, for a module that no longer runs.
+    ReleaseNow,
+}
+
+/// The rule of [`Shared::after_release`]. `made`, what came of the call; `pressed_since`, whether
+/// the module pressed a button with mouseDown between the call and its outcome, which only a
+/// no-activate click, made on a thread after the call, can have; `running`, whether the module
+/// still runs. A release made lets go — unless a press came since, which may have come after the
+/// release, so the button stays held, and the host's release at the stop is at worst one of a
+/// button already up. A press made whose release Windows refused (`LEFT_DOWN`) is held, as a
+/// mouseDown's. Anything else not made leaves the record as it was: nothing pressed, or a release
+/// not made, which leaves a held button held.
+fn held_after(made: &Result<(), HostError>, pressed_since: bool, running: bool) -> Held {
+    match made {
+        Ok(()) if pressed_since => Held::Keep,
+        Ok(()) => Held::LetGo,
+        Err(e) if e.reason() == &errors::input::LEFT_DOWN => {
+            if running {
+                Held::Hold
+            } else {
+                Held::ReleaseNow
+            }
+        }
+        Err(_) => Held::Keep,
     }
 }
 
@@ -9463,14 +10639,14 @@ pub(crate) fn profile_table(
 ///
 /// A mistake in it raises, named `{fname}: {what} …`: a table that is neither corners nor the
 /// window form, a value that is not a table, a window form that is not exactly right. `nil` is
-/// the whole primary screen. `Ok(Err(reason))` is a window region with no rectangle this time —
+/// the whole primary screen. `Ok(Err(err))` is a window region with no rectangle this time —
 /// a minimised window — which each call answers in its own shape instead of raising.
 pub(crate) fn region_arg(
     backend: &dyn Backend,
     v: &mlua::Value,
     fname: &str,
     what: &str,
-) -> mlua::Result<std::result::Result<region::ScreenRect, String>> {
+) -> mlua::Result<std::result::Result<region::ScreenRect, HostError>> {
     region_arg_on(backend.screen_size(), v, fname, what)
 }
 
@@ -9481,9 +10657,9 @@ pub(crate) fn region_arg_on(
     v: &mlua::Value,
     fname: &str,
     what: &str,
-) -> mlua::Result<std::result::Result<region::ScreenRect, String>> {
+) -> mlua::Result<std::result::Result<region::ScreenRect, HostError>> {
     let given = region_lua::read_loose(v, what, screen).map_err(|m| mlua::Error::external(format!("{fname}: {m}")))?;
-    Ok(given.resolve().map_err(|u| u.to_string()))
+    Ok(given.resolve().map_err(|u| u.error()))
 }
 
 /// `pixel(x, y)`'s screen coordinates, converted exactly as they always were (a fraction cut
@@ -9501,13 +10677,68 @@ pub(crate) fn pixel_coords(lua: &Lua, x: &mlua::Value, y: &mlua::Value) -> mlua:
     Ok((coord(x, "x")?, coord(y, "y")?))
 }
 
-/// The reason given when a capture came back smaller than it said it was — which a backend
-/// should never do, and a binding must not index past.
-pub(crate) const SHORT_CAPTURE: &str = "the capture came back shorter than its own size";
+/// What `host.screen.scaling` is asked about, from its arguments: a table is a window — a window
+/// or a control table, or any table with the window's `id`, which alone is read, cut toward zero —
+/// and two numbers are a point, converted as `pixel(x, y)`'s are. Anything else raises, naming what
+/// it got, and so does anything after the window or the point.
+pub(crate) fn scaling_at(lua: &Lua, args: &[mlua::Value]) -> mlua::Result<backend::ScalingAt> {
+    const F: &str = "host.screen.scaling";
+    let arg = |i: usize| args.get(i).cloned().unwrap_or(mlua::Value::Nil);
+    let raise = |m: String| Err(mlua::Error::external(format!("{F}: {m}")));
+    let (at, used) = match arg(0) {
+        mlua::Value::Table(t) => {
+            let id = t.get::<mlua::Value>("id")?;
+            match <i64 as mlua::FromLua>::from_lua(id.clone(), lua) {
+                Ok(id) => (backend::ScalingAt::Window(id as isize), 1),
+                Err(_) => return raise(format!("the window's id must be a number, got {}", describe_value(&id))),
+            }
+        }
+        x @ (mlua::Value::Integer(_) | mlua::Value::Number(_) | mlua::Value::String(_)) => {
+            let coord = |v: &mlua::Value, name: &str| {
+                <i32 as mlua::FromLua>::from_lua(v.clone(), lua).map_err(|_| {
+                    mlua::Error::external(format!(
+                        "{F}: {name} must be a number within the coordinate range (-2147483648 to 2147483647), got {}",
+                        describe_value(v)
+                    ))
+                })
+            };
+            (backend::ScalingAt::Point(coord(&x, "x")?, coord(&arg(1), "y")?), 2)
+        }
+        other => return raise(format!("takes a point, x and y, or a window table, not {}", describe_value(&other))),
+    };
+    if let Some(more) = args.get(used..).and_then(|rest| rest.iter().find(|v| !v.is_nil())) {
+        let what = if used == 1 { "the window" } else { "the point" };
+        return raise(format!("takes nothing after {what}, got {}", describe_value(more)));
+    }
+    Ok(at)
+}
 
-/// The first words of `profile`'s reason for a region with no width or height, which it has
-/// always refused before capturing; the size follows in brackets, `(0x20)`.
-pub(crate) const EMPTY_REGION: &str = "the region is empty";
+/// `host.screen.scaling`'s answer: `{ scale, system }`, a new table — or `nil, err` with what the
+/// platform could not say. A mistake in the arguments raises first ([`scaling_at`]).
+pub(crate) fn screen_scaling(lua: &Lua, backend: &dyn Backend, args: mlua::MultiValue) -> mlua::Result<mlua::MultiValue> {
+    let args = args.into_vec();
+    match backend.display_scaling(scaling_at(lua, &args)?) {
+        Ok(s) => {
+            let t = lua.create_table()?;
+            t.set("scale", s.scale)?;
+            t.set("system", s.system)?;
+            Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Table(t)]))
+        }
+        Err(e) => errors_lua::with_error(lua, mlua::Value::Nil, &e),
+    }
+}
+
+/// The error of a capture that came back smaller than it said it was — which a backend should
+/// never do, and a binding must not index past.
+pub(crate) fn short_capture() -> HostError {
+    HostError::of(&errors::screen::SHORT_CAPTURE)
+}
+
+/// `profile`'s error for a region with no width or height, which it has always refused before
+/// capturing (`outside`, D5 of the typed-errors plan): the size in brackets, `(0x20)`.
+pub(crate) fn empty_region(w: i32, h: i32) -> HostError {
+    HostError::with(&errors::screen::EMPTY_REGION, format!("the region is empty ({w}x{h})"))
+}
 
 /// Reads an optional `{ scales = { 1.0, 0.9, ... } }` list of scale factors for the
 /// template search; empty when absent (= a single 1.0 pass, i.e. no scaling).
@@ -9528,7 +10759,7 @@ fn read_scales(opts: Option<&Table>) -> Vec<f32> {
 // so a misspelt key that silently fell back to a default — a region reading down to the bottom
 // of the screen, a grid of the wrong size — would give a module confident, wrong answers. What
 // raises is a mistake in the call; what the screen or the window does at run time (an empty
-// client area, a capture that failed) is `nil, reason`, never an error dialog over a game.
+// client area, a capture that failed) is `nil, err`, never an error dialog over a game.
 //
 // The options and the states are read with serde through mlua's deserializer, so a wrong key
 // or type is reported with its path (`states[3].cells`, 1-based like Luau); the region is read
@@ -9688,8 +10919,8 @@ fn predicate_error(fname: &str, what: &str, src: &str, e: &cells::PredError) -> 
 /// What the cells calls read from `opts`.
 struct CellsCall {
     /// Where to read — or why there is nothing to read this time, which the call answers as
-    /// `nil, reason` (an empty client area; on a snapshot, a region not wholly inside it).
-    rect: std::result::Result<region::ScreenRect, String>,
+    /// `nil, err` (an empty client area; on a snapshot, a region not wholly inside it).
+    rect: std::result::Result<region::ScreenRect, HostError>,
     spec: cells::CellSpec,
     /// The snapshot to read instead of the screen, when `opts.snapshot` gave one.
     snapshot: Option<Arc<backend::frame::Frame>>,
@@ -9741,9 +10972,9 @@ fn read_cells_opts(lua: &Lua, fname: &str, opts: mlua::Value, cb: bool, which: &
         .map_err(|e| predicate_error(fname, "opts.predicate", &o.predicate, &e))?;
     let spec = cells::CellSpec::new(o.cols.0 as u32, o.rows.0 as u32, pred).map_err(|m| err(format!("opts: {m}")))?;
     // The Region form's one strict reader, shared with `host.ocr.recognize`: a mistake raises, an
-    // empty client area is this call's `nil, reason`.
+    // empty client area is this call's `nil, err`.
     let given = region_lua::read(&region_value, "opts.region").map_err(err)?;
-    let mut rect = given.resolve().map_err(|u| u.to_string());
+    let mut rect = given.resolve().map_err(|u| u.error());
     if let Ok(r) = &rect {
         let px = r.w as u64 * r.h as u64;
         if px > cells::MAX_REGION_PIXELS {
@@ -9753,7 +10984,9 @@ fn read_cells_opts(lua: &Lua, fname: &str, opts: mlua::Value, cb: bool, which: &
                 region::Region::Rect(_) => return Err(err(why)),
                 // A window region's size is the window's, at run time: answered, like an empty
                 // client area, so the same call cannot raise only when the window is large.
-                region::Region::Window(..) => rect = Err(format!("at the window's current size {why}")),
+                region::Region::Window(..) => {
+                    rect = Err(HostError::with(&errors::screen::REGION_TOO_LARGE, format!("at the window's current size {why}")))
+                }
             }
         }
     }
@@ -9879,11 +11112,30 @@ pub(crate) fn one_value(v: mlua::Value) -> mlua::Result<mlua::MultiValue> {
     Ok(mlua::MultiValue::from_vec(vec![v]))
 }
 
+/// What `host.hotkey.register` answers for a spec it records nothing for: `nil, err`, or a raise
+/// for a mistake in the call (backend `KeyRefusal`).
+fn hotkey_refused(lua: &Lua, refusal: backend::KeyRefusal) -> mlua::Result<mlua::MultiValue> {
+    match refusal {
+        backend::KeyRefusal::Answer(e) => errors_lua::with_error(lua, mlua::Value::Nil, &e),
+        backend::KeyRefusal::Mistake(why) => Err(mlua::Error::external(why)),
+    }
+}
+
+/// What `host.input.post` and `host.input.send` answer: `true`, `false, err` for what only the
+/// moment decides, and a raise for a mistake in the call (backend `KeyRefusal`).
+fn key_answer(lua: &Lua, sent: Result<(), backend::KeyRefusal>) -> mlua::Result<mlua::MultiValue> {
+    match sent {
+        Ok(()) => errors_lua::done(lua, &Ok(())),
+        Err(backend::KeyRefusal::Answer(e)) => errors_lua::done(lua, &Err(e)),
+        Err(backend::KeyRefusal::Mistake(why)) => Err(mlua::Error::external(why)),
+    }
+}
+
 /// What one of those calls answers when it could not look: the value it has always returned
-/// then (`nil`, `false`, an empty list), and the reason as ONE value more. A caller that reads
-/// only the first value reads what it always did.
-pub(crate) fn with_reason(lua: &Lua, first: mlua::Value, why: String) -> mlua::Result<mlua::MultiValue> {
-    Ok(mlua::MultiValue::from_vec(vec![first, mlua::Value::String(lua.create_string(why)?)]))
+/// then (`nil`, `false`, an empty list), and the error value as ONE value more. A caller that
+/// reads only the first value reads what it always did.
+pub(crate) fn with_reason(lua: &Lua, first: mlua::Value, why: HostError) -> mlua::Result<mlua::MultiValue> {
+    errors_lua::with_error(lua, first, &why)
 }
 
 /// `host.screen.cells(opts, cb?) -> ({ cells, x, y, w, h }?, string?)`: in a handler it waits while
@@ -9999,7 +11251,7 @@ mod cells_binding_tests {
             "return { region = { window = { client = { x = 0, y = 0, w = 0, h = 0 } }, fraction = { 0, 0, 1, 1 } }, cols = 2, rows = 2, predicate = 'r >= 1' }",
         )
         .unwrap();
-        assert_eq!(c.rect, Err("the window's client area is empty (0x0)".to_string()));
+        assert_eq!(c.rect, Err(HostError::with(&errors::screen::CLIENT_EMPTY, "the window's client area is empty (0x0)".into())));
         // So is a window region past the pixel limit: its size is the window's, and corners of
         // the same size raise (every_mistake_in_opts_raises_naming_it).
         let c = opts(
@@ -10009,14 +11261,10 @@ mod cells_binding_tests {
         .unwrap();
         assert_eq!(
             c.rect,
-            Err("at the window's current size the region is 10000x5000, 50000000 pixels; the limit is 40000000".to_string())
-        );
-        // docs/api/screen.md lists it, with the numbers this call made written `…` (the other
-        // reasons are held to the page by image_search.rs, `the_hosts_own_reasons_are_listed`).
-        let listed = c.rect.clone().unwrap_err().replacen("10000", "…", 1).replacen("5000", "…", 1).replacen("50000000", "…", 1);
-        assert!(
-            include_str!("../../../docs/api/screen.md").contains(&format!("`{listed}`")),
-            "docs/api/screen.md does not list the reason `{listed}`"
+            Err(HostError::with(
+                &errors::screen::REGION_TOO_LARGE,
+                "at the window's current size the region is 10000x5000, 50000000 pixels; the limit is 40000000".into()
+            ))
         );
         // A pack's fractions read through `host.json.decode` land where the reader put them:
         // 59/600, written as the shortest text that reads back, starts at column 59, not 58.
@@ -10156,7 +11404,8 @@ fn find_module_dir(parent: &Path, id: &str) -> Option<PathBuf> {
         for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let p = entry.path();
             // A dot-folder is not a module: an install's staging folder (registry.rs,
-            // `install_one`), or a system's hidden folder. The same rule as the installed list.
+            // `install_plan_into`), or a system's hidden folder. The same rule as the installed
+            // list.
             if p.is_dir() && !entry.file_name().to_string_lossy().starts_with('.') {
                 if let Ok(m) = LoadedModule::load_dir(&p) {
                     if m.manifest.id == id {
@@ -10499,7 +11748,7 @@ mod focus_step_binding_tests {
     fn the_binding_builds_its_answer_with_focus_step_table() {
         const ELEMENT_LUA: &str = include_str!("element_lua.rs");
         let (_, text) = bindings(ELEMENT_LUA, "uia").into_iter().find(|b| b.0 == "focusStep").expect("host.element.focusStep");
-        assert!(text.contains("put(&sh, lua, idx, ElementAsk::FocusStep { hwnd, direction }, tail)"), "{text}");
+        assert!(text.contains("put(&*sh, lua, idx, ElementAsk::FocusStep { hwnd, direction }, tail)"), "{text}");
         let values = body(ELEMENT_LUA, "pub(crate) fn values(");
         assert!(values.contains("Some(step) => Value::Table(focus_step_table(lua, step.clone())?)"), "{values}");
         assert_eq!(values.matches("ElementAnswer::Step").count(), 1, "one way to build it");
@@ -10514,7 +11763,7 @@ mod focus_step_binding_tests {
 /// moves, rather than silently when the rule goes.
 #[cfg(test)]
 mod ocr_wiring_tests {
-    use super::{one_value, pixel_coords, region, region_arg_on, with_reason};
+    use super::{one_value, pixel_coords, region, region_arg_on, scaling_at, screen_scaling, with_reason};
     use crate::save::png_path_only;
     use mlua::Lua;
 
@@ -10524,8 +11773,10 @@ mod ocr_wiring_tests {
     const GAMEPAD: &str = include_str!("gamepad_api.rs");
     const SNAP: &str = include_str!("snapshot.rs");
     const OCR_LUA: &str = include_str!("ocr/lua.rs");
+    const REGION_LUA: &str = include_str!("region_lua.rs");
     const MAILBOX: &str = include_str!("mailbox.rs");
     const TIMERS: &str = include_str!("timers.rs");
+    const TAPS: &str = include_str!("taps.rs");
     const WEBVIEW_LUA: &str = include_str!("webview_lua.rs");
 
     /// The text of the item that starts with `sig`, up to its closing brace at its own
@@ -10566,7 +11817,7 @@ mod ocr_wiring_tests {
             "sh.backend.mouse_click_noactivate(w, x, y, button, idx)",
             "sh.backend.click_check(w, x, y)",
             "sh.backend.mouse_click_posted(w, x, y, button, c.move_pointer)",
-            "sh.acting.run(acting::Lane::Style, job, answer);",
+            "sh.acting.run_releasing(acting::Lane::Style, job, answer, release);",
             "sh.acting.answer_now(answer, result.clone());",
         ] {
             assert!(click.contains(part), "host.input.click: `{part}`");
@@ -10586,18 +11837,103 @@ mod ocr_wiring_tests {
         assert!(body(LIB, "fn stop_guard(&mut self)").contains("self.shared.give_back_activation_at_exit();"));
         let exit = body(LIB, "fn give_back_activation_at_exit(&self)");
         assert!(exit.contains("self.acting.run_and_wait(acting::Lane::Style, job, GIVE_BACK_AT_EXIT);"));
+        // A double-click on its own lane, waited for at the end before the held buttons are let go.
+        assert!(click.contains("sh.acting.run_releasing(acting::Lane::Gesture, job, answer, release);"));
+        let stop = body(LIB, "fn stop_guard(&mut self)");
+        assert!(stop.find("self.shared.end_gestures_at_exit();").unwrap() < stop.find("self.shared.release_all_held_buttons();").unwrap());
         // host.element.press: noted as acting and the input epoch turned over before it is asked,
         // as every other host.element question is — on the accessibility thread (element.rs).
         const ELEMENT_LUA: &str = include_str!("element_lua.rs");
         let press = bindings(ELEMENT_LUA, "uia").into_iter().find(|b| b.0 == "press").expect("host.element.press").1;
         let noted = press.find("sh.note_acting(lua, \"host.element.press\");").expect("host.element.press does not note acting");
         let bumped = press.find("sh.bump_input_epoch();").expect("host.element.press does not turn the input epoch over");
-        let asked = press.find("put(&sh, lua, idx, ElementAsk::Press { hwnd, name, ctype }, tail)").expect("host.element.press is not asked");
+        let asked = press.find("put(&*sh, lua, idx, ElementAsk::Press { hwnd, name, ctype }, tail)").expect("host.element.press is not asked");
         assert!(noted < asked && bumped < asked, "acting is noted before the press is asked");
         assert!(body(LIB, "fn install_host_api(").contains("element_lua::install(lua, &host, shared, idx)?;"));
         let new = body(LIB, "pub fn new() -> Result<Self>");
         let left = new.find("give_back_left_over_activation()").expect("the last run's styles are not given back");
         assert!(left < new.find("shared.reload_hotkey_id.set(").expect("the reload key"), "given back before any module loads");
+    }
+
+    /// `host.input.post` and `host.input.send`: `true` sent, `false, err` for what only the moment
+    /// decides, a raise with its sentence for a mistake in the call — and the stub, with no input to
+    /// send to, answers that the platform has none.
+    #[test]
+    fn a_key_sent_or_posted_answers_and_a_mistake_raises() {
+        use crate::backend::Backend;
+        use crate::errors::{common, input, HostError};
+        let lua = mlua::Lua::new();
+        let sent = crate::key_answer(&lua, Ok(())).unwrap();
+        assert_eq!((sent.len(), sent[0].as_boolean()), (1, Some(true)));
+        let refused = crate::key_answer(&lua, Err(crate::backend::KeyRefusal::Answer(HostError::of(&input::HIGHER)))).unwrap();
+        assert_eq!((refused.len(), refused[0].as_boolean()), (2, Some(false)));
+        lua.globals().set("err", refused[1].clone()).unwrap();
+        assert!(lua.load("return err.code == 'denied' and tostring(err) == \"the window's program runs with higher rights\"").eval::<bool>().unwrap());
+        let raised = crate::key_answer(&lua, Err(crate::backend::KeyRefusal::Mistake("unknown key 'F99'".into()))).unwrap_err().to_string();
+        assert!(raised.contains("unknown key 'F99'"), "{raised}");
+        // A parser's sentence is a mistake, through `?`.
+        let parsed: Result<(), crate::backend::KeyRefusal> = (|| {
+            Err::<(), String>("'Ctrl+' has no key".into())?;
+            Ok(())
+        })();
+        assert_eq!(parsed, Err(crate::backend::KeyRefusal::Mistake("'Ctrl+' has no key".into())));
+        let stub = crate::backend::stub::StubBackend::default();
+        let refused = stub.key_send("Ctrl+S");
+        assert_eq!(refused.answer, Err(crate::backend::KeyRefusal::Answer(HostError::of(&common::NOT_YET))));
+        assert!(!refused.went_out, "a refused send sent nothing");
+        // Taken, as a test lets it through: it went out; a spec that does not parse sent nothing.
+        stub.set_sends(true);
+        assert_eq!(stub.key_send("Ctrl+S"), crate::backend::KeySend { answer: Ok(()), went_out: true });
+        let mistake = stub.key_send("Ctrl+");
+        assert!(matches!(mistake.answer, Err(crate::backend::KeyRefusal::Mistake(_))) && !mistake.went_out);
+        stub.set_sends(false);
+        // Nor a window to post to (until 2026-10-24 it answered `Ok` and posted nothing); a key name
+        // that is not one raises there too.
+        assert_eq!(stub.key_post(1, "F5"), Err(crate::backend::KeyRefusal::Answer(HostError::of(&common::NOT_YET))));
+        assert!(matches!(stub.key_post(1, "Ctrl+S"), Err(crate::backend::KeyRefusal::Mistake(_))));
+        // The stub has no page window, no press, no posted click and no focus.
+        assert_eq!(stub.focus_window(1), Err(HostError::of(&common::NOT_YET)));
+        assert_eq!(stub.mouse_click_posted(1, 0, 0, crate::backend::MouseButton::Left, true), Err(HostError::of(&common::NOT_YET)));
+        assert!(stub.mouse_click_noactivate(1, 0, 0, crate::backend::MouseButton::Left, 0).is_err_and(|e| e == HostError::of(&common::NOT_YET)));
+    }
+
+    /// The stub's hotkeys: a spec that parses is answered `not_supported`, as the build for other
+    /// systems has none, and one that does not parse raises with the parser's words, as on Windows
+    /// and a Mac — through `hotkey_refused`, which raises a `Mistake`. Until 2026-10-24 the stub
+    /// answered both alike.
+    #[test]
+    fn the_stubs_hotkey_raises_for_a_spec_that_does_not_parse() {
+        use crate::backend::{Backend, KeyRefusal};
+        use crate::errors::hotkey;
+        let stub = crate::backend::stub::StubBackend::default();
+        let refused = stub.register_hotkey(1, "Ctrl+Shift+F9").unwrap_err();
+        assert!(matches!(&refused, KeyRefusal::Answer(e) if e.reason() == &hotkey::STUB), "{refused:?}");
+        for spec in ["Ctrl+Shfit+F9", "Ctrl+", "F99"] {
+            let mistake = stub.register_hotkey(1, spec).unwrap_err();
+            assert!(
+                matches!(&mistake, KeyRefusal::Mistake(why) if why.starts_with(&format!("could not parse the hotkey spec '{spec}': "))),
+                "{spec}: {mistake:?}"
+            );
+            assert!(matches!(stub.register_foreground_hotkey(1, spec), Err(KeyRefusal::Mistake(_))), "{spec}, foreground");
+            let lua = Lua::new();
+            assert!(crate::hotkey_refused(&lua, mistake).is_err(), "{spec}: raised, not answered");
+        }
+    }
+
+    /// `host.input.send` turns `host.inputEpoch()` over only when a key event went out, after the
+    /// send: one that raised, or was refused with nothing sent, acted on nothing and is noted
+    /// nowhere. Until 2026-10-24 it turned the counter over before anything was checked.
+    #[test]
+    fn a_send_turns_the_input_epoch_over_only_when_a_key_went_out() {
+        let api = body(LIB, "fn install_host_api(");
+        let send = bindings(api, "input").into_iter().find(|b| b.0 == "send").expect("host.input.send").1;
+        let asked = send.find("let sent = sh.backend.key_send(&combo);").expect("the send");
+        let gate = send.find("if sent.went_out {").expect("gated on what went out");
+        let noted = send.find("sh.note_acting(lua, \"host.input.send\");").expect("noted");
+        let bumped = send.find("sh.bump_input_epoch();").expect("turned over");
+        assert!(asked < gate && gate < noted && gate < bumped, "{send}");
+        assert_eq!(send.matches("bump_input_epoch").count(), 1, "{send}");
+        assert!(send.contains("key_answer(lua, sent.answer)"), "{send}");
     }
 
     /// Every `host.input` call that acts, and `host.window.focus`, acts at once and notes it
@@ -10674,9 +12010,9 @@ mod ocr_wiring_tests {
         assert!(open.contains("self.elements.settle(out);"));
         assert!(body(LIB, "fn discard(&self, _idx: usize, ev: Event, why: mailbox::Why)").contains("Event::Element { out, .. } => self.elements.settle(out),"));
         const ELEMENT_LUA: &str = include_str!("element_lua.rs");
-        assert!(body(ELEMENT_LUA, "fn ask_here(").contains("if waited.program && kept(ask) {"));
-        let put = body(ELEMENT_LUA, "fn put(");
-        let replaced = put.find("sh.elements.replace(owner, key);").expect("a key replaces nothing");
+        assert!(body(ELEMENT_LUA, "fn ask_here<").contains("if waited.program && kept(ask) {"));
+        let put = body(ELEMENT_LUA, "fn put<");
+        let replaced = put.find("sh.elements().replace(owner, key);").expect("a key replaces nothing");
         assert!(replaced < put.find("match tail.cb {").expect("the forms"), "before every form, the cached and the waited ones too");
     }
 
@@ -10794,8 +12130,9 @@ mod ocr_wiring_tests {
     #[test]
     fn a_snapshot_callback_reserves_by_the_form_and_gives_a_refused_charge_back() {
         let f = body(SNAP, "pub(crate) fn submit_snap<");
-        // The budget by the form the region was given in: a window region's overrun is answered.
-        assert!(f.contains("reserve_by_form(lua, h.snap_bytes(), reservation_for(*r, change), fname, ask.window, true)?"));
+        // The budget by the form the region was given in: an overrun is answered, a window
+        // region's message as its size limit's begins.
+        assert!(f.contains("reserve_by_form(lua, h.snap_bytes(), reservation_for(*r, change), ask.window, true)?"));
         assert!(body(SNAP, "fn ask(self) -> Ask {").contains("let window = matches!(self.form, region::Region::Window(..));"));
         // A request the application's limit refuses gives its charge back before it is queued.
         let refused = &f[f.find("if let Some(why) = refused {").expect("the refusal")..];
@@ -10832,7 +12169,7 @@ mod ocr_wiring_tests {
             "fn on_hotkey(&mut self",
             "fn on_gamepad(&mut self",
             "fn on_window_activate(&mut self",
-            "fn on_focus_change(&mut self",
+            "fn focus_round(&mut self",
             "fn dispatch_initial(&self)",
         ] {
             assert!(
@@ -10892,8 +12229,11 @@ mod ocr_wiring_tests {
         assert!(body(LIB, "pub(crate) fn cells_ask(").contains("read_cells_opts(lua, fname, opts, cb, which)?"));
         assert!(body(LIB, "fn match_cells_fn(").contains("cells_ask(lua, MATCH_CELLS, opts, Some(states), true)?"), "matchCells' callback form");
         assert!(body(LIB, "fn read_cells_opts(").contains("region_lua::read(&region_value"));
-        // `recognize`, both its forms: the strict reader, under its name.
-        assert!(body(OCR_LUA, "fn region(").contains("region_lua::read(v, what).map_err(bad)"));
+        // `recognize`, both its forms: the strict reader, under its name — but for corners with no
+        // area, which it answers (D5 of the typed-errors plan).
+        assert!(body(OCR_LUA, "fn region(").contains("region_lua::read_or_empty(v, what).map_err(bad)"));
+        assert!(REGION_LUA.contains("pub(crate) fn read_or_empty(v: &Value, what: &str) -> Result<Region, String> {\n    read_with(v, what, region::corners_or_empty)\n}"));
+        assert!(REGION_LUA.contains("pub(crate) fn read(v: &Value, what: &str) -> Result<Region, String> {\n    read_with(v, what, region::corners)\n}"));
         assert!(body(OCR_LUA, "fn bad(").contains("format!(\"host.ocr.recognize: {msg}\")"));
         assert!(body(LIB, "fn region_arg(").contains("region_arg_on("));
         assert!(body(LIB, "fn region_arg_on(").contains("region_lua::read_loose("));
@@ -10960,7 +12300,8 @@ mod ocr_wiring_tests {
             assert!(!b.contains("template_store::open(") && !b.contains(".make()") && !b.contains("image::open("), "`{f}`");
         }
         assert!(body(IMAGES, "fn template_file(").contains("template_store::header(&full)"));
-        assert!(body(IMAGES, "fn locate_in(").contains("template_store::locate(root.join(path))"));
+        let locate = body(IMAGES, "fn locate_in(");
+        assert!(locate.contains("template_store::in_package(root, &full)") && locate.contains("template_store::locate(full)"));
         assert!(body(IMAGES, "pub(crate) fn template(").contains("queue_preparation(&*sh, p)"), "a handle's picture is queued for the image worker at the call");
         assert!(!LIB.contains(concat!("fn load_", "template(")), "the event loop's template cache is back");
     }
@@ -11062,7 +12403,7 @@ mod ocr_wiring_tests {
         );
         assert_eq!(
             read("return { window = { client = { x = 0, y = 0, w = 0, h = 0 } }, fraction = { 0, 0, 1, 1 } }").unwrap(),
-            Err("the window's client area is empty (0x0)".to_string()),
+            Err(crate::errors::HostError::with(&crate::errors::screen::CLIENT_EMPTY, "the window's client area is empty (0x0)".into())),
             "a minimised window is answered"
         );
         assert_eq!(read("return nil").unwrap(), Ok(rect(0, 0, 1920, 1080)), "no region");
@@ -11128,18 +12469,73 @@ mod ocr_wiring_tests {
         assert!(pixel.contains("crate::pixel_coords(lua, a, b)?"), "host.screen.pixel reads its numbers another way");
     }
 
+    /// `host.screen.scaling`: a table is a window, its `id` alone read; two numbers are a point, read
+    /// as `pixel(x, y)` reads them; anything else raises, naming what it got, and so does anything
+    /// after the window or the point. The answer is a new table `{ scale, system }`, or `nil, err`
+    /// with the platform's error — the build for other systems has none — and the backend is asked
+    /// about exactly the place given. Registered under its name, and asked nothing else.
+    #[test]
+    fn scaling_reads_a_point_or_a_window_and_answers_a_table_or_why_not() {
+        use crate::backend::{DisplayScaling, ScalingAt};
+        let lua = Lua::new();
+        let args = |src: &str| -> Vec<mlua::Value> { lua.load(format!("return {src}")).eval::<mlua::MultiValue>().unwrap().into_vec() };
+        for (src, want) in [
+            ("10, 20", ScalingAt::Point(10, 20)),
+            ("1.9, -2.7", ScalingAt::Point(1, -2)),
+            ("'12', '34'", ScalingAt::Point(12, 34)),
+            ("{ id = 655430 }", ScalingAt::Window(655430)),
+            ("{ id = 70, class = 'KalliGuiWin', client = { x = 248, y = 60, w = 1394, h = 898 } }", ScalingAt::Window(70)),
+            ("{ id = 70 }, nil", ScalingAt::Window(70)),
+            ("10, 20, nil", ScalingAt::Point(10, 20)),
+        ] {
+            assert_eq!(scaling_at(&lua, &args(src)).unwrap(), want, "{src}");
+        }
+        for (src, want) in [
+            ("10", "y must be a number within the coordinate range (-2147483648 to 2147483647), got nothing"),
+            ("1e10, 0", "x must be a number within the coordinate range (-2147483648 to 2147483647), got 10000000000"),
+            ("{}", "the window's id must be a number, got nothing"),
+            ("{ id = 'w' }", "the window's id must be a number, got the string \"w\""),
+            ("true", "takes a point, x and y, or a window table, not a boolean"),
+            ("nil", "takes a point, x and y, or a window table, not nothing"),
+            ("{ id = 70 }, 5", "takes nothing after the window, got 5"),
+            ("10, 20, {}", "takes nothing after the point, got a table"),
+        ] {
+            let e = scaling_at(&lua, &args(src)).expect_err(src).to_string();
+            assert!(e.contains(&format!("host.screen.scaling: {want}")), "{src}: {e}");
+        }
+        let stub = crate::backend::stub::StubBackend::default();
+        let answer = |src: &str| screen_scaling(&lua, &stub, mlua::MultiValue::from_vec(args(src))).unwrap().into_vec();
+        let none = answer("100, 200");
+        assert_eq!(none.len(), 2);
+        assert!(none[0].is_nil());
+        lua.globals().set("err", none[1].clone()).unwrap();
+        assert!(lua.load("return err.code == 'not_supported' and tostring(err) == 'not supported on this platform yet'").eval::<bool>().unwrap());
+        stub.set_scaling(Some(DisplayScaling { scale: 1.25, system: 1.0 }));
+        let got = answer("{ id = 70 }");
+        assert_eq!(got.len(), 1, "one value, nothing after it");
+        lua.globals().set("s", got[0].clone()).unwrap();
+        assert!(lua.load("return s.scale == 1.25 and s.system == 1").eval::<bool>().unwrap());
+        assert_eq!(stub.take_scaling_asked(), [ScalingAt::Point(100, 200), ScalingAt::Window(70)]);
+        assert!(screen_scaling(&lua, &stub, mlua::MultiValue::from_vec(args("true"))).is_err());
+        assert!(stub.take_scaling_asked().is_empty(), "a mistake asks nothing");
+        let api = body(LIB, "fn install_host_api(");
+        let scaling = bindings(api, "screen").into_iter().find(|b| b.0 == "scaling").expect("host.screen.scaling").1;
+        assert!(scaling.contains("host_call!(\"host.screen.scaling\");"));
+        assert!(scaling.contains("screen_scaling(lua, &*sh.backend, args)"));
+    }
+
     /// The older calls answer as they always did when they look — ONE value, nothing after it —
-    /// and add the reason as one value more when they could not. Held for every one of them,
+    /// and add the error value as one value more when they could not. Held for every one of them,
     /// since a trailing `nil` after a success would change what `f(host.screen.pixel(x, y))` or
     /// `table.insert(t, host.screen.imageSearch(p))` passes on.
     #[test]
     fn the_older_calls_add_a_reason_and_nothing_else() {
         let lua = Lua::new();
         assert_eq!(one_value(mlua::Value::Boolean(true)).unwrap().len(), 1);
-        let told = with_reason(&lua, mlua::Value::Nil, "screen capture failed".into()).unwrap().into_vec();
+        let told = with_reason(&lua, mlua::Value::Nil, crate::backend::capture_failed()).unwrap().into_vec();
         assert_eq!(told.len(), 2);
         assert!(told[0].is_nil());
-        assert_eq!(told[1].as_string().unwrap().to_string_lossy(), "screen capture failed");
+        assert_eq!(crate::errors_lua::message_of(&lua, &told[1]).unwrap().as_deref(), Some("screen capture failed"));
         // `save` and `saveMarked` build their answers in save.rs, wherever they were made.
         let saved = body(SAVE, "pub(crate) fn save_values(");
         assert!(saved.contains("one_value(") && saved.contains("with_reason(lua, "), "save and saveMarked");
@@ -11250,10 +12646,11 @@ mod ocr_wiring_tests {
     #[test]
     fn every_event_site_goes_through_the_mailbox() {
         for (sig, call) in [
-            ("fn on_hotkey(&mut self", "mailbox::deliver(self.shared, owner, &lua, Event::Hotkey"),
+            ("fn on_hotkey(&mut self", "hotkey_arrive_in(self.shared, &self.shared.hotkeys, id, press);"),
+            ("pub(crate) fn hotkey_arrive_in<", "Some(taps::hand_on(h, key, owner, &lua, ev"),
             ("fn on_key(&mut self", "captures::arrive(self.shared"),
             ("fn on_window_activate(&mut self", "mailbox::deliver(self.shared, idx, &m.lua, ev)"),
-            ("fn on_focus_change(&mut self", "mailbox::deliver(self.shared, idx, &m.lua, Event::Focus)"),
+            ("fn focus_round(&mut self", "mailbox::deliver(self.shared, idx, &m.lua, Event::Focus { entered: entered.clone() })"),
             ("fn dispatch_initial(&self)", "mailbox::deliver(shared, idx, lua, Event::Initial"),
             ("fn fire_due_timers(&self)", "mailbox::deliver(self, idx, &lua, Event::After { token })"),
             ("fn fire_on_change(", "mailbox::deliver_later(self, owner, &lua, ev)"),
@@ -11267,6 +12664,11 @@ mod ocr_wiring_tests {
         assert!(body(SNAP, "pub(crate) fn fire_snaps<").contains("mailbox::deliver(h, idx, &lua, Event::Snapshot"));
         assert!(body(OCR_LUA, "pub(crate) fn fire<H: MailHost>(h: &H)").contains("mailbox::deliver(h, idx, &lua, Event::Read"));
         assert!(body(TIMERS, "pub(crate) fn fire_due(").contains("deliver(Due::Once { token, idx, lua });"));
+        // A press counted, and a sequence a `taps = "final"` binding heard once it was over, the tick's.
+        assert!(body(TAPS, "pub(crate) fn hand_on<").contains("Handed::Delivered(mailbox::deliver(h, owner, lua, ev))"));
+        assert!(body(TAPS, "fn deliver_waiting<").contains("mailbox::deliver(h, w.owner, &w.lua, ev);"));
+        assert!(body(LIB, "fn fire_due_timers(&self)").contains("taps::tick(self);"));
+        assert!(body(TAPS, "pub(crate) fn tick<").contains("let taken = h.key_backend().input_taken_at().unwrap_or_else(Instant::now);"));
         // The one place a module's own onChange runs inside its own set: the caller's VM.
         let set = bindings(body(LIB, "fn install_host_api("), "settings_api").into_iter().find(|b| b.0 == "set").expect("set").1;
         assert!(set.contains("sh.fire_on_change(idx, &key, &v, old.as_ref(), Some(caller));"));
@@ -11392,23 +12794,29 @@ mod ocr_wiring_tests {
     fn a_foreground_hotkey_arrives_as_every_hotkey_does() {
         const WINDOWS: &str = include_str!("backend/windows.rs");
         assert!(body(WINDOWS, "unsafe extern \"system\" fn hotkey_wndproc(")
-            .contains("locked(&HOTKEY_QUEUE).push((wparam as i32, Route::Os { time }, LET_THROUGH.load(Ordering::Relaxed)));"));
+            .contains("locked(&HOTKEY_QUEUE).push((wparam as i32, Route::Os { time }, through()));"));
         let pump = body(WINDOWS, "fn pump_pending(&self, events: &mut dyn HostEvents)");
-        let each = &pump[pump.find("for (id, route, seq) in hotkeys {").unwrap_or_else(|| panic!("no loop over the hotkeys: {pump}"))..];
+        let each = &pump[pump.find("for (id, route, (seq, taps_seq)) in hotkeys {").unwrap_or_else(|| panic!("no loop over the hotkeys: {pump}"))..];
         let each = &each[..each.find("\n        }\n").expect("the end of the loop over the hotkeys")];
         let (stamp, settled, on_hotkey) = (
             each.find("matches!(route, Route::Os { time } if super::tick_not_after(time, drop_until as u32))").expect("the stall's drop"),
-            each.find("if settle_hotkey(id, route) {").expect("the pairing"),
-            each.find("events.on_hotkey(id, seq);").expect("not handed on"),
+            each.find("if let Some(own) = settle_hotkey(id, route) {").expect("the pairing"),
+            each.find("events.on_hotkey(id, super::HotkeyPress { seq, taps_seq, own, at: tick_instant(route.time()) });").expect("not handed on"),
         );
+        // The queues are taken after the moment the tick measures a `"final"` sequence's end by.
+        let taken = pump.find("INPUT_TAKEN.with(|t| t.set(Some(Instant::now())));").expect("the moment noted");
+        assert!(taken < pump.find("locked(&HOTKEY_QUEUE).drain(..)").unwrap() && taken < pump.find("locked(&KEY_QUEUE)").unwrap());
         assert!(stamp < settled && settled < on_hotkey, "{each}");
         assert!(each[settled..on_hotkey].contains("if stalled {\n                    late.push(id);\n                } else {"), "{each}");
         assert!(!each.to_lowercase().contains("foreground"), "the pump treats a foreground hotkey apart: {each}");
         assert!(!body(LIB, "fn on_stall_hotkeys_dropped(").contains("foreground"));
         let on = body(LIB, "fn on_hotkey(&mut self");
         assert!(!on.contains("foreground"), "on_hotkey treats a foreground hotkey apart: {on}");
-        assert!(on.contains("mailbox::deliver(self.shared, owner, &lua, Event::Hotkey { id, owner, front, seq, binding, spec });"));
-        for sig in ["fn open_hotkey(", "pub(crate) fn open_hotkey_in<"] {
+        assert!(on.contains("hotkey_arrive_in(self.shared, &self.shared.hotkeys, id, press);"));
+        let arrive = body(LIB, "pub(crate) fn hotkey_arrive_in<");
+        assert!(arrive.contains("Some(taps::hand_on(h, key, owner, &lua, ev, t.mode, false, press.at + within))"));
+        assert!(body(TAPS, "pub(crate) fn hand_on<").contains("Handed::Delivered(mailbox::deliver(h, owner, lua, ev))"));
+        for sig in ["fn open_hotkey(", "pub(crate) fn open_hotkey_in<", "pub(crate) fn hotkey_arrive_in<"] {
             let open = body(LIB, sig);
             assert!(!open.contains("foreground"), "{sig} treats a foreground hotkey apart: {open}");
         }
@@ -11425,7 +12833,7 @@ mod ocr_wiring_tests {
         let lane = deliver.find("let _prio = enter_priority(lane);").expect("no lane");
         assert!(lane < deliver.find("mailbox::deliver(h, owner, lua, Event::Page { page, build, call });").expect("not through the mailbox"));
         let hand_on = body(WEBVIEW_LUA, "pub(crate) fn hand_on<H: PageHost>(");
-        for f in ["loaded(h, page, build)", "load_failed(h, page, build, &why)", "message(h, page, build, text)", "closed(h, page, build, why)"] {
+        for f in ["loaded(h, page, build)", "load_failed(h, page, build, &why)", "message(h, page, build, text)", "closed(h, page, build, why, detail)"] {
             assert!(hand_on.contains(f), "{f}");
         }
         let open = body(LIB, "fn open(&self, idx: usize, lua: &Lua, ev: Event) -> Opened");
@@ -11563,7 +12971,7 @@ mod ocr_wiring_tests {
             let at = tick.find(round).unwrap_or_else(|| panic!("no recheck round: {round}"));
             assert!(tick[at..].trim_start_matches(round).trim_start().starts_with(settle), "a stop in the recheck round waits a tick: {round}");
         };
-        after_recheck(headless, concat!("self.on_focus", "_change();"), concat!("self.shared.settle", "_stops();"));
+        after_recheck(headless, concat!("self.recheck", "_round();"), concat!("self.shared.settle", "_stops();"));
         assert_eq!(LIB.matches(concat!("shared.settle", "_stops();")).count(), 4, "each tick, and each tick's recheck round");
         // The GUI tick settles them after the page events and the report of the window in front,
         // and its overrun line names their share last.
@@ -11574,7 +12982,7 @@ mod ocr_wiring_tests {
             run.find(concat!("shared.settle", "_stops();")).expect("the GUI tick settles no stop"),
         );
         assert!(pages < settle && initial < settle);
-        after_recheck(run, concat!("dispatcher.on_focus", "_change();"), concat!("shared.settle", "_stops();"));
+        after_recheck(run, concat!("dispatcher.recheck", "_round();"), concat!("shared.settle", "_stops();"));
         assert!(LIB.contains(concat!(", stopped modules {stops_", "ms}) — {hazard}")), "the overrun line does not name the stops' share");
         assert!(body(LIB, "fn sync_enabled_into_store(").contains("stops::stored_enabled("));
         let enable = body(LIB, "fn apply_enabled(");
@@ -11698,8 +13106,9 @@ mod ocr_wiring_tests {
         assert!(held("mouseDown").contains("sh.hold_button(idx, button);"));
         // `held` answers the same record, for the module asking.
         assert!(held("held").contains("held_names(&sh.held_buttons.borrow(), idx)"));
-        for name in ["mouseUp", "click", "drag"] {
-            assert!(held(name).contains("sh.let_go_button(idx, button);"), "host.input.{name} does not let go of its button");
+        assert!(held("mouseUp").contains("sh.let_go_button(idx, button);"), "host.input.mouseUp does not let go of its button");
+        for name in ["click", "drag"] {
+            assert!(held(name).contains("sh.after_release(idx, button, &"), "host.input.{name} does not let go of its button");
         }
         assert!(body(LIB, "fn after_toggle(").contains("self.release_held_buttons(idx, \"it was disabled\");"));
         assert!(body(LIB, "fn purge_module(").contains("self.release_held_buttons(idx, \"it was reloaded\");"));
@@ -11709,6 +13118,123 @@ mod ocr_wiring_tests {
         assert!(populate.contains("vm_guard::name_chunk(lua, &dep_name, dep_id, dep_rel);"));
         assert!(populate.contains("vm_guard::name_chunk(lua, &entry.display().to_string(), id, &module.manifest.entry);"));
         assert!(body(LIB, "fn install_include(").contains("vm_guard::name_chunk(lua, &key, &owner,"));
+    }
+
+    /// The calls that act through the system's input answer what it did not take or make — `true`,
+    /// or `false, err` — and keep the record of held buttons by what was made: a press not made is
+    /// not held, and a release not made leaves its button held, for the module to let go of again
+    /// or the host as the module stops; a release the host makes itself and the system refuses is
+    /// said in the log.
+    #[test]
+    fn the_input_calls_answer_and_keep_the_record_by_what_was_made() {
+        let api = body(LIB, "fn install_host_api(");
+        let input = bindings(api, "input");
+        let of = |name: &str| input.iter().find(|b| b.0 == name).unwrap_or_else(|| panic!("host.input.{name}")).1;
+        for name in ["move", "mouseDown", "mouseUp", "drag", "scroll", "text"] {
+            assert!(of(name).contains("acting::outcome_values(lua, "), "host.input.{name} answers nothing");
+            assert!(!of(name).contains("Ok(())"), "host.input.{name} answers nothing");
+        }
+        assert!(of("mouseDown").contains("if pressed.is_ok() {\n                sh.hold_button(idx, button);"));
+        assert!(of("mouseUp").contains("if released.is_ok() {\n                sh.let_go_button(idx, button);"));
+        assert!(of("drag").contains("sh.after_release(idx, button, &dragged, None);"));
+        assert!(of("click").contains("let made = sh.backend.mouse_click(x, y, button);"));
+        assert!(of("click").contains("sh.after_release(idx, button, &made, None);"));
+        // F7: the platform writes what the click lands in before it goes, once and twice, after the
+        // window's check and only through the input.
+        let click = of("click");
+        let noted = |at: &str| click[..click.find(at).unwrap()].rfind("sh.backend.note_click(x, y, c.window);");
+        assert!(noted("let made = sh.backend.mouse_click(x, y, button);").is_some_and(|n| n > click.find("Ok(None) => match").unwrap()));
+        assert!(noted("sh.backend.mouse_double_click(").is_some_and(|n| n > click.find("sh.backend.click_check(w, x, y)").unwrap()));
+        assert_eq!(click.matches("sh.backend.note_click(").count(), 2, "a posted or no-activate click is no click through the input");
+        // A no-activate click lets go of nothing at the call: its outcome decides, on a later tick,
+        // with the module's presses at the hand-over.
+        let click = of("click");
+        let handed = &click[click.find("Ok(Some(job)) => {").unwrap()..click.find("Ok(None) => match").unwrap()];
+        assert!(!handed.contains("let_go_button") && !handed.contains("after_release"), "{handed}");
+        assert!(handed.contains("let release = acting::Release { idx, button, presses: sh.presses_of(idx) };"));
+        assert!(handed.contains("sh.acting.run_releasing(acting::Lane::Style, job, answer, release);"));
+        let fired = body(LIB, "fn fire_acted(&self)");
+        let at = fired.find("self.after_release(r.idx, r.button, &due.result, Some(r.presses));").expect("the outcome decides what is held");
+        assert!(at < fired.find("let Some(answer) = due.answer else { continue };").unwrap(), "answered or not");
+        assert!(body(LIB, "fn hold_button(&self, idx: usize, button: MouseButton)").contains("*self.presses.borrow_mut().entry(idx).or_default() += 1;"));
+        // And the rule's word is what is done to the record (`held_after` is tested on its own).
+        let after = body(LIB, "fn after_release(&self, idx: usize, button: MouseButton, made: &Result<(), HostError>, presses: Option<u64>)");
+        assert!(after.contains("let pressed_since = presses.is_some_and(|p| self.presses_of(idx) != p);"));
+        assert!(after.contains("match held_after(made, pressed_since, running) {"));
+        assert!(after.contains("Held::LetGo => self.let_go_button(idx, button),"));
+        assert!(after.contains("Held::Hold => self.hold_button(idx, button),"));
+        assert!(after.contains("Held::Keep => {}"));
+        assert!(after.contains("Held::ReleaseNow => {\n                self.hold_button(idx, button);\n                self.release_held_buttons(idx, "));
+        let release = body(LIB, "fn release_held_buttons(&self, idx: usize, why: &str)");
+        assert!(release.contains("match self.backend.mouse_up(x, y, b) {") && release.contains("could not release the {name} mouse button"));
+        // The stub makes nothing and says it made it, as its `post` does.
+        use crate::backend::{Backend, MouseButton};
+        let stub = crate::backend::stub::StubBackend::default();
+        assert_eq!(stub.mouse_move(1, 2), Ok(()));
+        assert_eq!(stub.mouse_click(1, 2, MouseButton::Left), Ok(()));
+        assert_eq!(stub.mouse_drag(1, 2, 3, 4, MouseButton::Left), Ok(()));
+        assert_eq!(stub.mouse_down(1, 2, MouseButton::Right), Ok(()));
+        assert_eq!(stub.mouse_up(1, 2, MouseButton::Right), Ok(()));
+        assert_eq!(stub.mouse_scroll(1, 2, 60), Ok(()));
+        assert_eq!(stub.type_text("hello"), Ok(()));
+    }
+
+    /// `host.input.click`'s `clicks = 2`: its window checked first, then the backend's job for the
+    /// gesture, with the user's double-click time; noted as acting and the input epoch turned over
+    /// only once it is handed over, to the input-gesture lane with the module's presses for its
+    /// release — so nothing is let go at the call, and the outcome decides on a later tick, as a
+    /// no-activate click's does; a refusal at the call answered to the callback too, and logged with
+    /// its window. The end of the application waits for that lane, where it was started, for the
+    /// gesture in flight only and a bounded time. And the build for other systems hands over a job
+    /// that makes nothing.
+    #[test]
+    fn a_double_click_is_handed_to_the_gesture_lane_after_its_window_check() {
+        let api = body(LIB, "fn install_host_api(");
+        let click = bindings(api, "input").into_iter().find(|b| b.0 == "click").expect("host.input.click").1;
+        let from = click.find("if c.clicks == 2 {").expect("the double-click's branch");
+        let to = click.find("let ready: Result<Option<backend::ActJob>, errors::HostError>").expect("the other ways");
+        assert!(from < to, "before the other ways");
+        let double = &click[from..to];
+        let checked = double.find(".map_or(Ok(()), |w| sh.backend.click_check(w, x, y))").expect("the window checked");
+        let made = double.find("sh.backend.mouse_double_click(x, y, button, sh.backend.double_click_time())").expect("the job");
+        let noted = double.find("sh.note_acting(lua, \"host.input.click\");").expect("noted");
+        let bumped = double.find("sh.bump_input_epoch();").expect("turned over");
+        let handed = double.find("sh.acting.run_releasing(acting::Lane::Gesture, job, answer, release);").expect("handed over");
+        assert!(checked < made && made < noted && noted < bumped && bumped < handed, "{double}");
+        assert!(double.contains("let release = acting::Release { idx, button, presses: sh.presses_of(idx) };"));
+        assert!(!double.contains("after_release") && !double.contains("let_go_button"), "nothing let go at the call");
+        let refused = &double[double.find("Err(why) => {").expect("refused")..];
+        assert!(refused.contains("double-click at {x},{y} for window {w} refused: {why}"));
+        assert!(refused.contains("sh.acting.answer_now(answer, Err(why.clone()));"));
+        assert!(!refused.contains("bump_input_epoch") && !refused.contains("note_acting"), "a refusal is no input");
+        let end = body(LIB, "fn end_gestures_at_exit(&self)");
+        assert!(end.contains("if self.acting.started(acting::Lane::Gesture) {"));
+        assert!(end.contains("self.acting.end_and_wait(acting::Lane::Gesture, GESTURE_AT_EXIT);"));
+        use crate::backend::{Backend, MouseButton};
+        let stub = crate::backend::stub::StubBackend::default();
+        let job = stub.mouse_double_click(1, 2, MouseButton::Right, std::time::Duration::from_millis(500)).expect("handed over");
+        assert_eq!(job(), Ok(()));
+    }
+
+    /// What a click or a drag does to the record of what its module holds, by what it made: a
+    /// release made lets go, unless a press came between a no-activate click and its outcome; a
+    /// press whose release Windows refused is held, or let go of at once for a module that no longer
+    /// runs; anything else not made leaves the record as it was.
+    #[test]
+    fn a_click_or_a_drag_keeps_the_record_by_what_it_made() {
+        use super::{held_after, Held};
+        use crate::errors::{input, HostError};
+        let left = Err(HostError::with(&input::LEFT_DOWN, "Windows took the press but not its release (error 5): the button is still down".into()));
+        let not_taken = Err(HostError::with(&input::NOT_TAKEN, "Windows did not take the input (error 5)".into()));
+        let not_placed = Err(HostError::with(&input::NOT_PLACED, "Windows did not put the pointer there (error 5)".into()));
+        assert_eq!(held_after(&Ok(()), false, true), Held::LetGo);
+        assert_eq!(held_after(&Ok(()), true, true), Held::Keep, "a press since may have come after the release");
+        assert_eq!(held_after(&left, false, true), Held::Hold);
+        assert_eq!(held_after(&left, true, true), Held::Hold);
+        assert_eq!(held_after(&left, false, false), Held::ReleaseNow);
+        assert_eq!(held_after(&not_taken, false, true), Held::Keep);
+        assert_eq!(held_after(&not_placed, false, true), Held::Keep);
+        assert_eq!(held_after(&Err(HostError::of(&crate::errors::common::WINDOW_GONE)), false, true), Held::Keep);
     }
 
     /// `host.input.held()` answers the asking module's own buttons from the host's record, in the
@@ -11882,6 +13408,7 @@ mod ocr_wiring_tests {
             "lib.rs: install_include",
             // The host's own Luau.
             "lib.rs: install_window_prelude",
+            "errors_lua.rs: metatables",
             "lib.rs: has_triggers",
             "lib.rs: trigger_seq",
             "lib.rs: wants_initial",
@@ -11918,11 +13445,17 @@ mod ocr_wiring_tests {
     /// on the tap's thread and notes a pin. And its line says it waited only when it did.
     #[test]
     fn a_hotkey_notes_the_window_in_front_without_asking_the_application() {
-        let on = body(LIB, "fn on_hotkey(&mut self");
-        assert!(on.contains("mailbox::busy(self.shared, owner).then(|| self.shared.backend.key_front())"), "{on}");
-        assert!(!on.contains(concat!("backend.resolve_key", "_scope()")), "{on}");
-        assert!(body(LIB, "fn open_hotkey(").contains("open_hotkey_in(self, &self.hotkeys, id, owner, front, seq, binding, spec)"));
-        assert!(on.contains("Event::Hotkey { id, owner, front, seq, binding, spec }"), "the press's count goes with it");
+        let on = body(LIB, "pub(crate) fn hotkey_arrive_in<");
+        assert!(on.contains("(fin || mailbox::busy(h, owner)).then(|| h.key_backend().key_front())"), "{on}");
+        assert!(!on.contains(concat!("resolve_key", "_scope()")), "{on}");
+        assert!(body(LIB, "fn open_hotkey(").contains("open_hotkey_in(self, &self.hotkeys, id, owner, front, seq, binding, spec, press)"));
+        assert!(
+            on.contains("Event::Hotkey { id, owner, front, seq: press.seq, binding, spec, press: taps::Press { count: n, ended: fin } }"),
+            "the press's count of keys let through goes with it, and its count of quick repeats"
+        );
+        // Noted for a sequence kept for its end as well; handed on as a busy module's press only when
+        // its module is busy by then.
+        assert!(body(TAPS, "fn deliver_waiting<").contains("if !mailbox::busy(h, w.owner) {\n            *front = None;"));
         let open = body(LIB, "pub(crate) fn open_hotkey_in<");
         assert!(open.contains("let queued = front.is_some();"));
         assert!(open.contains("captures::moved_line(&h.key_module_id(owner), spec, queued)"));
@@ -12117,8 +13650,8 @@ mod uptime_wiring_tests {
         // was ended.
         let filed = body(IMAGES, "fn file_callback<");
         assert!(filed.contains("oldest_over_cap(&im.pending.borrow(), owner, IMAGE_PER_OWNER)"));
-        assert!(filed.contains("if im.end(old, why.clone()) {\n            h.note_image_crowding(owner, &why);"));
-        assert!(body(IMAGES, "fn end(&self, id: u64, why: String) -> bool {").contains("self.ready.borrow_mut().push((p, outcome));"));
+        assert!(filed.contains("if im.end(old, why.clone()) {\n            h.note_image_crowding(owner, why.message());"));
+        assert!(body(IMAGES, "fn end(&self, id: u64, why: HostError) -> bool {").contains("self.ready.borrow_mut().push((p, outcome));"));
         let crowding = body(OCR_LUA, "fn note_image_crowding(&self, idx: usize, why: &str) {\n        let who");
         assert!(crowding.contains("self.error_repeats.borrow_mut().note(&key, std::time::Instant::now())"));
         assert!(crowding.contains("crate::logging::Said::Summary { count, over } =>"), "the summary is written");
@@ -12435,8 +13968,8 @@ mod quit_key_wiring_tests {
     /// The quit key ends the application where the window's and the tray's Quit end it: one
     /// `quit` in gui.rs for all three, which inside a modal dialog ends the dialog and asks again
     /// (the steps are tested in gui.rs), the key's request taken by the tick right after the pump
-    /// that answered it, its sentence said before the request, a reload asked for meanwhile not
-    /// answered, and on the way out the settings saved, the keys given back, and then what is
+    /// that answered it, its sentence said right after the request, a reload asked for meanwhile
+    /// not answered, and on the way out the settings saved, the keys given back, and then what is
     /// still waiting to be said handed over. None of it can run in a test — the window loop is
     /// wxWidgets', and `Shared` opens the speech engines — so it is checked where it is written.
     #[test]
@@ -12449,7 +13982,12 @@ mod quit_key_wiring_tests {
             quit.contains("QuitStep::EndDialog(dialog) => {\n                crate::instance::request_quit();\n                dialog.end_modal(ID_CANCEL);\n            }"),
             "inside a dialog: asked again, then the dialog ended\n{quit}"
         );
-        assert!(quit.ends_with("crate::instance::begin_quit();\n                app.exit_main_loop()\n            }"), "{quit}");
+        assert!(
+            quit.ends_with(
+                "crate::instance::begin_quit();\n                // While the icon's window still exists, which ends with the loop (`Tray`).\n                remove_tray_icon();\n                app.exit_main_loop()\n            }"
+            ),
+            "{quit}"
+        );
         // Every dialog is on the list while its loop runs (`modal_spans` checks that every
         // dialog opens through `show_modal_said`).
         let said = body(GUI, "fn show_modal_said(");
@@ -12457,7 +13995,11 @@ mod quit_key_wiring_tests {
         let shown = said.find("dialog.show_modal();").expect("shown");
         let popped = said.find("OPEN_DIALOGS.with(|open| open.borrow_mut().pop());").expect("popped");
         assert!(pushed < shown && shown < popped);
-        assert_eq!(gui.matches("MENU_QUIT => quit(),").count(), 2, "the window's Quit and the tray's");
+        assert_eq!(gui.matches("MENU_QUIT => quit(),").count(), 0, "each Quit names itself first");
+        assert!(gui.contains("crate::instance::quit_because(\"the module window's Quit\");"));
+        assert!(gui.contains("crate::instance::quit_because(\"the tray's Quit\");"));
+        // And the way out is said once, as the loop ends.
+        assert!(quit.contains("crate::logging::line(\"host\", &format!(\"quitting — {}\", crate::instance::take_quit_way()));"));
         let tick = &gui[gui.find("timer.on_tick(").expect("the tick")..];
         let after_pump = &tick[tick.find("pump();").expect("the pump")..];
         let taken = after_pump.find("if crate::instance::take_quit_request() {\n                    quit();").expect("the key's request");
@@ -12465,11 +14007,13 @@ mod quit_key_wiring_tests {
         // The key: answered before any module lookup, in the dispatch and after a stall's stop.
         let on = body(LIB, "fn on_hotkey(&mut self");
         let key = on.find("if id == self.shared.quit_hotkey_id.get() {\n            self.shared.quit_by_key();").expect("the key");
-        assert!(key < on.find("mailbox::deliver(").expect("the modules"));
+        assert!(key < on.find("hotkey_arrive_in(").expect("the modules"));
         assert!(body(LIB, "fn answer_own_keys(&self").contains("self.quit_by_key();"));
         let by_key = body(LIB, "fn quit_by_key(&self)");
         let said = by_key.find("self.announce(QUIT_SENTENCE);").expect("the sentence");
-        assert!(said < by_key.find("instance::request_quit();").expect("the request"), "said before it goes");
+        // Asked first, so the sentence is spoken rather than shown on an icon that is going (the
+        // tray's side is tested in gui.rs) — and still said in the same turn, before it goes.
+        assert!(by_key.find("instance::request_quit();").expect("the request") < said, "asked, then said");
         // Registered beside the reload key, and its line in the log's start lines after the reload key's.
         let run = body(LIB, "pub fn run(&mut self) -> Result<()>");
         let own = run.find("(self.shared.reload_hotkey_id.get(), reload_hotkey_shown(), \"reloads every module\", \"reload\"),").expect("reload");
@@ -12493,5 +14037,127 @@ mod quit_key_wiring_tests {
         assert!(back.contains("self.backend.set_captured_keys(&[]);"));
         assert!(back.contains(".chain([self.reload_hotkey_id.get(), self.quit_hotkey_id.get()])"));
         assert!(back.contains("self.backend.unregister_hotkey(id);"));
+    }
+
+    /// The app's own keys `run` could not register (`retry_own_keys`, tested in
+    /// `hotkey_conflict_tests`): `run` files a refusal, every refresh tries them after its releases
+    /// and before any module's claim, and the way out empties the list before it gives the keys back.
+    #[test]
+    fn the_apps_own_keys_refused_at_start_go_through_every_refresh() {
+        let run = body(LIB, "pub fn run(&mut self) -> Result<()>");
+        assert!(run.contains("self.shared.own_keys_unheld.borrow_mut().push(OwnKey { id, shown, does });"), "a refusal at start is filed");
+        let refresh = body(LIB, "fn refresh_hotkeys(&self)");
+        let released = refresh.find("for id in release {").expect("the releases");
+        let retried = refresh.find("let still = retry_own_keys(unheld, |id, spec| self.backend.register_hotkey(id, spec));").expect("the retry");
+        let claimed = refresh.find("for (id, spec, idx, foreground) in claim {").expect("the claims");
+        assert!(released < retried && retried < claimed, "after the releases, before the claims");
+        let back = body(LIB, "fn give_keys_back_at_exit(&self)");
+        assert!(back.find("self.own_keys_unheld.borrow_mut().clear();").expect("emptied") < back.find("self.backend.unregister_hotkey(id);").expect("given back"));
+    }
+
+    /// The tray icon is taken away on every way out, through one removal that acts once
+    /// (`Tray` in gui.rs, where that is tested): in `quit`, the one end of the window loop for
+    /// the quit key, the tray's and the window's Quit, a Mac's Command-Q and a Quit that ended
+    /// a dialog first (above), and as the module window is destroyed, for a session end wx ends
+    /// itself. Nothing else removes or destroys it, and nothing forgets it any more.
+    #[test]
+    fn every_way_out_takes_the_tray_icon_away_once() {
+        // The removal itself is run in gui.rs (`the_one_removal_finds_the_tray`).
+        let gui = body(GUI, "pub fn run_gui(");
+        assert_eq!(gui.matches("remove_tray_icon()").count(), 2, "in quit and as the window goes");
+        let quit = &gui[gui.find("let quit = move || match quit_step(&open_dialogs()) {").expect("quit")..];
+        let end_loop = &quit[quit.find("QuitStep::EndLoop => {").expect("the loop's end")..];
+        let (begun, removed, ended) = (
+            end_loop.find("crate::instance::begin_quit();").expect("begun"),
+            end_loop.find("remove_tray_icon();").expect("removed"),
+            end_loop.find("app.exit_main_loop()").expect("ended"),
+        );
+        assert!(begun < removed && removed < ended, "removed after the quit is said and before the loop ends");
+        assert!(
+            !quit[..quit.find("QuitStep::EndLoop => {").unwrap()].contains("remove_tray_icon"),
+            "not when only a dialog is ended: its loop goes on"
+        );
+        // As the window goes: its own destruction only, which wxdragon's `on_destroy` sees to
+        // itself since 0.9.19 — a child's destroy event comes up to it too, and is dropped there.
+        assert!(gui.contains("frame.on_destroy(move |_| remove_tray_icon());"), "the window's destruction");
+        // The tray is held, leaked, from where the icon's handlers are bound, and takes the
+        // notifications, which it refuses while the application quits.
+        assert!(gui.contains("Box::leak(Box::new(Tray::new(taskbar, !cfg!(target_os = \"macos\"))));"));
+        assert!(gui.contains("TRAY.with(|t| t.set(Some(tray)));"));
+        assert!(gui.contains("tray.notify(title, text, crate::instance::quit_asked())"));
+        assert!(!gui.contains("forget(taskbar)") && !gui.contains("show_balloon("), "{gui}");
+        // The only removal, and nothing destroys the icon.
+        assert_eq!(GUI.matches(".remove_icon()").count(), 1, "the one removal, in `TrayIcon for TaskBarIcon`");
+        let removal = body(GUI, "impl TrayIcon for TaskBarIcon {");
+        assert!(removal.contains("self.remove_icon();"));
+        assert!(!GUI.contains("taskbar.destroy(") && !GUI.contains("icon.destroy("), "the icon is never destroyed");
+        let once = body(GUI, "    fn remove(&self) {\n        if !self.removed");
+        assert!(once.contains("if !self.removed.replace(true) && self.removes {\n            self.icon.remove();"));
+    }
+}
+
+#[cfg(test)]
+mod epoch_active_tests {
+    use super::ocr_wiring_tests::{bindings, body};
+    use super::{kept_active, Observations};
+    use std::cell::{Cell, RefCell};
+
+    fn window(hwnd: isize) -> crate::backend::WinInfo {
+        crate::backend::WinInfo {
+            hwnd,
+            title: "w".into(),
+            class: String::new(),
+            pid: 1,
+            exe: String::new(),
+            bundle_id: String::new(),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            client_x: 0,
+            client_y: 0,
+            client_w: 1,
+            client_h: 1,
+        }
+    }
+
+    /// One question to the system per epoch, a `None` kept as well: every later one is served what
+    /// the first was answered, though the window in front changed meanwhile.
+    #[test]
+    fn the_epochs_window_in_front_is_asked_once_and_kept() {
+        let obs = RefCell::new(Observations::default());
+        let asked = Cell::new(0);
+        let front = Cell::new(1);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(window(front.get()))
+        };
+        assert_eq!(kept_active(|| obs.borrow_mut(), ask).map(|w| w.hwnd), Some(1));
+        front.set(2);
+        assert_eq!(kept_active(|| obs.borrow_mut(), ask).map(|w| w.hwnd), Some(1), "the epoch's answer");
+        assert_eq!(asked.get(), 1);
+        assert_eq!((obs.borrow().asked, obs.borrow().served), (2, 1));
+        let none = RefCell::new(Observations::default());
+        let nothing = || {
+            asked.set(asked.get() + 1);
+            None
+        };
+        assert_eq!(kept_active(|| none.borrow_mut(), nothing), None);
+        assert_eq!(kept_active(|| none.borrow_mut(), ask), None, "no window in front is kept too");
+        assert_eq!(asked.get(), 2);
+    }
+
+    /// `controls()` without a window takes the epoch's window in front, as `active()` does: it asked
+    /// the backend afresh, so the two could name different windows in one epoch.
+    #[test]
+    fn controls_without_a_window_takes_the_epochs_window_in_front() {
+        const LIB: &str = include_str!("lib.rs");
+        let api = body(LIB, "fn install_host_api(");
+        let win = bindings(api, "win");
+        for name in ["active", "controls"] {
+            let text = win.iter().find(|b| b.0 == name).unwrap_or_else(|| panic!("host.window.{name}")).1;
+            assert!(text.contains("sh.epoch_active()"), "host.window.{name}");
+        }
+        assert!(!api.contains("sh.backend.active_window()"), "only through the epoch");
     }
 }

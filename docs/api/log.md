@@ -14,6 +14,8 @@ In this project **the log is evidence rather than debugging comfort.** The teste
 
 That makes the thing worth logging the thing that is unanswerable after the fact. The overlay runtime logs the exact words it hands to speech for the one control kind whose value has been in dispute, because only the words that actually left can settle whether the code found what it claimed to.
 
+**`host.log.info` answers no [error value](./errors.md#error-values).** It writes or raises, and its entry's **Errors** says when. Two raises can come from it as from any call ([Return or raise](./errors.md#return-or-raise)): reaching `host.log` from code whose module did not declare `log` raises `module '…' used host.log without declaring it — …` ([What to declare](#declare)), and a module that has run too long is stopped with `stopped by the host: …` ([the limits](../module-runtime-and-lifecycle.md#limits)).
+
 ## What to declare {#declare}
 
 A module that uses this names it in its manifest:
@@ -27,9 +29,11 @@ See [what that list is and is not](./index.md#capabilities).
 
 ## host.log.info(msg) {#host-log-info}
 
-**Signature:** `host.log.info(msg: string)` → `nil`
+**Signature:** `host.log.info(msg: string | Error)` → `nil`
 
 Writes `msg` to the host log under the `module` channel. This is the **only** method on `host.log` — there is no `warn`/`error`/`debug`.
+
+`msg` is a string; a number is written as its digits; an [error value](./errors.md#error-values) is written as its message, word for word, and its `detail` is left out — a module that wants it logs `err.detail` itself. Anything else raises, a table that is not an error value among them (`bad argument #1: error converting Lua table to String (expected string or number)`).
 
 The line is written as it is, after a timestamp and `[module]`, and **without the name of the module that wrote it** — unlike the host's own error lines, which carry the module id. Every module's lines share that one channel, so a module that is one of several (the game modules built on one runtime, say) puts its own name at the front of what it logs.
 
@@ -39,14 +43,31 @@ host.log.info("module initialized")
 -- One of several game modules on the same runtime: say which.
 local function log(msg) host.log.info("[my-game] " .. msg) end
 log("menu watcher started")
+
+-- An error value logs its message, alone or in a sentence.
+local err = host.errors.new(host.errors.BUSY, "the menu is still opening")
+host.log.info(err)
+log("not read: " .. err)
 ```
 
-### Windows
+### Returns {#host-log-info-returns}
+
+- Nothing: no value comes back. The line has been written when the call returns — on this thread, with no queue — unless the log could not be opened then (above).
+
+### Errors {#host-log-info-errors}
+
+None. It never answers an error value.
+
+A line the log could not take does not raise either: it is lost, as described above.
+
+**Raises** for a mistake in the call: a `msg` that is neither a string, a number nor an error value — a table that is not an error value (`bad argument #1: error converting Lua table to String (expected string or number)`), and `nil` or no argument at all — and a string that is not valid UTF-8.
+
+### Windows {#host-log-info-windows}
 
 The log is next to the `.exe`. When that folder cannot be written, it goes to
 `%LOCALAPPDATA%\AutomationPlatform` instead.
 
-### macOS
+### macOS {#host-log-info-macos}
 
 The log is in the folder that holds the `.app`. When that folder cannot be written, it goes
 to `~/Library/Application Support/AutomationPlatform` instead. When macOS runs a translocated

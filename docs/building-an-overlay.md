@@ -70,6 +70,26 @@ Three things happened implicitly, and they are worth knowing:
 - **The overlay announces the control you land on** as `"label, type"` — `"Say hello, button"`.
 - **You arrive on the first control**, which is focused for real: announced, and holding whatever keys it needs (Space, Enter, a slider's or a tab control's arrows). So the first control decides what the application loses the moment its window comes forward — declare something inert first, such as a static text naming the place, if that matters here. Alt-Tabbing out and back to the *same* window resumes where the user was instead.
 
+### A hotkey pressed twice
+
+`onActivate` gets a second argument when the control's hotkey pressed it: the press, whose `count` is 1 for a first press and 2 for a second quick one ([quick repeats](api/hotkey.md#quick-repeats-once-twice-three-times), runtime 0.12). Each press acts at once, so the first of two has acted when the second comes — make 2 something that builds on 1, as a screen reader's "twice spells" does:
+
+```luau
+ov:addCustomButton({
+  label = "Say hello",
+  hotkey = "Alt+1",
+  onActivate = function(o, press)
+    if press and press.count == 2 then
+      host.speech.output("H, E, L, L, O")
+    else
+      host.speech.output("Hello!")
+    end
+  end,
+})
+```
+
+Space and Return hand `onActivate` no press, so test it before you read it.
+
 ### Order matters
 
 Everything that describes the overlay must come *before* the call that binds it. Binding is what makes it live, and the runtime evaluates the overlay immediately. Getting this wrong is now an error rather than a subtle misbehaviour, but the rule is simple: **declare first, bind last**.
@@ -123,7 +143,7 @@ ov:bind(binding, { menus = { O.menuTests.newWindow } })
 
 ### Acting on what was read
 
-Text read off the screen with [`host.ocr.recognize`](api/ocr.md#host-ocr-recognize) comes back later — in its callback, or to the handler that waited for it — and by then the user may have moved on: another control, another key, another window. Before acting on the answer, ask whether the overlay is still where it was: [`o:here()`](api/overlay.md#o-here) when the key is pressed, [`o:stillHere(mark, opts)`](api/overlay.md#o-here) when the answer comes. It is the check the overlay makes itself before it says a value or clicks an OCR button, and it answers why not in the same words.
+Text read off the screen with [`host.ocr.recognize`](api/ocr.md#host-ocr-recognize) comes back later — in its callback, or to the handler that waited for it — and by then the user may have moved on: another control, another key, another window. Before acting on the answer, ask whether the overlay is still where it was: [`o:here()`](api/overlay.md#o-here) when the key is pressed, [`o:stillHere(mark, opts)`](api/overlay.md#o-stillhere) when the answer comes. It is the check the overlay makes itself before it says a value or clicks an OCR button, and it answers why not in the same words.
 
 ```luau
 ov:addCustomButton({ label = "Bank", onActivate = function(o)
@@ -360,8 +380,9 @@ Three more rules worth knowing:
   where one field differs and the rest of the matcher does not.
 - **`class` belongs inside a platform block.** Only `title`, `app`, `os`, the platform blocks
   and `where` are read at the top level; a top-level `class` — where AutoHotkey's `ahk_class`
-  habit puts it — is ignored without an error, and the matcher then matches every window of
-  the application. The full list of keys is under [Matchers](api/window.md#matchers).
+  habit puts it — raises (`matcher has no key 'class'; a window class goes in the block of its
+  platform: windows = { class = … }`), as any key a matcher does not have does. The full list of
+  keys is under [Matchers](api/window.md#matchers).
 
 The embedded binding has one more of these, for the same reason — a plugin's own control has a
 window class on Windows and, where it publishes one at all, an accessibility role on macOS:

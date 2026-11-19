@@ -90,15 +90,15 @@ And `src/main.luau` describes the page once and shows it on a key:
 local KEY = "Ctrl+Shift+Win+Alt+F12"
 
 local page -- described below; the functions before it reach it only when they run
-local wanted = false -- a show answered "not ready yet": shown once the page has loaded
+local wanted = false -- a show answered `not_ready`: shown once the page has loaded
 
 -- The page has loaded: shown now if a show was waiting for it.
 local function onPageReady()
   if wanted then
     wanted = false
-    local ok, why = page:show()
+    local ok, err = page:show()
     if not ok then
-      host.speech.output("The page did not come to the front: " .. why, { interrupt = true })
+      host.speech.output("The page did not come to the front: " .. err, { interrupt = true })
     end
   end
 end
@@ -111,15 +111,15 @@ page = host.gui.webview({
 })
 
 host.hotkey.register(KEY, function()
-  local ok, why = page:show()
+  local ok, err = page:show()
   if ok then
     return
   end
-  if why == "not ready yet" then
+  if err.code == host.errors.NOT_READY then
     wanted = true
     host.speech.output("Building the page.", { interrupt = true })
   else
-    host.speech.output("The page did not come to the front: " .. why, { interrupt = true })
+    host.speech.output("The page did not come to the front: " .. err, { interrupt = true })
   end
 end)
 ```
@@ -129,8 +129,8 @@ Put your folder under `modules/` beside the application, or run it with `automat
 Five things happened that are worth knowing:
 
 - **Describing builds nothing.** `host.gui.webview` checks its options — `file`, `title` and `onMessage` are required, `onReady`, `onClose` and `window` optional, and anything else raises at your line, as does a `file` that is not a file inside your module's folder — and returns the page object. No window and no process exists until the first `show` (or [`prepare`](#step-4)). **Describe a page once**, at load, and keep the object: each call describes a page of its own, and nothing is freed when an object is no longer referenced.
-- **The first `show` builds the page** and answers `false, "not ready yet"`; `onReady` says when the page has loaded, and that is where you show it. The first build of a session starts WebView2, Edge's web engine, and takes seconds — the maintainer's first measurement was 4.4 seconds for the build and 8.4 until the page had loaded, in a debug build — and for part of it **no module callback runs**: your keys and every other module's wait until it is over. [Step 4](#step-4) moves that wait to a better moment.
-- **Say what every `show` answers, the one in `onReady` too.** It comes seconds after the key, and Windows may decline to bring a page to the front when no key has just asked for it ([Windows](api/gui.md#windows-1)). [Step 4](#step-4) replaces this `onReady` with one that also checks that the user is still where they pressed the key.
+- **The first `show` builds the page** and answers `false` and an [error value](api/errors.md#error-values) whose code is `not_ready` (`err.code == host.errors.NOT_READY`; its message, `not ready yet`, is for the log and for saying); `onReady` says when the page has loaded, and that is where you show it. The first build of a session starts WebView2, Edge's web engine, and takes seconds — the maintainer's first measurement was 4.4 seconds for the build and 8.4 until the page had loaded, in a debug build — and for part of it **no module callback runs**: your keys and every other module's wait until it is over. [Step 4](#step-4) moves that wait to a better moment.
+- **Say what every `show` answers, the one in `onReady` too.** It comes seconds after the key, and Windows may decline to bring a page to the front when no key has just asked for it ([Windows](api/gui.md#page-show-windows)). [Step 4](#step-4) replaces this `onReady` with one that also checks that the user is still where they pressed the key.
 - **`show()` with no options brings the page to the front** with the keyboard in the document. Without [`avoid`](#step-4), it goes in the middle of the monitor the first time and stays where it is after that.
 - **Nothing waits.** `show` never holds your callback until the page is there; it answers at once, and `onReady` comes later, as an event of your module.
 
@@ -199,11 +199,11 @@ What to know about the two directions:
 
 A page exists because a screen reader reads a web page well. Keep it that way:
 
-- **Real elements.** A `<button>` for every action, a `<label>` for every field, headings (`h1`–`h6`) and a `<main>` landmark for the structure, lists and tables for what is a list or a table. With NVDA in Chromium these are known to work; so is `aria-live="polite"` on an element whose text changes ([what works](api/gui.md#the-page-s-side)).
+- **Real elements.** A `<button>` for every action, a `<label>` for every field, headings (`h1`–`h6`) and a `<main>` landmark for the structure, lists and tables for what is a list or a table. With NVDA in Chromium these are known to work; so is `aria-live="polite"` on an element whose text changes ([what works](api/gui.md#platform-post)).
 - **Actions on `click`, nothing else.** In NVDA's browse mode most keys never reach the page — letters, arrows, Home and End belong to NVDA's own navigation — and Enter or Space on a button arrive as a click, with no key event. So every action is a button, a link or a form field handled on `click`, as `page.js` does with one listener for the whole document.
 - **No keys of the page's own.** No "N for next", no `role="application"` (it would give the page every key and take browse mode away, which is the reason for a page at all), and nothing that catches Tab or Escape: the user must be able to leave every element the way they came. The key that opens the page and leaves it is your module's hotkey ([Step 6](#step-6)).
 - **Leave the focus alone, but for a round trip's result.** The host puts the keyboard into the document as the page comes forward — on the element that had the focus last time, or the document itself the first time. Do not move the focus from a script while the user is in the page — what the page is told then goes into its live region — and keep a button enabled even when its action cannot run now: a button disabled under the keyboard takes the focus away with it. The example answers such a press in its status instead. The one move it makes is onto a round trip's result, told while the page is away (next point).
-- **Results in a live region, there from the start; a round trip's result where the focus lands.** Put the live region in the HTML, as the example's status line is, and change only its text: a screen reader announces changes to a live region it already knows, so one a script inserts with its text already in it is, as a rule, not announced. A live region speaks only while its page is in front, and **a page that comes to the front is announced** — its title, then the element that has the focus — and that announcement cuts off a sentence said just before it: in the example's first run with NVDA (2026-10-11), a click's result posted to the status line right after the `show` that brought the page back was not heard. So a round trip's result is not a change of the live region as the page comes back: the module posts it just before the `show`, while the target window still has the keyboard, and the page puts it into the status line and the keyboard focus on it ([Step 5](#step-5)). The page comes back on the result, and the result is in the announcement of the page rather than before it. Not heard yet (TODO.md): whether NVDA says the result as the page comes back, and once; and whether it says a status that the page is told while it is in front with the same text as the one before — two presses of a button whose action cannot run now give the same status.
+- **Results in a live region, there from the start; a round trip's result where the focus lands.** Put the live region in the HTML, as the example's status line is, and change only its text: a screen reader announces changes to a live region it already knows, so one a script inserts with its text already in it is, as a rule, not announced. A live region speaks only while its page is in front, and **a page that comes to the front is announced** — its title, then the element that has the focus — and that announcement cuts off a sentence said just before it: in the example's first run with NVDA (2026-10-11), a click's result posted to the status line right after the `show` that brought the page back was not heard. So a round trip's result is not a change of the live region as the page comes back: the module posts it just before the `show`, while the target window still has the keyboard, and the page puts it into the status line and the keyboard focus on it ([Step 5](#step-5)). The page comes back on the result, and the result is in the announcement of the page rather than before it. Not heard yet (TODO.md): whether NVDA says the result as the page comes back, and once; and whether it says a status that the page is told while it is in front with the same text as the one before — two presses of a button whose action cannot run now give the same status. A page whose button is pressed again and again — a Next — can keep the focus on the button and make the result its description instead, for as long as the button keeps the focus: `aria-describedby` names the result's element as the page is told, and the button's own description comes back at its first `blur`. The page comes back on the button, and the result is read after its name. VPS Avenger's page does this with its preset heading after Next, Back, Undo, Load, Save as, Initialize and a Load from its browser; whether every screen reader reads a description there is not heard yet (TODO.md).
 - **Do not talk over the screen reader when the user moves.** When the user has just gone to another window, the screen reader is saying where they landed; what the module has to say about it goes with `interrupt = false`, queued behind what is being said rather than cutting it off ([`host.speech.output`](api/speech.md#host-speech-output)). The example does so when a round trip is given up ([Step 5](#step-5)).
 
 You can open `ui/index.html` in any browser to look at it and walk through it with a screen reader. The host's part is missing there — `window.platform` is `undefined`, which is why `page.js` checks for it — and so is its content policy: an inline script runs in a browser and **not** in the host ([Step 9](#step-9)). And the engine is the browser's, not WebView2.
@@ -247,25 +247,29 @@ A window table is a picture of the window when it was asked for; `current` asks 
 Then the page beside Notepad, on the key — `notShown` and `showBeside` after `current` and before `onPageReady`, which calls `showBeside`; the hotkey at the end of the file, in place of Step 1's:
 
 ```luau
-local function notShown(why)
-  if why == "declined by the system" then
-    return "Windows did not bring the page to the front; if it does not come by itself, the key brings it."
+local function notShown(err)
+  if err.code == host.errors.REFUSED then
+    local key = host.keys.describe(KEY) or KEY
+    if not page:isShown() then
+      return "Windows did not bring the page to the front; " .. key .. " brings it."
+    end
+    return "Windows did not bring the page to the front; if it does not come by itself, " .. key .. " brings it."
   end
-  return "The page did not come to the front: " .. why .. "."
+  return "The page did not come to the front: " .. err .. "."
 end
 
 local function showBeside(w)
   target = w
   page:post({ kind = "target", title = w.title })
-  local ok, why = page:show({ focus = true, avoid = w.bounds })
+  local ok, err = page:show({ focus = true, avoid = w.bounds })
   if ok then
-    wanted = false
-  elseif why == "not ready yet" then
+    wanted = false -- in front; `err` beside it when it is over part of Notepad (below)
+  elseif err.code == host.errors.NOT_READY then
     wanted = true
     host.speech.output("Building the page.", { interrupt = true })
   else
     wanted = false
-    host.speech.output(notShown(why), { interrupt = true })
+    host.speech.output(notShown(err), { interrupt = true })
   end
 end
 
@@ -279,9 +283,9 @@ host.hotkey.register(KEY, function()
 end)
 ```
 
-**Where it goes.** The page is 520 by 640 at 100 % display scaling. With `avoid`, it goes to the right of the rectangle, then the left, then below, then above, on the monitor the rectangle is mostly on — then to another monitor with room, then smaller, down to 320 by 360. Where there is no room anywhere — a maximised Notepad, a full-screen plug-in — a `show` with `focus` puts the page **over part of** the rectangle, in the corner where it covers the least, and answers `true, "over the rectangle to avoid"`: a page that cannot be shown cannot be reached. From then on, every click into the window and every read of it has to bring the window in front of the page first, which is what [Step 5](#step-5) does anyway. The full rules are under [`page:show`](api/gui.md#page-show).
+**Where it goes.** The page is 520 by 640 at 100 % display scaling. With `avoid`, it goes to the right of the rectangle, then the left, then below, then above, on the monitor the rectangle is mostly on — then to another monitor with room, then smaller, down to 320 by 360. Where there is no room anywhere — a maximised Notepad, a full-screen plug-in — a `show` with `focus` puts the page **over part of** the rectangle, in the corner where it covers the least, and answers `true` with an error value beside it — `too_large`, `over the rectangle to avoid` — a [partial answer](api/errors.md#partial-answers): the page is there and in front, and the error says what was not done. A page that cannot be shown cannot be reached, so it is shown all the same; test `ok` for whether the page is there, and `err` for whether it is beside the window. From then on, every click into the window and every read of it has to bring the window in front of the page first, which is what [Step 5](#step-5) does anyway. The full rules are under [`page:show`](api/gui.md#page-show).
 
-**The answers.** `show` answers `true`, or `false` and a reason, and the module says the reason: `"headless"` (no window system), `"WebView2 runtime not installed"`, `"not ready yet"`, `"could not be built"` (the log says why), `"no room beside the rectangle to avoid"` (only without `focus`), and `"declined by the system"` — Windows refused to bring the page to the front, and it is shown and raised without the keyboard, or hidden again where it would be over the rectangle. That last one is not "the page is not there": Windows has been seen to bring a declined page to the front all the same a moment later ([Windows](api/gui.md#windows-1)). So `notShown` says it in words of its own — Windows kept the keyboard where it was, the page may still come, and the key brings it — and every other reason as the page not coming.
+**The answers.** `show` answers `true`, or `false` and an error value, and the module compares its code and says its message: `not_supported` (`headless`: no window system), `unavailable` (`WebView2 runtime not installed`), `not_ready` (`not ready yet`), `failed` (`could not be built`; the log says why, and so does `err.detail`), `too_large` (`no room beside the rectangle to avoid`, only without `focus`), `gone` (the page object is from before the module was reloaded), and `refused` (`declined by the system`) — Windows refused to bring the page to the front, and it is shown and raised without the keyboard, or hidden again where it would be over the rectangle. A page still shown is not "the page is not there": Windows has been seen to bring a declined page to the front all the same a moment later ([Windows](api/gui.md#page-show-windows)). A page hidden again cannot come that way, since a hidden window is no candidate for the front; only the key brings it. So `notShown` says a decline in words of its own — Windows kept the keyboard where it was, then, by [`page:isShown()`](api/gui.md#page-isshown), that the page may still come and the key brings it, or that the key brings it — with the key named as this platform says it ([`host.keys.describe`](api/keys.md#host-keys-describe), which needs no capability), and every other code as the page not coming, with its message. Compare the code, never the message: the message is the log's, and [`page:show`](api/gui.md#page-show) lists every code with its message.
 
 **A page that loads late is not pushed at the user.** The first build takes seconds, and the user may have gone elsewhere meanwhile. So `onReady` shows the page only if it was asked for and its window is still the one in front. This replaces Step 1's `onPageReady`:
 
@@ -296,14 +300,14 @@ local function onPageReady()
 end
 ```
 
-**Build it before it is wanted.** [`page:prepare()`](api/gui.md#page-prepare) builds the page hidden, so the first key shows it at once. The build holds the event loop for part of it either way, so do it when that costs least: when the window the page is for comes to the front, rather than on the key the user is waiting on. `onReady` comes when it has loaded. An `onClose("failed")` means it is gone; once the `onClose` of [Step 6](#step-6) has set `ready` back to `false`, the next Notepad window prepares it again. A prepare that answers a failure — `"could not be built"`, `"WebView2 runtime not installed"` — is not tried again from here, where nobody asked for it: the key builds the page from then on, and says why it cannot. The function goes after `showBeside`, and the trigger after the description, beside the hotkey:
+**Build it before it is wanted.** [`page:prepare()`](api/gui.md#page-prepare) builds the page hidden, so the first key shows it at once. The build holds the event loop for part of it either way, so do it when that costs least: when the window the page is for comes to the front, rather than on the key the user is waiting on. `onReady` comes when it has loaded. An `onClose("failed", err)` means it is gone; once the `onClose` of [Step 6](#step-6) has set `ready` back to `false`, the next Notepad window prepares it again. A prepare that answers a failure — `failed` (`could not be built`), `unavailable` (`WebView2 runtime not installed`) — is not tried again from here, where nobody asked for it: the key builds the page from then on, and says why it cannot. The function goes after `showBeside`, and the trigger after the description, beside the hotkey:
 
 ```luau
 local function prepare()
-  local ok, why = page:prepare()
-  if not ok and why ~= "not ready yet" then
+  local ok, err = page:prepare()
+  if not ok and err.code ~= host.errors.NOT_READY then
     prepareFailed = true
-    host.log.info("Page demo: the page was not prepared (" .. why .. "); the key builds it from now on.")
+    host.log.info("Page demo: the page was not prepared (" .. err .. "); the key builds it from now on.")
   end
 end
 
@@ -325,7 +329,7 @@ Now the buttons. A click into Notepad is not made while the page is in front: th
 1. **Ask the target window to the front** — [`host.window.focus(id)`](api/window.md#host-window-focus). `true` means Windows accepted the request, not that it has happened; `false` means it refused, and nothing is clicked.
 2. **Act on its foreground event.** [`host.window.onTrigger`](api/window.md#host-window-ontrigger) reports the window coming to the front — never wait a guessed time instead. Check that it is still in front when the callback runs: an event can wait behind others, and the user may have gone on.
 3. **Work the point out from the window's origin.** The top left of the window's client area, `w.client.x` and `w.client.y`, is the window's origin — the one an overlay's coordinates are relative to, too; add your offset to it. Coordinates are [screen coordinates](api/index.md#coordinates) — physical pixels on Windows, points on a Mac — and a click cuts a fraction toward zero, so work in whole numbers. Notepad's text grows with its window, so the example uses fractions of the client area; a plug-in, whose layout does not grow, gets offsets in pixels.
-4. **Ask what is drawn there** — [`host.window.ownsPoint`](api/window.md#host-window-ownspoint). `false` means another window covers the point (a notification, a tooltip, the page itself): click nothing. `nil` means the platform cannot say, and is read as permission.
+4. **Ask what is drawn there** — [`host.window.ownsPoint`](api/window.md#host-window-ownspoint). `false` means another window covers the point (a notification, a tooltip, the page itself), or, on Windows, the window is gone: click nothing. `nil` means the platform cannot say, and is read as permission.
 5. **Click** — [`host.input.click(x, y)`](api/input.md#host-input-click).
 6. **Read, with a callback** — [`host.ocr.recognize(region, cb)`](api/ocr.md#host-ocr-recognize). The picture is taken at the call, after the click; the corners are whole numbers. The callback form never holds your module.
 7. **Bring the page back in the read's answer** — if the target window is still in front — beside the window and with the keyboard, the result posted to the page just **before** the `show`, while the target window still has the keyboard: the page puts the keyboard focus on it, so that the page comes back on the result ([Step 3](#step-3)).
@@ -356,7 +360,7 @@ local function status(text)
 end
 ```
 
-The point to click, the band to read around it, and the sentence a reading makes — the row of `r.lines` nearest the click, "Nothing is written there." for a reading with no rows, and `r.error` for one whose `status` is `"failed"` ([the reading](api/ocr.md#host-ocr-recognize)):
+The point to click, the band to read around it, and the sentence a reading makes — the row of `r.lines` nearest the click, "Nothing is written there." for a reading with no rows, and `r.error` for one whose `status` is `"failed"`, an error value whose message `..` puts in the sentence ([the reading](api/ocr.md#host-ocr-recognize)):
 
 ```luau
 local function pointIn(w, p)
@@ -387,7 +391,7 @@ local function lineWords(r, y)
 end
 ```
 
-The trip's two ends. `giveUp` is for another window, said with `interrupt = false` ([Step 3](#step-3)); `comeBack` posts the result and then brings the page back, and when the page does not come, says so with the result, and logs it; `arrived` is Notepad in front — checked once more, since its event may have waited — the click, and the read whose answer brings the page back:
+The trip's two ends. `giveUp` is for another window, said with `interrupt = false` ([Step 3](#step-3)); `comeBack` posts the result and then brings the page back, and when the page does not come, says the result — what the user waited for, so first — and then that the page did not come, and logs it; `arrived` is Notepad in front — checked once more, since its event may have waited — the click, and the read whose answer brings the page back:
 
 ```luau
 local function giveUp()
@@ -403,10 +407,11 @@ end
 local function comeBack(w, text)
   trip = nil
   page:post({ kind = "result", text = text })
-  local ok, why = page:show({ focus = true, avoid = w.bounds })
+  local ok, err = page:show({ focus = true, avoid = w.bounds })
   if not ok then
-    host.log.info("Page demo: the page did not come back (" .. why .. "); the result waits on it: " .. text)
-    host.speech.output(notShown(why) .. " " .. text, { interrupt = true })
+    host.log.info("Page demo: the page did not come back (" .. err .. "); the result waits on it: " .. text)
+    local said = string.find(text, "[.!?]$") and text or (text .. ".")
+    host.speech.output(said .. " " .. notShown(err), { interrupt = true })
   end
 end
 
@@ -419,7 +424,7 @@ local function arrived(w)
   mine.stage = "read"
   local x, y = pointIn(w, mine.point)
   if host.window.ownsPoint(w.id, x, y) == false then
-    comeBack(w, "Something covers Notepad there; nothing was clicked.")
+    comeBack(w, "Something covers Notepad there, or it has closed; nothing was clicked.")
     return
   end
   host.input.click(x, y)
@@ -509,14 +514,14 @@ window.platform.onmessage = (message) => {
 };
 ```
 
-- **The page comes back on the result.** `show` puts the keyboard on the element that had the focus last ([`page:show`](api/gui.md#page-show)) — the status line, which the script focused while the page was away: a screen reader announces a page coming to the front with the element that has the focus, so the result is in that announcement, not before it. The page's window can get its `focus` event more than once as it comes back ([Windows](api/gui.md#windows-1)); the focus in the document stays on the result through them.
+- **The page comes back on the result.** `show` puts the keyboard on the element that had the focus last ([`page:show`](api/gui.md#page-show)) — the status line, which the script focused while the page was away: a screen reader announces a page coming to the front with the element that has the focus, so the result is in that announcement, not before it. The page's window can get its `focus` event more than once as it comes back ([Windows](api/gui.md#page-show-windows)); the focus in the document stays on the result through them.
 - **A status goes to the live region.** While the page is in front, a status — "The last click is still under way." — changes the live region and leaves the focus where it is.
 - **The focus is on the result afterwards.** Shift+Tab goes back to the buttons, and in browse mode the arrows go on from it as from any line.
 - **Nothing is timed.** The result waits, focused, however long the page takes to come: by itself after a declined `show`, or with the key. A newer result replaces one that waits.
 
 What to know about the trip:
 
-- **Windows decides whether the page may come back.** It lets a program bring its own window to the front only under conditions, and may refuse even then. Refused, `show` answers `false, "declined by the system"`: the page is shown and raised, without the keyboard — or hidden again, where it would have been over the window — so the module says the result with [`host.speech`](api/speech.md), after `notShown`'s sentence, and writes it to the log. The page has it as well, focused: Windows has been seen to bring a declined page to the front all the same a moment later ([Windows](api/gui.md#windows-1)), and the page then comes back on it, as it does when the user brings it with the key.
+- **Windows decides whether the page may come back.** It lets a program bring its own window to the front only under conditions, and may refuse even then. Refused, `show` answers `false` and `refused` (`declined by the system`): the page is shown and raised, without the keyboard — or hidden again, where it would have been over the window — so the module says the result with [`host.speech`](api/speech.md), and then `notShown`'s sentence, and writes it to the log. The page has it as well, focused: Windows has been seen to bring a declined page that is still shown to the front all the same a moment later ([Windows](api/gui.md#page-show-windows)), and the page then comes back on it, as it does when the user brings it with the key — the only way a page hidden again comes.
 - **The page comes back after the read, not with the click.** The read's answer is the event that ends the trip, and the click has been made before its picture was taken. A value the click itself changes — a preset name after "next" — is drawn when the window gets round to it: wait for the change with [`host.screen.snapshot`'s change wait](api/screen.md#waiting-for-the-picture-to-change), given a callback, and read that snapshot.
 - **A click from a hotkey carries the hotkey's modifiers.** On Windows a synthesised click inherits whatever the user is still holding. The example clicks from a page message, where nothing is held; a module that starts a trip from its own key waits for [`host.keys.modifiersDown()`](api/keys.md#host-keys-modifiersdown) to answer `false` first (and declares `keys` for it).
 - **The trip is heard.** The module says nothing on a trip that goes well, but the screen reader follows the keyboard: as Notepad comes forward it says what it says for any window coming to the front — Notepad's title, its text field, the line at the caret — and as the page comes back, the page's title and the element with the focus: the result ([Step 3](#step-3)). In the example's first run with NVDA, the click came through, Notepad came forward and the page came back, and a result posted to the status line right after the `show` was not heard: the announcement of the page cut it off. Whether the result is heard now that the page comes back on it is what the next run listens for (TODO.md). With the HTML probe in REAPER, NVDA was heard announcing the focus leaving the page and coming back, and the page's focused element again. Acting in a plug-in without bringing its window to the front is being researched (TODO.md, "W3: acting in the plug-in without the round trip"); the round trip is the way that works everywhere. A module whose plug-in has an overlay does not write it by hand: the overlay runtime makes it ([Step 10](#step-10)).
@@ -579,17 +584,17 @@ The order matters. [`page:hide()`](api/gui.md#page-hide) on a page that is in fr
 
 **Away.** The page goes in other ways too, and each is a step of its own:
 
-- **The user closes it** — its close box, or Alt+F4 in the page. `onClose("user")` runs; the page is only **hidden**, keeps its state (a word typed into a field is still there), and the front goes back to the window it came from.
-- **It fails** — WebView2's process ended. `onClose("failed")`; the next `show` builds it again, answering `"not ready yet"` first. The example sets `ready` back to `false`, so that Notepad coming forward prepares it again.
+- **The user closes it** — its close box, or Alt+F4 in the page. `onClose("user")` runs, with no error value; the page is only **hidden**, keeps its state (a word typed into a field is still there), and the front goes back to the window it came from.
+- **It fails** — WebView2's process ended. `onClose("failed", err)`, `err` an error value (`failed`, `the page failed`) whose `detail` says how; the next `show` builds it again, answering `not_ready` first. The example sets `ready` back to `false`, so that Notepad coming forward prepares it again.
 - **Your module is disabled** — the page is hidden; **reloaded** — it is closed, and the reloaded code describes it again.
 - **[`page:close()`](api/gui.md#page-close)** takes the window and its web view down; the description stays, and the next `show` builds it again. `onClose` is not called for a close the module made. `window.close()` in the page's own script does nothing: a page is closed by its module.
 
 The example's `onClose`, and the description as it stands at the end:
 
 ```luau
-local function onPageClose(why)
+local function onPageClose(how)
   trip = nil
-  if why == "failed" then
+  if how == "failed" then
     ready = false
   end
 end
@@ -628,7 +633,7 @@ local browser = host.gui.webview({
 | `hide` while in front | gives the front back to the window it came from | the same, but only if it has kept the front since it last took it |
 | A `show` that cannot be beside `avoid` without the keyboard | hidden | not shown; one the user has open stays as and where it is |
 
-Choose the tool page for a companion of the plug-in — a list of its presets, its menu read aloud — and the app page for an interface of its own that the user comes back to by Alt+Tab: a preset browser, a settings page, a whole user interface in HTML. The kind is fixed for the page object's life; a module that wants both describes two pages, and can show one in place of the other — the new one first, then the old one hidden — so that the front goes from page to page without passing through the plug-in window ([`page:hide`](api/gui.md#page-hide)). On a Mac a tool page is a panel and an app page an ordinary window, with the application in Command-Tab and the Dock while one is shown ([macOS](api/gui.md#macos)).
+Choose the tool page for a companion of the plug-in — a list of its presets, its menu read aloud — and the app page for an interface of its own that the user comes back to by Alt+Tab: a preset browser, a settings page, a whole user interface in HTML. The kind is fixed for the page object's life; a module that wants both describes two pages, and can show one in place of the other — the new one first, then the old one hidden — so that the front goes from page to page without passing through the plug-in window ([`page:hide`](api/gui.md#page-hide)). On a Mac a tool page is a panel and an app page an ordinary window, with the application in Command-Tab and the Dock while one is shown ([macOS](api/gui.md#host-gui-webview-macos)).
 
 ---
 
@@ -637,8 +642,8 @@ Choose the tool page for a companion of the plug-in — a list of its presets, i
 **Pages on a Mac are new.** They were built on 2026-10-11 and run on CI's Macs, and nobody has tried one with VoiceOver yet: those are the Mac's page tests in TODO.md (stage 4), for the Mac tester's session. **Nothing on this page promises how a page will behave with VoiceOver.** The module and the page are written once — the description, the HTML and the script are the same on both systems — and what differs is in the reference's macOS sections:
 
 - A page runs in WebKit, the system's web engine, which comes with macOS: there is no runtime to install.
-- A tool page is a panel, an app page an ordinary window, and **either makes this application the active one while it has the keyboard**: the DAW is not the active application then, and some DAWs hide their plug-in windows while they are not ([macOS](api/gui.md#macos)). A tool page described with the experimental `activates = false` takes the keyboard and leaves the DAW the active application ([`host.gui.webview`](api/gui.md#host-gui-webview)).
-- A `show` with `focus` answers `true` once the front is **asked for**: the application's activation comes on the event loop after the call, and the log says what came of it. A module that needs to know follows the page's window coming to the front, or the page's script its window's `focus` event ([`page:show`, macOS](api/gui.md#macos-1)). A page described `activates = false` asks for no activation, and its answer is decided at the call.
+- A tool page is a panel, an app page an ordinary window, and **either makes this application the active one while it has the keyboard**: the DAW is not the active application then, and some DAWs hide their plug-in windows while they are not ([macOS](api/gui.md#host-gui-webview-macos)). A tool page described with the experimental `activates = false` takes the keyboard and leaves the DAW the active application ([`host.gui.webview`](api/gui.md#host-gui-webview)).
+- A `show` with `focus` answers `true` once the front is **asked for**: the application's activation comes on the event loop after the call, and the log says what came of it. A module that needs to know follows the page's window coming to the front, or the page's script its window's `focus` event ([`page:show`, macOS](api/gui.md#page-show-macos)). A page described `activates = false` asks for no activation, and its answer is decided at the call.
 
 What to mind on a Mac:
 
@@ -651,9 +656,9 @@ What to mind on a Mac:
 
 ## Step 9 — when it does not work {#step-9}
 
-**Say every answer.** A `show` that answers `false` says why in its second value; the example speaks it. Most failures are one of those words.
+**Say every answer.** A `show` that answers `false` says why in its second value, an error value: its code to compare, its message to say; the example speaks it. Most failures are one of the codes of [Step 4](#step-4).
 
-**The log**, under `[gui]`, names the page as `[<module id>] page '<title>'` and says each step: `described, from ui/index.html …`, `prepared — …`, `building in WebView2's environment …`, `built in N ms`, `ready, N ms after the show or prepare that asked for it`, and for each show where it went and what is in front — `shown and brought to the front (accepted) …, beside x,y wxh; in front now: …; on top at its centre: yes` — or `shown, and Windows DECLINED to bring it to the front`, or `show answered false, "…"`. A build that failed says why there (`could not be built …`).
+**The log**, under `[gui]`, names the page as `[<module id>] page '<title>'` and says each step: `described, from ui/index.html …`, `prepared — …`, `building in WebView2's environment …`, `built in N ms`, `ready, N ms after the show or prepare that asked for it`, and for each show where it went and what is in front — `shown and brought to the front (accepted) …, beside x,y wxh; in front now: …; on top at its centre: yes` — or `shown, and Windows DECLINED to bring it to the front`, with which input came last before it (`… — a key from the keyboard came last`, [Windows](api/gui.md#page-show-windows)), or `show answered false, "…"`. A build that failed says why there (`could not be built …`).
 
 **Nothing arrives from the page.** The page's script did not run, or failed. The host's [content policy](api/gui.md#what-a-page-is-served-and-what-it-may-not-do) allows scripts only from the module's own files: an inline `<script>`, an `onclick="…"` attribute, `eval` and `new Function` do not run — they do in a browser, which is why a page that works there can do nothing in the host. A script in a file that is not served (a typo in `src`, a file outside the module's folder) is a 404. The page's console and the developer tools are off, so a page that needs to know reports its own trouble to the module. The example's `page.js` begins its `if (window.platform)` block with two listeners — from there on: a script that fails to load or to parse reports nothing, that one included:
 
@@ -710,9 +715,9 @@ Steps 4 to 6 built the round trip by hand, for a window no overlay lives on. A m
 **The module's part.**
 
 - `describe(on)` describes the page, handing the runtime its three events: `onMessage = on.message`, `onReady = on.ready`, `onClose = on.close`. It is yours because the page's `file` is relative to your folder.
-- `open(o)` posts what the page shows, then where its focus goes — the order of Step 5: the state, then the error or the focus, then the show (the runtime shows after `open` returns).
+- `open(o)` posts what the page shows, then where its focus goes — the order of Step 5: the state, then the error or the focus, then the show (the runtime shows after `open` returns). With `openLater = true` (runtime 0.14) `open(o, answer)` may ask its reads with callbacks and return at once; the page is shown when it calls `answer()` ([O:addPage](api/overlay.md#o-addpage), **A later answer**).
 - `onMessage(o, m)` is every message from the page. For an action in the plug-in it calls `o:inPlugin{ … }`; for "Back" it calls `o:pageBack()`.
-- A trip's `act(o, trip)` works in the plug-in as any handler of the overlay does — it reads, clicks, reads again — and asks `trip:inFront()` after every wait, before it clicks or reads. It ends with `trip:done(result)`. `after(o, result)` posts the result, and returns a sentence for when the page does not come back.
+- A trip's `act(o, trip)` works in the plug-in as any handler of the overlay does — it reads, clicks, reads again — and asks `trip:inFront()` after every wait, before it clicks or reads. It ends with `trip:done(result)`. `after(o, result)` posts the result, and returns a sentence for when the page does not come back: it is said first, then the runtime's — `"The page did not come back; <the page key> brings it."` for a page the system declined and the host hid again over the plug-in's window, with `if it does not come by itself, ` before the key for one still shown ([O:inPlugin](api/overlay.md#o-inplugin), **What is said**).
 
 The manifest depends on the runtime, and declares what the module's own code calls:
 
@@ -748,7 +753,7 @@ ov:addStaticText({
 
 -- Next, as a trip: the arrow clicked in the plug-in, the new name read once it is drawn.
 local function nextPreset(o)
-  local started, why = o:inPlugin({
+  local started, err = o:inPlugin({
     label = "Next preset",
     act = function(p, trip)
       local region = p:toScreenRect(NAME, { whole = true })
@@ -777,13 +782,13 @@ local function nextPreset(o)
       end
       return result.name and ("Preset " .. result.name) or nil -- said only if the page does not come back
     end,
-    onGiveUp = function(p, why2)
-      p.page:post({ kind = "error", text = "Next preset: " .. why2 })
+    onGiveUp = function(p, gaveUp)
+      p.page:post({ kind = "error", text = "Next preset: " .. gaveUp })
     end,
   })
-  -- "busy" and "not in front" are the runtime's to log; the page shows the rest.
-  if not started and why ~= "busy" and why ~= "not in front" then
-    o.page:post({ kind = "error", text = "Next preset: " .. why })
+  -- `busy` and `not_in_front` are the runtime's to log; the page shows the rest.
+  if not started and err.code ~= O.errors.BUSY and err.code ~= O.errors.NOT_IN_FRONT then
+    o.page:post({ kind = "error", text = "Next preset: " .. err })
   end
 end
 
@@ -848,7 +853,7 @@ window.platform.onmessage = (m) => {
 
 **What is quiet, and what is still heard.** On a trip that goes well the overlay says nothing: it comes up in the plug-in quietly, holds no key there, and lets go again. The screen reader still says what it says for any window coming forward — the plug-in's window, then the page coming back with its focused element, the result. A page that does not come back is said by the runtime, with your `after`'s sentence. A trip given up over another program is said behind the screen reader, which is busy saying where the user went.
 
-**The ends.** A trip ends when its work is done, or when it is given up: another program's window comes forward, the page key is pressed, the page is closed, the plug-in's window is gone or does not come within 8 seconds, `trip:inFront()` answers false (which ends it: your `act` just returns), another module's overlay holds the plug-in, or your `act` raised. A window of the plug-in's own application on the way is no end: Logic brings its main window forward before the plug-in's, REAPER may too. A menu your next click opens and a dialog that follows are waits of the trip ([`trip:afterMenu`](api/overlay.md#o-inplugin), [`trip:afterDialog`](api/overlay.md#o-inplugin)), and the user's time in them is theirs.
+**The ends.** A trip ends when its work is done, or when it is given up: another program's window comes forward, the page key is pressed, the page is closed, the plug-in's window is gone or does not come within 8 seconds, `trip:inFront()` answers false (which ends it: your `act` just returns), another module's overlay holds the plug-in, or your `act` raised. A window of the plug-in's own application on the way is no end: Logic brings its main window forward before the plug-in's, REAPER may too. A menu your next click opens and a dialog that follows are waits of the trip ([`trip:afterMenu`](api/overlay.md#trip-aftermenu), [`trip:afterDialog`](api/overlay.md#trip-afterdialog)), and the user's time in them is theirs.
 
 **The page key is the way out of anything.** During a trip it gives the trip up and brings the page; in the page it goes back to the plug-in; on a way back that has not reached the plug-in yet it brings the page again. An act whose callbacks never come — a bug — is ended by it too.
 
@@ -857,7 +862,7 @@ window.platform.onmessage = (m) => {
 ```luau
 -- In the trip's act, after a picture `before` of the field and the double-click at its middle: the
 -- editor seen open (a change wait from `before`), then the keyboard handed over.
-local handed, why = trip:handOver({
+local handed, err = trip:handOver({
   kind = "typing",
   ends = function(o, t, info, answer)
     host.screen.snapshot({ region = NAME_ON_SCREEN }, function(now)
@@ -867,16 +872,20 @@ local handed, why = trip:handOver({
     end)
   end,
   onEnd = function(o, t, how, info)
-    if how ~= "ended" or not t:inFront() then return end -- a give-up: onGiveUp posts the error
+    if how ~= "ended" or not t:inFront() then return end -- "given_up": onGiveUp posts the error
     host.ocr.recognize(NAME_ON_SCREEN, {}, function(r)
       t:done({ name = r.status == "text" and r.text or nil })
     end)
   end,
 })
-if not handed and why ~= "not in front" then trip:done({ error = "the keyboard cannot be handed over: " .. why }) end
+if not handed and trip.live then -- not live: given up already, and onGiveUp posts it
+  trip:done({ error = "the keyboard cannot be handed over: " .. err })
+end
 ```
 
 Say nothing as the keyboard goes over where the screen reader announces the plug-in's field itself; the page's button can carry the help ("Type the new name, then press Return").
+
+**A key the plug-in must not get.** Where a key of the user's habits does something unwanted in the plug-in while it has the keyboard — VPS Avenger switches its oscillators on Tab — the hand-over can swallow it: `swallow = { keys = { "Tab", "Shift+Tab" }, say = "Return keeps the name, Escape cancels." }`, since version 0.16 of the runtime. The keys do nothing while it lasts and reach neither the plug-in nor your hooks, and the first of them says your sentence once, so that a user who pressed Tab out of habit hears how to get out. [`O:holdKeys`](api/overlay.md#o-holdkeys) takes the same `swallow`.
 
 **The keyboard on Windows.** A trip and the way back ask for the plug-in's own control, not its window, and the host lands the keyboard in it ([`host.window.focus`](api/window.md#host-window-focus)): brought forward, the window's keyboard can be on REAPER's FX list or nowhere, which the host corrects — at most twice, and never after the user pressed a key. The page's own close box gives the keyboard back to the control it took the front from as well ([`page:hide`](api/gui.md#page-hide)).
 
@@ -886,7 +895,7 @@ Say nothing as the keyboard goes over where the screen reader announces the plug
 
 ## A checklist
 
-- Describe the page once, at load; keep the object. Show it from `onReady` when a `show` answered `"not ready yet"` — and only if the user is still where they asked for it.
+- Describe the page once, at load; keep the object. Show it from `onReady` when a `show` answered `not_ready` — and only if the user is still where they asked for it.
 - Prepare it when its window first comes to the front, not on the key the user waits on — and not again from there after a prepare failed.
 - Every action a real button, handled on `click`; text into the page with `textContent`; scripts in files of the module's own, never inline.
 - Results in a live region that is in the HTML from the start, for what the page is told while it is in front; a round trip's result posted just before the `show` that brings the page back, with the keyboard focus put on it, and said with `host.speech` only when the page does not come.

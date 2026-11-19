@@ -349,10 +349,11 @@ pub(crate) enum Fallback {
 impl Fallback {
     /// The reason in words, for the log and for what a module under `fallback = "none"` is
     /// told: the tail of every read's reason, after "screen capture failed: desktop duplication
-    /// could not answer — " (`windows.rs`, `unanswered`). Part of the API: docs/api/screen.md
-    /// lists each one word for word under "Failure reasons", and a test in `windows.rs`
-    /// (`every_reason_a_module_is_told_is_listed`) holds the two together: change the wording
-    /// in both or not at all.
+    /// could not answer — " (`windows.rs`, `unanswered`). Part of the API: each is the tail of
+    /// its Reason in errors.rs (`Fallback::reason`), which a test in `windows.rs`
+    /// (`every_reason_a_module_is_told_is_its_tails_reason`) holds it to, and docs/api/screen.md
+    /// lists the Reasons word for word under "Failure reasons", held there by
+    /// tools/api-index.py: change the wording in all three or not at all.
     pub(crate) fn describe(self) -> String {
         match self {
             Fallback::SwitchedOff => "it is switched off in Application settings".into(),
@@ -390,6 +391,33 @@ impl Fallback {
             Fallback::NoOutput => "no display output was found".into(),
             Fallback::Format(f) => format!("the display delivers pixel format {f}, which this version cannot read"),
             Fallback::Failed(hr) => format!("it failed with 0x{hr:08X}"),
+        }
+    }
+
+    /// The Reason of what a `fallback = "none"` module is told for it, its code decided by the
+    /// tail (`windows.rs`, `unanswered`). [`Fallback::TooLarge`] is the standard path's own, which
+    /// a region too large for duplication is told before duplication is asked.
+    pub(crate) fn reason(self) -> &'static crate::errors::Reason {
+        use crate::errors::screen;
+        match self {
+            Fallback::SwitchedOff => &screen::DUPLICATION_SWITCHED_OFF,
+            Fallback::Disabled => &screen::DUPLICATION_DISABLED,
+            Fallback::Crashed => &screen::DUPLICATION_CRASHED,
+            Fallback::NoThread => &screen::DUPLICATION_NO_THREAD,
+            Fallback::Closing => &screen::DUPLICATION_CLOSING,
+            Fallback::Overdue => &screen::DUPLICATION_OVERDUE,
+            Fallback::TooLarge => &screen::CAPTURE_TOO_LARGE,
+            Fallback::Unsupported(_) => &screen::DUPLICATION_UNSUPPORTED,
+            Fallback::TooManyRecorders => &screen::DUPLICATION_TOO_MANY_RECORDERS,
+            Fallback::SecureDesktop => &screen::DUPLICATION_SECURE_DESKTOP,
+            Fallback::AccessLost => &screen::DUPLICATION_ACCESS_LOST,
+            Fallback::DeviceRemoved => &screen::DUPLICATION_DEVICE_REMOVED,
+            Fallback::Rotated => &screen::DUPLICATION_ROTATED,
+            Fallback::Topology => &screen::DUPLICATION_TOPOLOGY,
+            Fallback::NoFrameYet => &screen::DUPLICATION_NO_FRAME_YET,
+            Fallback::NoOutput => &screen::DUPLICATION_NO_OUTPUT,
+            Fallback::Format(_) => &screen::DUPLICATION_FORMAT,
+            Fallback::Failed(_) => &screen::DUPLICATION_FAILED,
         }
     }
 

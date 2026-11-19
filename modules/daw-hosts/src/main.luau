@@ -5,8 +5,9 @@
 -- ReaHotkey is Windows-only.
 --
 -- ADDING A DAW IS ADDING ITS ENTRIES HERE, and nothing else (the maintainer's decision of
--- 2026-09-27). An entry is a window matcher (host.window.test ignores the other fields) plus what
--- the DAW, and only the DAW, knows about its plug-in windows:
+-- 2026-09-27). An entry is a window matcher plus what the DAW, and only the DAW, knows about its
+-- plug-in windows — fields the runtime and the focus key leave out of the matcher they test, as
+-- host.window raises for a key no matcher has:
 --
 --   app / title / windows / macos / linux   which windows are this DAW's plug-in windows
 --   chrome        control classes (Lua patterns, one plain list, not OS-keyed) meaning the
@@ -57,8 +58,8 @@
 -- list, transport, …), NOT the embedded plugin". A plugin overlay uses these to gate
 -- activation, so it does not fire while the plugin is merely selected/visible but the user is
 -- browsing the FX list. Lua patterns over the raw window class; mirrors ReaHotkey's
--- InPluginControl REAPER exclusion list. (Carried on the matcher as an extra field;
--- host.window.test ignores it.)
+-- InPluginControl REAPER exclusion list. (Carried on the entry as a field of its own, which the
+-- matcher tested leaves out: `entryMatcher` below.)
 local reaper_chrome = {
   "^SysListView32", -- the FX list (and other list views)
   "^SysTreeView32",
@@ -260,17 +261,22 @@ local reaper = {
 -- with a title, its plug-in found by `livePluginOrigin`'s starting values. That tool finds Live's
 -- plug-in window by its title naming the plug-in, which an entry here must not do (no plug-in is
 -- named here); so the entry takes every titled window of Live — its main window, titled by the
--- Set, included until a Mac session says what tells the two apart (their subroles, the shape of
--- a plug-in window's title). That costs a plug-in module one `identify` there per stay, which
--- answers no. The focus key leaves the entry out (`focusKey = false`) until then: it would find
--- Live's main window — with Live running in the background, ahead of a Logic plug-in window the
--- user is in, since this list comes first — and bring it forward.
+-- Set, and Settings included until a Mac session says what tells them apart (their subroles, the
+-- shape of a plug-in window's title). That costs a plug-in module one `identify` there per stay,
+-- which answers no. The focus key leaves the entry out (`focusKey = false`) until then: it would
+-- find Live's main window — with Live running in the background, ahead of a Logic plug-in window
+-- the user is in, since this list comes first — and bring it forward.
+-- Its file panels are left out as Logic's are, by their identifier: the second Mac tester's log
+-- (2026-10-30) has Live's Save panel as `AXWindow/AXDialog/save-panel`, taken for a plug-in window,
+-- and every embedded overlay walked it in one turn of the event loop for 36 s, until the guard
+-- stopped a module.
 local ableton = {
   { daw = "Ableton Live", app = { exe = { contains = "Ableton Live" } }, windows = { class = { contains = "Vst3PlugWindow" } } },
   { daw = "Ableton Live", app = { exe = { contains = "Ableton Live" } }, windows = { class = { contains = "AbletonVstPlugClass" } } },
   { daw = "Ableton Live", app = { exe = { contains = "Ableton Live" } }, windows = { class = { contains = "#32770" } } },
   { daw = "Ableton Live",
-    macos = { app = { bundleId = "com.ableton.live" }, title = { pattern = "%S" } },
+    macos = { app = { bundleId = "com.ableton.live" }, title = { pattern = "%S" },
+      axIdentifier = { ["not"] = { suffix = "-panel" } } },
     pluginOrigin = { macos = livePluginOrigin }, focusKey = false },
 }
 
@@ -280,13 +286,21 @@ local ableton = {
 -- plug-in module cannot tell its own window from the title here and must look inside it, which
 -- is what every module's `identify` does on the panel the runtime builds from
 -- `logicPluginOrigin`. The non-blank title keeps Logic's untitled dialogs out (an alert is also
--- AXDialog); a titled dialog of Logic's own that is not a plug-in window is not ruled out by
--- anything measured yet, which matters to the focus key only when both are open (it takes the
--- first it finds), and to an embedded overlay only as a cost: it asks its own identity question
--- there, once for each time the keyboard comes in.
+-- AXDialog). Its file panels are kept out by their identifier: a plug-in window's is empty (the
+-- probe above), and the system's open and save panels are `open-panel` and `save-panel` — seen
+-- as `AXWindow/AXDialog/open-panel` for another application's panel in the second Mac test's
+-- log (2026-10-24), where Logic's own "Load Preset..." panel, a titled AXDialog of Logic's, was
+-- taken for a plug-in window: every embedded overlay asked its identity question in it for the 80
+-- seconds it was open, and their accessibility walks stalled the event loop for 10.8 s. That
+-- panel's own class is not in the log; the probe's line for it (Shift+Cmd+F9 with it open) is
+-- what confirms the suffix. Another titled dialog of Logic's that is not a plug-in window is not
+-- ruled out by anything measured yet, which matters to the focus key only when both are open (it
+-- takes the first it finds), and to an embedded overlay only as a cost: it asks its own identity
+-- question there, once for each time the keyboard comes in.
 local logic = {
   { daw = "Logic Pro",
-    macos = { app = { bundleId = "com.apple.logic10" }, axSubrole = "AXDialog", title = { pattern = "%S" } },
+    macos = { app = { bundleId = "com.apple.logic10" }, axSubrole = "AXDialog", title = { pattern = "%S" },
+      axIdentifier = { ["not"] = { suffix = "-panel" } } },
     pluginOrigin = { macos = logicPluginOrigin } },
 }
 
@@ -368,8 +382,8 @@ end
 
 -- Memoised per window and client size, as the overlay runtime keys its copy of this cache and
 -- for the same reason: the surface walk behind `reaperPluginOrigin` is an accessibility
--- traversal of the whole FX window, and it runs on the thread that carries the event tap. Once
--- per window is affordable; once per press is how a stall gets the tap switched off. The trade
+-- traversal of the whole FX window, and it runs on the event loop every captured key waits for.
+-- Once per window is affordable; once per press is a stall at every press. The trade
 -- is that dragging the FX list divider is not followed until the window is resized, or closed
 -- and opened again as a new window. The size is in the key because a DAW lays a window out
 -- again when it is resized; it was the id alone until 2026-09-28, so a resized window kept the
@@ -399,12 +413,29 @@ local function pluginOriginFor(originOf, w)
   return originByWindow[key]
 end
 
+-- An entry's matcher: the entry without the fields of its own the header lists — host.window's
+-- find raises for a key a matcher does not have. The overlay runtime takes an entry's matcher the
+-- same way (its ENTRY_FIELDS). Made once per entry: the entries do not change.
+local ENTRY_FIELDS = { "chrome", "pluginOrigin", "swallowsFirstClick", "focusTarget", "focusKey", "daw" }
+local matcherOfEntry = {}
+local function entryMatcher(entry)
+  local m = matcherOfEntry[entry]
+  if m == nil then
+    m = {}
+    for k, v in pairs(entry) do
+      if not table.find(ENTRY_FIELDS, k) then m[k] = v end
+    end
+    matcherOfEntry[entry] = m
+  end
+  return m
+end
+
 -- The first plug-in window of entry `entry`, or nil: a window its matcher takes, and its
 -- `focusTarget` too where it has one (REAPER's, whose matcher takes every dialog of the process
 -- on Windows).
 local function pluginWindowOf(entry)
-  if not entry.focusTarget then return host.window.find(entry) end
-  for _, w in ipairs(host.window.findAll(entry)) do
+  if not entry.focusTarget then return host.window.find(entryMatcher(entry)) end
+  for _, w in ipairs(host.window.findAll(entryMatcher(entry))) do
     if host.window.test(entry.focusTarget, w) then return w end
   end
   return nil
@@ -416,7 +447,7 @@ end
 -- and cost something: on Windows, Logic's entry (a `macos` block, no application clause this
 -- platform can use) had the prelude list EVERY window on each press that found no plug-in
 -- window; on a Mac, the Windows-only bridged-REAPER entry listed REAPER's windows a second
--- time, at the full timeout, on the thread that carries the event tap. And the DAWs the log line
+-- time, at the full timeout, on the event loop. And the DAWs the log line
 -- names are the ones that could have been found. Less the entries marked `focusKey = false`.
 local PLATFORMS = { "windows", "macos", "linux" }
 local function appliesHere(m)
@@ -578,7 +609,8 @@ local function focusPluginWindow()
         end)
         return
       end
-      host.input.click(w.client.x + p[1] + 3, w.client.y + p[2] + 3)
+      local cx, cy = w.client.x + p[1] + 3, w.client.y + p[2] + 3
+      host.input.click(cx, cy)
       host.timer.after(250, function()
         local after = whereIsTheKeyboard(w, panel)
         host.log.info(("[daw-hosts] keyboard was on the host's chrome after focusing '%s'; nothing in its panel took focus by asking; after a click at content (%d,%d) it is: %s"):format(
@@ -592,6 +624,19 @@ local function focusPluginWindow()
           host.speech.output(title)
         elseif after == "chrome" then
           host.speech.output("could not move the keyboard into " .. title)
+        elseif host.window.focusChain()[1] == nil and (host.window.active() or {}).id == w.id then
+          -- Nothing read after this key's own click, with the window still in front: what Logic
+          -- answers whenever a plug-in's own drawn view has the keyboard — after every click into
+          -- VPS Avenger in the second Mac test (2026-10-24), where the key said "could not tell"
+          -- and nothing came up until the window was dragged. The click is the reading (the
+          -- maintainer's decision of that day): every overlay is told of it, and the overlay
+          -- runtime begins a stay in that panel on this round alone — any other empty chain still
+          -- begins none. The title, as the other ways in say it; an overlay that comes up names
+          -- its own control.
+          host.log.info(("[daw-hosts] nothing is read after the click into '%s'; asking every overlay to look again, told of the click at %d,%d"):format(
+            title, cx, cy))
+          host.window.recheck({ entered = { window = w.id, x = cx, y = cy } })
+          host.speech.output(title)
         else
           host.speech.output("could not tell whether the keyboard is in " .. title)
         end
@@ -622,12 +667,23 @@ return {
   ableton = ableton,
   logic = logic,
   all = all,
+  -- An entry's matcher, for a tool that tests windows against the entries itself (the HTML
+  -- probe): host.window raises for the entry's own fields.
+  matcher = entryMatcher,
 
   -- Runs in this module's own VM only — never in the copy a dependent holds — so the
-  -- shortcut exists once no matter how many plugin modules require this one.
+  -- shortcut exists once no matter how many plugin modules require this one. A combination
+  -- another program holds is claimed all the same, and the host tries it again: the log says it
+  -- does nothing until then, and one the host will not claim at all is said as such.
   activate = function()
-    host.hotkey.register(FOCUS_PLUGIN_WINDOW, focusPluginWindow)
-    host.log.info("[daw-hosts] " .. host.keys.describe(FOCUS_PLUGIN_WINDOW, { style = "short" })
-      .. " puts the focus back in a plugin window")
+    local key = host.keys.describe(FOCUS_PLUGIN_WINDOW, { style = "short" })
+    local id, err = host.hotkey.register(FOCUS_PLUGIN_WINDOW, focusPluginWindow)
+    if err == nil then
+      host.log.info("[daw-hosts] " .. key .. " puts the focus back in a plugin window")
+    elseif id ~= nil then
+      host.log.info("[daw-hosts] " .. key .. " would put the focus back in a plugin window, and is not held now: " .. err)
+    else
+      host.log.info("[daw-hosts] " .. key .. " is not registered: " .. err)
+    end
   end,
 }

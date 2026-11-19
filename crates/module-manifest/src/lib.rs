@@ -87,8 +87,8 @@ pub struct ModuleManifest {
 /// needs MORE, and it rules out 0, which the VM's allocator would read as "no limit".
 pub const DEFAULT_MEMORY_MIB: u32 = 256;
 /// The most `[limits] memory_mib` accepts, in MiB: the bound against an absurd value. About a
-/// hundred times the largest real need measured — VPS Avenger with all 124 of its expansion
-/// files uses 19 MB.
+/// hundred times the largest real need measured — VPS Avenger with all of its preset database's
+/// expansion files: 19 MB with the 124 of 1.0.0, and the 129 of 1.1.0 decode 4 % larger.
 pub const MAX_MEMORY_MIB: u32 = 2048;
 
 /// `[limits]` block: what the module's code may use.
@@ -565,7 +565,7 @@ pub const MAX_NAME_BYTES: usize = 400;
 /// [`MAX_UNPACKED_BYTES`] — and the disk itself: an archive that turns out larger than the
 /// budget, or a write that fails, stops the unpacking part-way, with `dest` removed rather
 /// than left half-written. So a caller that must not lose what is in `dest` unpacks somewhere
-/// new and swaps, as installing and updating do (`registry.rs`, `install_one`).
+/// new and swaps, as installing and updating do (`registry.rs`, `stage_one` and `swap_in`).
 ///
 /// A symbolic link in the archive is written as a plain file holding the link's target: no
 /// link is ever created, so nothing written later can be steered through one.

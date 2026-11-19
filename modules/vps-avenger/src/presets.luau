@@ -1,16 +1,24 @@
 -- The preset database, as this overlay uses it — when it is installed.
 --
 -- WHAT IT IS. com.platform.vps-avenger-presets: the catalog of VPS Avenger's expansions — the
--- commercial ones, as the catalog lists them, with their categories, presets, oscillator tab
--- names and macro names — from the avenger_control project's database, given by its developer
--- without restriction. An OPTIONAL dependency: without it `DB.present` is false, nothing here is
+-- ones the project's catalog lists, and since 1.1.0 the five more its export has preset lists
+-- for, with their categories, presets, oscillator tab names and macro names — from the
+-- avenger_control project's database, given by its developer without restriction. "The catalog"
+-- below is all of them. An OPTIONAL dependency: without it `DB.present` is false, nothing here is
 -- asked, and the module is stage 1 exactly.
 --
--- WHAT IT MAY DO (the maintainer's decision of 2026-09-28). This module works from the screen,
--- and may orient itself on the database as the project's tool does. Whatever it says that was not
--- read off the screen is MARKED: ", from the database" after the value — or before a list of
--- names, where a trailing marker would sound like one more name. So a user always hears which
--- words Avenger showed and which the database supplied.
+-- WHAT IT MAY DO (the maintainer's decisions of 2026-09-28 and 2026-10-26). This module works from
+-- the screen, and may orient itself on the database as the project's tool does. What the database
+-- has on a preset — its expansion, category, oscillator tabs and macros in Preset info, the names
+-- by which the module's own sentences name a tab whose name was not read (src/actions/osc.luau,
+-- Osc.oscName), and on the page the expansion, the lists, the roster and its spelling of a name
+-- read near it — is said and shown plainly, as Avenger's own words are: telling it is what the
+-- database is there for (2026-10-26, in place of 2026-09-28's rule that whatever was not read off
+-- the screen is marked). MARKED, with ", from the database" after it (DB.MARK), is only a NAME the
+-- database puts where the screen's read is not, so a user always knows which name Avenger showed
+-- and which is the database's guess: a read taken for a catalog name by similarity (SNAPPING's
+-- 3), the neighbour ◀ and ▶ lead to where nothing was read after the click or the read disagrees
+-- (THE NEIGHBOUR RULE), and the anchor's name where Preset info reads nothing (THE ANCHOR).
 --
 -- SNAPPING. A name read off the screen is looked up in the catalog, as the project's tool looks
 -- it up (its preset_db.find_match), in this order:
@@ -38,13 +46,20 @@
 -- of a catalog name with one to three errors are still found in 92 % (98 without it) and none of
 -- them for the wrong name (3 without it). In the known expansion, where the catalog's order makes
 -- a poor read's name likely, THRESHOLD alone decides, as in the tool. And after Load preset or
--- Save preset as, where Avenger most likely shows the user's own file, a read is looked up by 1
--- and 2 only until a step shows another name (DB.forget; the tool's skip_db_snap).
+-- Save preset as, where Avenger most likely shows the user's own file — the name read after the
+-- file dialog another than the one before it, case ignored (DB.afterFileDialog: the maintainer's
+-- decision of 2026-11-13, B5; a name read unchanged, the dialog cancelled most likely, or none read
+-- after it, which says no more that a file came, leaves the rule as it was before the item) — a
+-- read is looked up by 1 and 2 only until another name is read: after a step, the ring's or the page's, or a Load or a Select of the page's browser
+-- (DB.leftOwnName, the same decisions' A5; the tool's skip_db_snap covers the one read after the
+-- dialog).
 --
 -- WHERE. A name the catalog has once is one position: an expansion and a place in its list. 597
 -- names are in several expansions (one in 26), and 19 differ from another only in case: such a
 -- name is placed in the expansion the module last knew Avenger in when it is there once, and
--- otherwise not placed at all — the Preset info then names the expansions it is in.
+-- otherwise not placed at all — the Preset info then names the expansions it is in. Four are twice
+-- in one expansion's list (FairVenger CMII's): placed where the anchor is one of the two, and
+-- otherwise not — the Preset info then says so ("2 times in FairVenger CMII").
 --
 -- THE ANCHOR is the position of the preset Avenger shows, as far as this module knows: set by
 -- every name read that is placed (the Preset info's read, and the reads before and after ◀ and
@@ -53,8 +68,8 @@
 -- redo list opened, the overlay leaving the front. A read that fails keeps the anchor, and that is
 -- where a stale one shows — the database's N taken for the position after a step whose read-back
 -- failed (below): a step whose name before the click cannot be read takes its N from
--- the anchor, and Preset info whose read fails speaks from it. Everything taken from it is
--- marked, and the next name read replaces it.
+-- the anchor, and Preset info whose read fails speaks from it. The name taken from it is marked,
+-- and the next name read replaces it.
 --
 -- THE NEIGHBOUR RULE for ◀ and ▶ (main.luau reads the names; this decides what is said). Before
 -- the click the name is read and placed as above. N is the preset one place before or after the
@@ -79,7 +94,9 @@
 --   * a name read that is not N: the read-back name — in the catalog's spelling when it is a
 --     catalog name as it stands, otherwise AS READ, because the database has just been wrong
 --     about this step and its reading of a poor read would make both halves its own — then
---     ", unchanged" when it is the name from before the click, then "; <N>, from the database";
+--     ", still in VPS Avenger" when it is the name from before the click (case ignored,
+--     DB.sameName; the words only what was read, the maintainer's decision of 2026-11-13, A13),
+--     then "; <N>, from the database";
 --     the screen wins, so the anchor is where the read name is placed (unchanged: where it was),
 --     and none for a name that changed and is in the catalog only by similarity;
 --   * a name read with no N: as without the database, the name snapped (marked when by
@@ -88,15 +105,15 @@
 --
 -- COST, all of it on the event loop. Nothing is read until the first ◀, ▶ or Preset info press
 -- after the module loads — for ◀ and ▶, once the click is sent. That press reads, decodes and
--- indexes the index (0.3 MB, 17,571 names), once, and the log says how long it took; an
--- expansion's file (5 to 110 KB) is read at the first Preset info in it. Measured in a debug test
--- build against the real data on 2026-09-28: the index 30 to 50 ms to read and decode and about
--- 100 to index, the largest file 25, a first Preset info 150 to 190 in all; a name the catalog
--- has, under a millisecond; one found by similarity in the anchor's expansion, a few; one
--- compared with the whole catalog — a name it does not have, the user's own preset — 150 to 300
--- ms for ten made-up names, of which MARGIN's extra comparisons are about a tenth. The release
--- build that ships is not measured (TODO.md). The last SNAPS_MAX answers are kept, so a name is
--- compared with the catalog once, not before and after every step.
+-- indexes the index (0.35 MB, 18,446 names), once, and the log says how long it took; an
+-- expansion's file (2 to 110 KB) is read at the first Preset info in it. Measured in a debug test
+-- build against the real data on 2026-09-28 (1.0.0's: 0.3 MB, 17,571 names): the index 30 to 50
+-- ms to read and decode and about 100 to index, the largest file 25, a first Preset info 150 to
+-- 190 in all; a name the catalog has, under a millisecond; one found by similarity in the
+-- anchor's expansion, a few; one compared with the whole catalog — a name it does not have, the
+-- user's own preset — 150 to 300 ms for ten made-up names, of which MARGIN's extra comparisons
+-- are about a tenth. The release build that ships is not measured (TODO.md). The last SNAPS_MAX
+-- answers are kept, so a name is compared with the catalog once, not before and after every step.
 
 local P = host.tryRequire("com.platform.vps-avenger-presets")
 local R = host.include("src/read/ocr.luau")
@@ -106,6 +123,8 @@ local DB = {}
 -- Whether the database is installed. main.luau adds the Preset info control only then.
 DB.present = P ~= nil
 
+-- The mark after a name the database puts where the screen's read is not (WHAT IT MAY DO), and
+-- after nothing else.
 DB.MARK = "from the database"
 
 -- The similarity a read has to reach to be taken for a catalog name: the project's tool's
@@ -122,7 +141,7 @@ local LIST_MAX = 5
 
 -- A position is one number: the expansion's place in the index × SPAN + the preset's place in
 -- its list (the longest list is 978). A number rather than a table, because the catalog has
--- 17,571 of them.
+-- 18,446 of them.
 local SPAN = 65536
 local function E(p) return p // SPAN end
 local function I(p) return p % SPAN end
@@ -136,7 +155,7 @@ local ownName = false -- after Load or Save as: a read is looked up as the same 
 -- ── Text ─────────────────────────────────────────────────────────────────────
 
 -- The form names are compared in, and said in: runs of spaces as one space, none at either end
--- (50 catalog names end in a space or hold two), and ´ ` ‘ ’ as '. A name with none of that — most
+-- (53 catalog names end in a space or hold two), and ´ ` ‘ ’ as '. A name with none of that — most
 -- of them — comes back as it is after four searches.
 local function tidy(s)
   s = s or ""
@@ -433,16 +452,103 @@ end
 -- ── What the overlay asks ────────────────────────────────────────────────────
 
 -- The preset may have changed in a way this module does not read: the anchor goes. `own`: true
--- when Avenger most likely shows the user's own file now (Load preset, Save preset as — SNAPPING),
--- false when it does not (Initialize preset), nil to leave that as it was (Undo, the redo list,
--- the overlay leaving the front, Save preset, which keeps the name).
+-- when Avenger most likely shows the user's own file now (SNAPPING), false when it does not
+-- (Initialize preset), nil to leave that as it was (Undo, the redo list, the overlay leaving the
+-- front). Load preset and Save preset as set it at their item's click, so that the name read after
+-- the dialog is looked up by its words, and DB.afterFileDialog keeps it only where that name is
+-- another than the one before. What it was before.
 function DB.forget(why, own)
   if anchor and cat then
-    host.log.info(string.format("[avenger] the database's position (%s) is forgotten: %s", where(anchor), why))
+    host.log.info(string.format("[avenger] the database's position (%s) is forgotten: %s", where(anchor), tostring(why)))
   end
   anchor = nil
   from = nil
+  local was = ownName
   if own ~= nil then ownName = own end
+  return was
+end
+
+-- Whether names `a` and `b`, read off the screen, are one name: the same ignoring case and runs of
+-- space, as SNAPPING's 1 and 2 compare — the rule wherever "unchanged" is decided and wherever a
+-- watch takes a name for a change (main.luau, actions.luau, src/actions/browser.luau; the
+-- maintainer's decision of 2026-11-13, A7: the Windows session of 2026-11-11 took the name before
+-- a step, read again in another case, for the step's, and posted the preset Avenger had left).
+-- Without the database, the same text as it stands: the module is stage 1 exactly there. nil is
+-- the same only as nil.
+function DB.sameName(a, b)
+  if a == nil or b == nil then return a == b end
+  if not P then return a == b end
+  return fold(tostring(a)) == fold(tostring(b))
+end
+
+-- Another name than the one Load or Save as brought is on screen (SNAPPING): reads are looked for
+-- by similarity again. Asked where a step — the ring's (DB.after) or the page's — or a Load or a
+-- Select of the page's browser has read another name than the one before it, case ignored
+-- (DB.sameName); until 0.18 only the ring's step asked it, and a session that stepped from the page
+-- kept the rule (the maintainer's decision of 2026-11-13, A5). `why` for the log, where it held.
+function DB.leftOwnName(why)
+  if ownName then
+    host.log.info("[avenger] reads are looked up by similarity again: " .. tostring(why))
+  end
+  ownName = false
+end
+
+-- After Load preset's or Save preset as's file dialog (`label`), whose item's click set SNAPPING's
+-- rule (DB.forget with `own` true, which answered `ownWas`, the rule before it): `before` the name
+-- read before the item was chosen, `now` the one read after the dialog (nil: none read, also where
+-- the dialog's wait or the trip ended before a read). Avenger most likely shows the user's own file
+-- only where `now` is another name than `before`, case ignored, and the rule holds on; a name read
+-- unchanged, the dialog cancelled most likely, or no name to compare, says no more that a file came,
+-- and the rule is as it was before the click (the maintainer's decision of 2026-11-13, B5: until
+-- 0.18 it held from the click whatever came, and the Windows session of 2026-11-11 had the
+-- database's names off the page after a Save as whose name stayed). A step meanwhile that read
+-- another name has ended it already (DB.leftOwnName), and that stands. Whether the rule holds now.
+function DB.afterFileDialog(label, before, now, ownWas)
+  if now ~= nil and before ~= nil and not DB.sameName(now, before) then
+    if ownName and P then
+      host.log.info(string.format("[avenger] '%s': another name after the dialog — a read is looked up as the same "
+        .. "words only, until another name is read", tostring(label)))
+    end
+    return ownName
+  end
+  if ownName and ownWas == false then
+    ownName = false
+    if P then
+      local seen = now == nil and "no name was read after the dialog"
+        or before == nil and "no name was read before the item"
+        or "the name after the dialog is the one before it"
+      host.log.info(string.format("[avenger] '%s': %s — reads are looked up by similarity again, as before the item",
+        tostring(label), seen))
+    end
+  end
+  return ownName
+end
+
+-- The page's browser has loaded or selected row `index` (from 1) of expansion `expansion`, and the
+-- name read after it is that row's, `name`, case ignored: the anchor is set at that place, as the
+-- tool sets its anchor at the row it double-clicked (its actions.py, its load from the expansion's
+-- list) — so that a name the catalog has in several places is placed at the row clicked (pick),
+-- while the name read still decides: another name is placed by what was read (the maintainer's
+-- decision of 2026-11-13, A6: the Windows session of 2026-11-11 loaded AR Blue Sky in Chillout
+-- Lounge 2, which Synthwave lists too, and was told a false error). True where it is set; false,
+-- the anchor as it was, where the catalog has no such place or another name at it.
+function DB.anchorAt(expansion, index, name)
+  if not catalog() then return false end
+  for e, x in ipairs(cat.idx.expansions) do
+    if x.name == expansion then
+      if type(index) == "number" and index >= 1 and index <= #x.presets and fold(x.presets[index]) == fold(name) then
+        anchor = e * SPAN + index
+        from = nil
+        host.log.info(string.format("[avenger] the database's position is the row the page's browser clicked: %s",
+          where(anchor)))
+        return true
+      end
+      break
+    end
+  end
+  host.log.info(string.format("[avenger] the database's position is not set at row %s of %s: the catalog has not '%s' "
+    .. "there", tostring(index), tostring(expansion), tostring(name)))
+  return false
 end
 
 -- A step of ◀ (dir -1) or ▶ (dir 1): `read` is the name read just before its click, or nil;
@@ -492,7 +598,7 @@ function DB.after(step, now, unchanged)
   -- first, unless the name has not changed.
   if step.edge and not unchanged then anchor = nil end
   -- A name that changed on screen is no longer the one Load or Save as brought.
-  if now ~= nil and not unchanged then ownName = false end
+  if now ~= nil and not unchanged then DB.leftOwnName("'" .. label .. "' read another name") end
   local nName = n and tidy(nameAt(n))
   if now == nil then
     if not n then return nil end
@@ -536,7 +642,7 @@ function DB.after(step, now, unchanged)
     said = tidy(now)
     if not unchanged then p = nil end
   end
-  if unchanged then said = said .. ", unchanged" end
+  if unchanged then said = said .. ", still in VPS Avenger" end
   anchor = p
   host.log.info(string.format("[avenger] '%s': read '%s'%s — %s (%s%s)%s", label, now,
     unchanged and ", as before the click" or "", p and where(p) or "not placed",
@@ -560,17 +666,27 @@ function DB.catalogName(text)
   return cat.exact[t] ~= nil or cat.byFold[folded(t)] ~= nil
 end
 
--- The expansions of roster `name`, in the catalog's order, for the page's list of expansions:
--- "Factory Standard", the ones every owner of Avenger has, or "Complete", every expansion the
--- catalog lists. The catalog's list, never Avenger's own — the page marks it as the database's —
--- or nil and why there is none. It reads the index only (P.index, decoded once), not the lookups
--- the name searches build.
+-- The expansions of roster `name`, for the page's list of expansions: one of the four the
+-- project's tool offers (page.luau, P.ROSTERS), from the index's `rosters` (data 1.3.0), each in
+-- its own order — an expansion it lists that the database has no data for kept in it, as the tool
+-- keeps it. Before 1.3.0, "Factory Standard" from `factoryStandard` and any other as every
+-- expansion the database has. The database's list, never Avenger's own, or nil and why there is
+-- none. It reads the index only (P.index, decoded once), not the lookups the name searches build.
 function DB.roster(name)
   if not P then return nil, "not installed" end
   local ok, idx, why = pcall(P.index)
   if not ok then idx, why = nil, tostring(idx) end
   if not idx then return nil, tostring(why or "no index") end
   local out = {}
+  if type(idx.rosters) == "table" then
+    for _, r in ipairs(idx.rosters) do
+      if type(r) == "table" and r.name == name and type(r.expansions) == "table" then
+        for k, n in ipairs(r.expansions) do out[k] = n end
+        return out
+      end
+    end
+    return nil, "the database has no roster " .. tostring(name)
+  end
   if name == "Factory Standard" then
     for k, n in ipairs(idx.factoryStandard or {}) do out[k] = n end
   else
@@ -580,12 +696,13 @@ function DB.roster(name)
 end
 
 -- ── For the page ─────────────────────────────────────────────────────────────
--- What the page's reads (read/open.luau) take from the database — every word of it marked there
--- as the database's.
+-- What the page's reads (read/open.luau) take from the database, shown there plainly (WHAT IT MAY
+-- DO).
 
 -- The preset `read` (a name read off the screen) placed in the catalog, as Preset info places
 -- it, the anchor with it: { expansion, index (its place in the expansion's list), name (the
--- catalog's spelling), how ("exact", "folded" or "fuzzy"), osc = { the tabs' names }, macros =
+-- catalog's spelling), how ("exact", "folded" or "fuzzy"), own (true after Load or Save as, where
+-- the name may be the user's own file's: SNAPPING), osc = { the tabs' names }, macros =
 -- { { a tab's five names: three knobs, two buttons }, … } } — the names as DB.info says them,
 -- Avenger's own ("OSC 2", "Macro 4") where the sound designer named none; `osc` and `macros` are
 -- left out when the expansion's file cannot be read. nil and why when the name is not placed.
@@ -604,7 +721,7 @@ function DB.place(read)
     return nil, "in the catalog more than once"
   end
   local e = expansionOf(p)
-  local out = { expansion = e, index = I(p), name = tidy(nameAt(p)), how = res.how }
+  local out = { expansion = e, index = I(p), name = tidy(nameAt(p)), how = res.how, own = ownName }
   local ok, x, bad = pcall(P.expansion, e)
   if not ok then x, bad = nil, tostring(x) end
   if x then
@@ -645,33 +762,89 @@ function DB.lists(e)
   return { categories = categories, presets = presets, presetCategories = presetCategories }
 end
 
--- The expansion whose presets text `text` (Avenger's browser read as text, in small letters)
--- names most: 6 for every preset name of at least 8 characters found in it, at least one needed
--- (the avenger_control project's _detect_open_expansion_from_area_text, without its categories,
--- which are in the expansions' files and not in the index). Its name and score, or nil.
-local OPEN_NAME_MIN = 8
-local OPEN_PER_PRESET = 6
+-- ── For the browser ──────────────────────────────────────────────────────────
+-- What the browser's reads (src/read/browser.luau) take from the database: the expansions' names
+-- the header's name is looked up among, and an open expansion's lists, whose places the browser's
+-- actions click (src/tables/pages.luau). The lookups place what was READ; none of it ever decides
+-- that a click did something (the plan for the browser, §2.6).
 
-function DB.openExpansion(text)
-  if not catalog() then return nil end
-  local best, bestScore = nil, 0
-  for e, own in ipairs(cat.folds) do
-    local score = 0
-    for _, f in ipairs(own) do
-      if #f >= OPEN_NAME_MIN and string.find(text, f, 1, true) then score += OPEN_PER_PRESET end
-    end
-    if score > bestScore then best, bestScore = cat.idx.expansions[e].name, score end
-  end
-  if bestScore < OPEN_PER_PRESET then return nil end
-  return best, bestScore
+-- Text `s` as names are compared: tidied and in small letters (SNAPPING's 1 and 2).
+function DB.fold(s)
+  return fold(tostring(s or ""))
 end
 
--- The oscillators and macros of preset `i` of expansion file `x`, as said.
+-- Names `names` (any list — the grid's expansions, an open expansion's categories or presets)
+-- prepared for DB.nameIn, once per list: { names, folds = their folded forms, exact = tidy name ->
+-- its places, byFold = folded name -> its places, uniq = every folded name once }.
+function DB.nameList(names)
+  local folds, exact, byFold, uniq = table.create(#names), {}, {}, {}
+  for i, n in ipairs(names) do
+    local t = tidy(n)
+    local f = folded(t)
+    folds[i] = f
+    local e = exact[t]
+    if e then e[#e + 1] = i else exact[t] = { i } end
+    local g = byFold[f]
+    if g then
+      g[#g + 1] = i
+    else
+      byFold[f] = { i }
+      uniq[#uniq + 1] = f
+    end
+  end
+  return { names = names, folds = folds, exact = exact, byFold = byFold, uniq = uniq }
+end
+
+-- Text `text`, read off the screen, among the names of `list` (DB.nameList's), by SNAPPING's rules:
+-- the same words; the same ignoring case; the closest by similarity of at least THRESHOLD that
+-- stands out from every other name by MARGIN, for a text of `min` characters or more (default 1).
+-- { index = the first place, indices = every place of that name ignoring case, how = "exact" |
+-- "folded" | "fuzzy", ratio, name = the list's spelling, tidied } — or nil and why not. Needs no
+-- catalog: it is the lookup over a list of the caller's.
+function DB.nameIn(text, list, min)
+  local t = tidy(tostring(text or ""))
+  if t == "" then return nil, "nothing read" end
+  local f = folded(t)
+  local function at(i, how, r)
+    return { index = i, indices = list.byFold[list.folds[i]], how = how, ratio = r, name = tidy(list.names[i]) }
+  end
+  local e = list.exact[t]
+  if e then return at(e[1], "exact", 1) end
+  local g = list.byFold[f]
+  if g then return at(g[1], "folded", 1) end
+  if #t < (min or 1) then return nil, string.format("no name, and under %d characters", min) end
+  local best, r, second = closest(f, list.uniq, MARGIN)
+  if not best then return nil, "no name" end
+  if second and r - second < MARGIN then
+    return nil, string.format("no name: '%s' (%.2f) is no closer than another (%.2f)", best, r, second)
+  end
+  return at(list.byFold[best][1], "fuzzy", r)
+end
+
+-- Every expansion of the catalog, in its order, whatever the roster: the names and their folded
+-- forms, built once; nil and why without the database.
+local expansionNames = nil
+function DB.expansionNames()
+  if expansionNames then return expansionNames.names, expansionNames.folds end
+  if not P then return nil, "not installed" end
+  local ok, idx, why = pcall(P.index)
+  if not ok then idx, why = nil, tostring(idx) end
+  if not idx then return nil, tostring(why or "no index") end
+  local names, folds = {}, {}
+  for k, x in ipairs(idx.expansions) do
+    names[k] = x.name
+    folds[k] = fold(x.name)
+  end
+  expansionNames = { names = names, folds = folds }
+  return names, folds
+end
+
+-- The oscillators and macros of preset `i` of expansion file `x`, as said: plainly, as everything
+-- the database has on a preset placed (WHAT IT MAY DO).
 local function oscText(x, i)
   local names = {}
   for k, o in ipairs(P.oscillators(x, i)) do names[k] = o.name end
-  return string.format("%d oscillator%s, %s: %s", #names, #names == 1 and "" or "s", DB.MARK,
-    table.concat(names, ", "))
+  return string.format("%d oscillator%s: %s", #names, #names == 1 and "" or "s", table.concat(names, ", "))
 end
 
 local function macroText(x, i)
@@ -682,21 +855,22 @@ local function macroText(x, i)
     for k, m in ipairs(tab.buttons) do buttons[k] = m.name end
     return table.concat(knobs, ", ") .. "; buttons: " .. table.concat(buttons, ", ")
   end
-  if #tabs == 1 then return "Macros, " .. DB.MARK .. ": " .. one(tabs[1]) end
-  local parts = { string.format("%d macro tabs, %s", #tabs, DB.MARK) }
+  if #tabs == 1 then return "Macros: " .. one(tabs[1]) end
+  local parts = { string.format("%d macro tabs", #tabs) }
   for t, tab in ipairs(tabs) do parts[#parts + 1] = string.format("Tab %d: %s", t, one(tab)) end
   return table.concat(parts, ". ")
 end
 
 -- The Preset info: `read` is the name read just now, or nil. Sentences, ". " between them:
 --   the name — as read and snapped (marked when by similarity); "<read>, not in the database";
---     or, nothing read, "the preset name cannot be read now; <anchor's name>, from the database";
---   "Expansion E, category C, k of n, from the database";
---   "m oscillators, from the database: …" — a tab not named is said as Avenger shows it, OSC n;
---   "Macros, from the database: three knobs; buttons: two", or per tab when there are several.
+--     or, nothing read, "the preset name cannot be read now; <anchor's name>, from the database",
+--     the database's guess and marked as one (WHAT IT MAY DO);
+--   "Expansion E, category C, k of n";
+--   "m oscillators: …" — a tab not named is said as Avenger shows it, OSC n;
+--   "Macros: three knobs; buttons: two", or "N macro tabs" and each tab when there are several.
 -- A name in several places the anchor cannot tell apart names its expansions instead: "<name>, in
--- 3 expansions, from the database: A, B and C" — the marker before the list, as everywhere. Placing
--- the name sets the anchor, as every read does.
+-- 3 expansions: A, B and C". All but a guessed name plainly: what the database has on the preset
+-- is what Preset info is for. Placing the name sets the anchor, as every read does.
 function DB.info(read)
   if not catalog() then return "the preset database cannot be read" end
   local p, first
@@ -722,9 +896,9 @@ function DB.info(read)
         end
       end
       if #names == 1 then
-        return string.format("%s, %d times in %s, %s", first, #res.positions, names[1], DB.MARK)
+        return string.format("%s, %d times in %s", first, #res.positions, names[1])
       end
-      return string.format("%s, in %d expansions, %s: %s", first, #names, DB.MARK, listOf(names))
+      return string.format("%s, in %d expansions: %s", first, #names, listOf(names))
     end
   else
     if not anchor then return "the preset name cannot be read now" end
@@ -738,15 +912,15 @@ function DB.info(read)
   if not ok then x, bad = nil, tostring(x) end
   if not x then
     host.log.info(string.format("[avenger] 'Preset info': %s's file cannot be read: %s", e, tostring(bad)))
-    parts[#parts + 1] = string.format("Expansion %s, %s; its categories, oscillators and macros cannot be "
-      .. "read from it", e, DB.MARK)
+    parts[#parts + 1] = string.format("Expansion %s; its categories, oscillators and macros cannot be read "
+      .. "from it", e)
     return table.concat(parts, ". ")
   end
   local cname, k, count = P.category(x, I(p))
   if cname then
-    parts[#parts + 1] = string.format("Expansion %s, category %s, %d of %d, %s", e, cname, k, count, DB.MARK)
+    parts[#parts + 1] = string.format("Expansion %s, category %s, %d of %d", e, cname, k, count)
   else
-    parts[#parts + 1] = string.format("Expansion %s, %s", e, DB.MARK)
+    parts[#parts + 1] = "Expansion " .. e
   end
   parts[#parts + 1] = oscText(x, I(p))
   parts[#parts + 1] = macroText(x, I(p))

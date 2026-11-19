@@ -19,12 +19,22 @@
 //! `set_front`, and `type_through` for a key typed past every capture to the program) and records
 //! what would be sent (`take_passed`), sending nothing. A key the hook takes carries the stub's
 //! count of keys let through at that moment, as the hook's would ([`at`]).
+//!
+//! **Quick repeats** (taps.rs) are counted at the same delivery: a key timed by when the hook queued
+//! it (`Pressed::queued`, which the tests set), a hotkey by the press the pump hands over
+//! (`hotkey_arrive_in`); the tick that hands a `"final"` binding its sequence is
+//! [`taps::tick`], the pump having taken the presses queued until a moment the test names.
+//!
+//! **The test module `examples/taps`**, which the live checks of quick repeats, the keypad and
+//! the report of the window in front press their keys in, is loaded at the end of the file for
+//! Windows and for a Mac, as the host loads it — its source and only the namespaces its manifest
+//! declares — over the same holder, and every key it registers or captures pressed.
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mlua::{Function, Lua, Value};
 
@@ -35,6 +45,7 @@ use crate::image_search::VmOwner;
 use crate::mailbox::{self, Delivered, Event, MailHost, Mailboxes, Opened, Why};
 use crate::ocr::lua::{OcrState, ReadHost};
 use crate::ocr::service::{Service, ShutdownHandle};
+use crate::taps::{self, Press, Taps};
 use crate::task::{self, Tasks};
 use crate::task_tests::{worker, Fake};
 
@@ -55,6 +66,8 @@ struct Host {
     /// (module, context, message) of every error reported.
     errors: RefCell<Vec<(usize, String, String)>>,
     captures: Captures,
+    /// The count of quick repeats, as the host keeps it (taps.rs).
+    taps: crate::taps::Counter,
     /// Hotkey registrations, as the host keeps them (`Event::Hotkey`, opened by the host's own
     /// `open_hotkey_in`).
     hotkeys: RefCell<HashMap<i32, crate::HotkeyReg>>,
@@ -112,11 +125,11 @@ impl MailHost for Host {
     }
     fn open(&self, idx: usize, _: &Lua, ev: Event) -> Opened {
         match ev {
-            Event::Key { owner, token, vk, mods, repeat, pressed, let_go } => {
-                captures::open_key(self, owner, token, vk, mods, repeat, pressed, let_go)
+            Event::Key { owner, token, vk, mods, repeat, pressed, let_go, press } => {
+                captures::open_key(self, owner, token, vk, mods, repeat, pressed, let_go, press)
             }
-            Event::Hotkey { id, owner, front, seq, binding, spec } => {
-                crate::open_hotkey_in(self, &self.hotkeys, id, owner, front, seq, binding, &spec)
+            Event::Hotkey { id, owner, front, seq, binding, spec, press } => {
+                crate::open_hotkey_in(self, &self.hotkeys, id, owner, front, seq, binding, &spec, press)
             }
             Event::Call { f, args, what, .. } => mailbox::open_call(idx, f, args, what),
             _ => Opened::Gone,
@@ -128,6 +141,9 @@ impl MailHost for Host {
 impl KeyHost for Host {
     fn captures(&self) -> &Captures {
         &self.captures
+    }
+    fn taps(&self) -> &crate::taps::Counter {
+        &self.taps
     }
     fn key_backend(&self) -> &dyn Backend {
         &self.backend
@@ -159,6 +175,7 @@ fn host() -> Rc<Host> {
         epoch: Cell::new(0),
         errors: RefCell::new(Vec::new()),
         captures: Captures::default(),
+        taps: crate::taps::Counter::default(),
         hotkeys: RefCell::new(HashMap::new()),
         backend: StubBackend::default(),
         _loop: crate::loop_guard::mark_for_a_test(),
@@ -231,10 +248,10 @@ fn press(h: &Host, spec: &str, front: isize) -> Option<Capture> {
     backend::capture_decision(&set, &owners, vk, mask, front, false, || false)
 }
 
-/// A key-down the hook takes in window `front` now: with the count of keys let through so far, as
+/// A key-down the hook takes in window `front` now: with the counts of keys let through so far, as
 /// the hook would take it, and no physical key.
 fn at(h: &Host, front: isize) -> Pressed {
-    Pressed { front, seq: h.backend.let_through(), phys: None, queued: None }
+    Pressed { front, seq: h.backend.let_through(), taps_seq: h.backend.taps_through(), phys: None, queued: None }
 }
 
 /// The pump's delivery of a key-down of `spec` the hook took for `owner` in window `front`.
@@ -436,6 +453,45 @@ fn a_disabled_module_takes_its_scope_and_flag_with_it() {
     assert_eq!(owner_entry(&h, 1), None);
 }
 
+/// A capture made with `menu = "taken"` keeps its key while its module's menu flag counts for the
+/// window in front, where the module's other captures there go through to the program — the
+/// overlay runtime's swallowed keys during a hand-over that lets its end keys through — and so
+/// while another module's flag counts; out of scope it takes nothing, and made again without the
+/// option it is let through like the rest. The key is delivered to its callback as any key taken.
+#[test]
+fn a_capture_taken_in_a_menu_keeps_its_key_while_the_flag_lets_the_others_through() {
+    let h = host();
+    let a = vm(&h, 1);
+    let b = vm(&h, 2);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.scope(true)
+        host.keys.capture("Return", function() heard[#heard + 1] = "return" end)
+        host.keys.capture("Tab", function() heard[#heard + 1] = "tab" end, { menu = "taken" })
+        host.keys.capture("Shift+Tab", function() heard[#heard + 1] = "shift tab" end, { menu = "through" })
+        host.keys.menuOpen(true)"#,
+    );
+    assert_eq!(press(&h, "Return", W1), Some(Capture::Pass { why: PassWhy::MenuFlag, owner: Some(1) }));
+    assert_eq!(press(&h, "Shift+Tab", W1), Some(Capture::Pass { why: PassWhy::MenuFlag, owner: Some(1) }), "through");
+    assert_eq!(press(&h, "Tab", W1), Some(Capture::Take { owner: 1 }), "taken all the same");
+    assert_eq!(press(&h, "Tab", W2), Some(Capture::Pass { why: PassWhy::OutOfScope, owner: None }));
+    assert_eq!(deliver(&h, "Tab", 1, W1), RAN);
+    assert_eq!(heard(&a), "tab");
+    let (set, _) = h.backend.keys();
+    assert!(set.iter().any(|c| c.vk == 0x09 && c.mask == 0 && c.menu_taken), "{set:?}");
+    // Another module's flag in the same window: A's Tab is still taken.
+    run(&a, "host.keys.menuOpen(false)");
+    run(&b, r#"host.keys.capture("Space", function() end); host.keys.menuOpen(true)"#);
+    assert_eq!(press(&h, "Tab", W1), Some(Capture::Take { owner: 1 }), "B's flag");
+    assert_eq!(press(&h, "Return", W1), Some(Capture::Pass { why: PassWhy::MenuFlag, owner: Some(1) }));
+    // Made again without the option, it goes through like the others.
+    run(&a, r#"host.keys.capture("Tab", function() heard[#heard + 1] = "tab again" end)"#);
+    assert_eq!(press(&h, "Tab", W1), Some(Capture::Pass { why: PassWhy::MenuFlag, owner: Some(1) }));
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
 // ── Keys that wait in a busy module's mailbox ────────────────────────────────────────────────
 
 /// While A waits, its keys wait in its mailbox, in the order they came — each to the capture it was
@@ -568,10 +624,10 @@ fn a_busy_module_s_hotkey_goes_to_its_new_registration_and_never_to_another_modu
     let register = |id: i32, lua: &Lua, owner: usize, word: &str| {
         let f: Function = lua.load(format!("return function() heard[#heard + 1] = '{word}' end")).eval().unwrap();
         let cb = lua.create_registry_value(f).unwrap();
-        let reg = crate::HotkeyReg { module_idx: owner, lua: lua.clone(), cb, spec: "Alt+V".into(), binding, live: true, foreground: false };
+        let reg = crate::HotkeyReg { module_idx: owner, lua: lua.clone(), cb, spec: "Alt+V".into(), binding, live: true, foreground: false, taps: Default::default() };
         h.hotkeys.borrow_mut().insert(id, reg);
     };
-    let press = |id: i32| Event::Hotkey { id, owner: 1, front: Some(W1), seq: 0, binding, spec: "Alt+V".into() };
+    let press = |id: i32| Event::Hotkey { id, owner: 1, front: Some(W1), seq: 0, binding, spec: "Alt+V".into(), press: Press::at_once(1) };
     register(5, &a, 1, "old");
     assert_eq!(event(&h, &a, 1, r#"wait("w")"#), Delivered::Parked);
     assert_eq!(mailbox::deliver(&*h, 1, &a, press(5)), Delivered::Queued);
@@ -763,10 +819,10 @@ fn a_hotkey_its_busy_module_released_goes_to_the_program_in_front() {
     let register = |id: i32, binding: Option<(u32, u8)>| {
         let f: Function = a.load("return function() heard[#heard + 1] = 'hotkey' end").eval().unwrap();
         let cb = a.create_registry_value(f).unwrap();
-        let reg = crate::HotkeyReg { module_idx: 1, lua: a.clone(), cb, spec: "Alt+V".into(), binding, live: true, foreground: false };
+        let reg = crate::HotkeyReg { module_idx: 1, lua: a.clone(), cb, spec: "Alt+V".into(), binding, live: true, foreground: false, taps: Default::default() };
         h.hotkeys.borrow_mut().insert(id, reg);
     };
-    let press = |id: i32, binding| Event::Hotkey { id, owner: 1, front: Some(W1), seq: h.backend.let_through(), binding, spec: "Alt+V".into() };
+    let press = |id: i32, binding| Event::Hotkey { id, owner: 1, front: Some(W1), seq: h.backend.let_through(), binding, spec: "Alt+V".into(), press: Press::at_once(1) };
     // Waits, has hotkey `id` pressed, unregisters it, and runs it with `front` in front.
     let round = |id: i32, binding: Option<(u32, u8)>, front: isize| {
         register(id, binding);
@@ -863,7 +919,7 @@ fn a_key_typed_after_it_reached_the_program_first_and_it_is_not_passed_on() {
     mailbox::run_queued(&*h);
     assert_eq!(h.backend.take_passed(), vec![(0x09, 0, vec![KEY_DOWN, KEY_UP])], "Tab only: Down came before it");
     // The same, decided directly: a press whose count is behind the backend's.
-    let before = Pressed { front: W1, seq: h.backend.let_through().wrapping_sub(1), phys: None, queued: None };
+    let before = Pressed { front: W1, seq: h.backend.let_through().wrapping_sub(1), ..at(&h, W1) };
     assert_eq!(captures::pass_on(&*h, 0x2E, 0, before), PassedOn::NotSent(NotPassed::Overtaken));
 
     // Down held: the press and its first repeat wait; the capture goes, and the repeats after it
@@ -884,10 +940,10 @@ fn a_key_typed_after_it_reached_the_program_first_and_it_is_not_passed_on() {
     let round = |id: i32, typed: bool| {
         let f: Function = a.load("return function() heard[#heard + 1] = 'hotkey' end").eval().unwrap();
         let cb = a.create_registry_value(f).unwrap();
-        let reg = crate::HotkeyReg { module_idx: 1, lua: a.clone(), cb, spec: "Alt+V".into(), binding: alt_v, live: true, foreground: false };
+        let reg = crate::HotkeyReg { module_idx: 1, lua: a.clone(), cb, spec: "Alt+V".into(), binding: alt_v, live: true, foreground: false, taps: Default::default() };
         h.hotkeys.borrow_mut().insert(id, reg);
         assert_eq!(event(&h, &a, 1, r#"wait("w")"#), Delivered::Parked);
-        let press = Event::Hotkey { id, owner: 1, front: Some(W1), seq: h.backend.let_through(), binding: alt_v, spec: "Alt+V".into() };
+        let press = Event::Hotkey { id, owner: 1, front: Some(W1), seq: h.backend.let_through(), binding: alt_v, spec: "Alt+V".into(), press: Press::at_once(1) };
         assert_eq!(mailbox::deliver(&*h, 1, &a, press), Delivered::Queued);
         if typed {
             h.backend.type_through();
@@ -925,7 +981,7 @@ fn a_key_is_not_passed_on_to_a_screen_reader_or_a_hotkey_and_goes_on_its_own_key
     // B's hotkey holds Ctrl+V at the system: A's Ctrl+V is not sent, whatever else allows it.
     let f: Function = b.load("return function() end").eval().unwrap();
     let cb = b.create_registry_value(f).unwrap();
-    let reg = crate::HotkeyReg { module_idx: 2, lua: b.clone(), cb, spec: "Ctrl+V".into(), binding: Some((ctrl_v, ctrl)), live: true, foreground: false };
+    let reg = crate::HotkeyReg { module_idx: 2, lua: b.clone(), cb, spec: "Ctrl+V".into(), binding: Some((ctrl_v, ctrl)), live: true, foreground: false, taps: Default::default() };
     h.hotkeys.borrow_mut().insert(9, reg);
     assert_eq!(captures::pass_on(&*h, ctrl_v, ctrl, at(&h, W1)), PassedOn::NotSent(NotPassed::HotkeyHolds));
     h.enabled.borrow_mut()[2] = false;
@@ -1052,10 +1108,10 @@ fn a_key_a_busy_module_let_go_of_goes_to_the_next_module_in_its_window_first() {
     let alt_v = backend::parse_key_spec("Alt+V").ok();
     let f: Function = a.load("return function() heard[#heard + 1] = 'A hotkey' end").eval().unwrap();
     let cb = a.create_registry_value(f).unwrap();
-    let reg = crate::HotkeyReg { module_idx: 1, lua: a.clone(), cb, spec: "Alt+V".into(), binding: alt_v, live: true, foreground: false };
+    let reg = crate::HotkeyReg { module_idx: 1, lua: a.clone(), cb, spec: "Alt+V".into(), binding: alt_v, live: true, foreground: false, taps: Default::default() };
     h.hotkeys.borrow_mut().insert(5, reg);
     assert_eq!(event(&h, &a, 1, r#"wait("w")"#), Delivered::Parked);
-    let hotkey = Event::Hotkey { id: 5, owner: 1, front: Some(W1), seq: h.backend.let_through(), binding: alt_v, spec: "Alt+V".into() };
+    let hotkey = Event::Hotkey { id: 5, owner: 1, front: Some(W1), seq: h.backend.let_through(), binding: alt_v, spec: "Alt+V".into(), press: Press::at_once(1) };
     assert_eq!(mailbox::deliver(&*h, 1, &a, hotkey), Delivered::Queued);
     h.hotkeys.borrow_mut().remove(&5);
     assert!(task::test_release(&*h, "w", Value::Nil));
@@ -1117,4 +1173,1069 @@ fn a_waiting_modules_menu_flag_holds_its_window_until_a_stop_lifts_it() {
     h.refresh_captured();
     assert_eq!(press(&h, "Tab", W1), Some(Capture::Pass { why: PassWhy::OutOfScope, owner: None }), "the flag went with the stop");
     assert_eq!(heard(&b), "B tab");
+}
+
+/// Without the keyboard hook — a Mac that has not granted Accessibility, a hook the system would
+/// not install — `host.keys.capture` answers `nil, err` and records nothing: no capture is handed
+/// to the backend, and none is left for a token the module never got (D30 of the typed-errors
+/// plan). Once the hook is in, the next capture is taken as ever.
+#[test]
+fn a_capture_without_the_hook_answers_nil_and_records_nothing() {
+    use crate::errors::{keys, HostError};
+    let h = host();
+    let a = vm(&h, 1);
+    let refused = HostError::with(&keys::HOOK_REFUSED, "SetWindowsHookExW(WH_KEYBOARD_LL) failed (error 5)".into());
+    h.backend.refuse_hook(Some(refused));
+    run(&a, r#"token, err = host.keys.capture("Space", function() end)"#);
+    assert!(yes(&a, "return token == nil and err.code == 'failed' and tostring(err) == 'SetWindowsHookExW(WH_KEYBOARD_LL) failed (error 5)'"));
+    assert!(h.backend.keys().0.is_empty(), "nothing handed to the backend");
+    assert!(press(&h, "Space", 0).is_none(), "the key is not taken");
+    h.backend.refuse_hook(None);
+    run(&a, r#"token, err = host.keys.capture("Space", function() end)"#);
+    assert!(yes(&a, "return type(token) == 'number' and err == nil"));
+    assert_eq!(h.backend.keys().0.len(), 1, "the capture is handed over once the hook is in");
+}
+
+// ── Quick repeats of a key: `press.count`, and `taps = "final"` (taps.rs) ───────────────────────
+
+/// A key-down of `spec` the hook took for module 1 in W1, queued `ms` after `t0` — the moment the
+/// count times it by — a repeat or not, as the pump delivers it.
+fn tap(h: &Host, spec: &str, repeat: bool, t0: Instant, ms: u64) -> Arrived {
+    let (vk, mask) = backend::parse_key_spec(spec).unwrap();
+    let pressed = Pressed { queued: Some(t0 + Duration::from_millis(ms)), ..at(h, W1) };
+    captures::arrive(h, vk, mask, 1, repeat, pressed)
+}
+
+/// Registers hotkey `id` on `spec` for module 1, in its VM `lua`, with `taps`: its callback the
+/// Luau function `cb` evaluates to. Held at the system, as a granted registration is.
+fn hotkey(h: &Host, lua: &Lua, id: i32, spec: &str, taps: Taps, cb: &str) {
+    let f: Function = lua.load(cb).eval().unwrap();
+    let cb = lua.create_registry_value(f).unwrap();
+    let binding = backend::parse_key_spec(spec).ok();
+    let reg = crate::HotkeyReg { module_idx: 1, lua: lua.clone(), cb, spec: spec.into(), binding, live: true, foreground: false, taps };
+    h.hotkeys.borrow_mut().insert(id, reg);
+}
+
+/// A press of hotkey `id`, made `ms` after `t0`, `own` of the key-downs let through by then its
+/// own (a Mac's tap counts a hotkey's key-down): as the pump hands it over (`on_hotkey`).
+fn hotkey_press(h: &Host, id: i32, t0: Instant, ms: u64, own: u32) -> Option<taps::Handed> {
+    let press = backend::HotkeyPress { seq: h.backend.let_through(), taps_seq: h.backend.taps_through(), own, at: t0 + Duration::from_millis(ms) };
+    crate::hotkey_arrive_in(h, &h.hotkeys, id, press)
+}
+
+/// The tick, the pump having taken the presses queued until `ms` after `t0` (`input_taken_at`): a
+/// sequence a `"final"` binding waits for is handed on once due by then.
+fn tick(h: &Host, t0: Instant, ms: u64) {
+    h.backend.set_input_taken(t0 + Duration::from_millis(ms));
+    taps::tick(h);
+}
+
+const KEPT: Arrived = Arrived::Kept;
+
+/// Every press carries its count to its callback at once — 1, 2, 3 for quick presses of one key: a
+/// captured key's `press` after its `mods`, a hotkey's as its only argument — and the count starts
+/// again for a press that comes the interval or more after the one before it. The interval is the
+/// system's double-click time, read at every press, so a setting the user changes holds at the
+/// next; or the binding's own `within`. A callback that takes no `press` runs as it always did.
+#[test]
+fn every_press_carries_its_count_and_the_interval_starts_it_again() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Tab", function(mods, press) heard[#heard + 1] = "tab " .. press.count end)
+        host.keys.capture("Space", function() heard[#heard + 1] = "space" end)
+        host.keys.capture("End", function(_, press) heard[#heard + 1] = "end " .. press.count end, { within = 1000 })"#,
+    );
+    let t0 = Instant::now();
+    for ms in [0, 200, 400] {
+        assert_eq!(tap(&h, "Tab", false, t0, ms), RAN);
+    }
+    // 499 ms after the press before it counts on, from that press and not the first; 500 ms is the
+    // interval itself, past it.
+    assert_eq!(tap(&h, "Tab", false, t0, 899), RAN);
+    assert_eq!(tap(&h, "Tab", false, t0, 1399), RAN);
+    assert_eq!(heard(&a), "tab 1 | tab 2 | tab 3 | tab 4 | tab 1");
+    // The user sets 300 ms: read at the next press.
+    h.backend.set_double_click(Duration::from_millis(300));
+    run(&a, "heard = {}");
+    for ms in [2000, 2250, 2600, 2850] {
+        tap(&h, "Tab", false, t0, ms);
+    }
+    assert_eq!(heard(&a), "tab 1 | tab 2 | tab 1 | tab 2");
+    // A binding's own interval, whatever the system's.
+    run(&a, "heard = {}");
+    for ms in [4000, 4900, 5850, 6900] {
+        tap(&h, "End", false, t0, ms);
+    }
+    assert_eq!(heard(&a), "end 1 | end 2 | end 3 | end 1");
+    // An old callback, with no `press`, is unaffected.
+    run(&a, "heard = {}");
+    assert_eq!(tap(&h, "Space", false, t0, 8000), RAN);
+    assert_eq!(heard(&a), "space");
+
+    // A hotkey's callback gets its press as its one argument.
+    hotkey(&h, &a, 7, "Alt+V", Taps::default(), "return function(press) heard[#heard + 1] = 'alt v ' .. press.count end");
+    run(&a, "heard = {}");
+    for ms in [9000, 9100, 9200] {
+        assert_eq!(hotkey_press(&h, 7, t0, ms, 0), Some(taps::Handed::Delivered(Delivered::Ran)));
+    }
+    assert_eq!(heard(&a), "alt v 1 | alt v 2 | alt v 3");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// The count starts again at a press of another key, captured or a hotkey; of the same key with
+/// other modifiers, another combination; and after a key-down that reached the program in between —
+/// typed past every capture, let through, sent. A hotkey's own key-down in that count, which a Mac's
+/// tap counts before Carbon hands the press over, is no other key; one more is. A registration made
+/// again on the same combination — an overlay at every focus move — counts on, the key being the
+/// combination and not the registration.
+#[test]
+fn the_count_starts_again_at_another_key_other_modifiers_or_a_key_let_through() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        local function note(word) return function(_, press) heard[#heard + 1] = word .. " " .. press.count end end
+        host.keys.capture("Tab", note("tab"))
+        host.keys.capture("Shift+Tab", note("shift tab"))
+        host.keys.capture("Space", note("space"))"#,
+    );
+    hotkey(&h, &a, 7, "Alt+V", Taps::default(), "return function(press) heard[#heard + 1] = 'alt v ' .. press.count end");
+    let t0 = Instant::now();
+    tap(&h, "Tab", false, t0, 0);
+    tap(&h, "Tab", false, t0, 100);
+    tap(&h, "Space", false, t0, 200);
+    tap(&h, "Tab", false, t0, 300);
+    assert_eq!(heard(&a), "tab 1 | tab 2 | space 1 | tab 1", "another captured key");
+    run(&a, "heard = {}");
+    tap(&h, "Tab", false, t0, 400);
+    hotkey_press(&h, 7, t0, 450, 0);
+    tap(&h, "Tab", false, t0, 500);
+    assert_eq!(heard(&a), "tab 2 | alt v 1 | tab 1", "a hotkey is another key");
+    run(&a, "heard = {}");
+    tap(&h, "Shift+Tab", false, t0, 600);
+    tap(&h, "Tab", false, t0, 700);
+    assert_eq!(heard(&a), "shift tab 1 | tab 1", "other modifiers");
+    run(&a, "heard = {}");
+    tap(&h, "Tab", false, t0, 800);
+    h.backend.type_through();
+    tap(&h, "Tab", false, t0, 900);
+    assert_eq!(heard(&a), "tab 2 | tab 1", "a key-down reached the program between");
+
+    // Windows: a hotkey's key-down is in no count; a key typed between starts it again.
+    run(&a, "heard = {}");
+    hotkey_press(&h, 7, t0, 2000, 0);
+    hotkey_press(&h, 7, t0, 2100, 0);
+    h.backend.type_through();
+    hotkey_press(&h, 7, t0, 2200, 0);
+    assert_eq!(heard(&a), "alt v 1 | alt v 2 | alt v 1");
+    // A Mac: the tap counts each press's own key-down before Carbon hands the press over.
+    run(&a, "heard = {}");
+    for ms in [3000, 3100, 3200] {
+        h.backend.type_through();
+        hotkey_press(&h, 7, t0, ms, 1);
+    }
+    h.backend.type_through(); // a letter typed
+    h.backend.type_through(); // and the press's own key-down
+    hotkey_press(&h, 7, t0, 3300, 1);
+    assert_eq!(heard(&a), "alt v 1 | alt v 2 | alt v 3 | alt v 1");
+    // Made again under another id between two presses: one combination, one count.
+    run(&a, "heard = {}");
+    hotkey_press(&h, 7, t0, 4000, 0);
+    h.hotkeys.borrow_mut().remove(&7);
+    hotkey(&h, &a, 8, "Alt+V", Taps::default(), "return function(press) heard[#heard + 1] = 'again ' .. press.count end");
+    hotkey_press(&h, 8, t0, 4100, 0);
+    assert_eq!(heard(&a), "alt v 1 | again 2");
+    // A press for an id nobody holds any more is still a key going down.
+    tap(&h, "Tab", false, t0, 4200);
+    hotkey_press(&h, 7, t0, 4250, 0);
+    tap(&h, "Tab", false, t0, 4300);
+    assert_eq!(heard(&a), "alt v 1 | again 2 | tab 1 | tab 1");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// A key this application sent itself — `host.input.send`, from a module's callback — ends no count
+/// (decided by the maintainer on 2026-10-23): the hook and the tap know it by its mark and leave it
+/// out of the count that does. So a callback that sends a key at every press counts on, a captured
+/// key's on the keypad — the request's own example, Numpad1 — as well as a hotkey's, and a key
+/// another module sends between two presses of a `"final"` binding is no end of its sequence
+/// either; a key typed between still ends the count. Sent, it reached the program all the same: a
+/// key its busy module let go of meanwhile is not passed on after it.
+#[test]
+fn a_key_this_application_sent_ends_no_count() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    h.backend.set_sends(true);
+    // `host.input.send`, as the backend sends it: here it reaches the program, as the hook lets a
+    // sent key go on.
+    let hh = h.clone();
+    let send = a.create_function(move |_, spec: String| Ok(hh.backend.key_send(&spec).answer.is_ok())).unwrap();
+    a.globals().set("send", send).unwrap();
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Numpad1", function(_, press) heard[#heard + 1] = "numpad1 " .. press.count; send("Down") end)
+        host.keys.capture("Numpad2", function(_, press) heard[#heard + 1] = "numpad2 " .. press.count end, { taps = "final" })"#,
+    );
+    hotkey(&h, &a, 7, "Ctrl+NumpadAdd", Taps::default(), "return function(press) heard[#heard + 1] = 'add ' .. press.count; send('Ctrl+S') end");
+    let t0 = Instant::now();
+    for ms in [0, 100, 200] {
+        assert_eq!(tap(&h, "Numpad1", false, t0, ms), RAN);
+    }
+    assert_eq!(heard(&a), "numpad1 1 | numpad1 2 | numpad1 3");
+    assert_eq!((h.backend.let_through(), h.backend.taps_through()), (3, 0), "each key sent reached the program");
+    // A key typed between still ends it.
+    run(&a, "heard = {}");
+    tap(&h, "Numpad1", false, t0, 300);
+    h.backend.type_through();
+    tap(&h, "Numpad1", false, t0, 400);
+    assert_eq!(heard(&a), "numpad1 4 | numpad1 1");
+    // A hotkey whose callback sends a key at every press.
+    run(&a, "heard = {}");
+    for ms in [1000, 1100, 1200] {
+        assert_eq!(hotkey_press(&h, 7, t0, ms, 0), Some(taps::Handed::Delivered(Delivered::Ran)));
+    }
+    assert_eq!(heard(&a), "add 1 | add 2 | add 3");
+    // A `"final"` binding: keys another module sent between its presses leave its sequence whole.
+    run(&a, "heard = {}");
+    assert_eq!(tap(&h, "Numpad2", false, t0, 2000), KEPT);
+    h.backend.send_through();
+    assert_eq!(tap(&h, "Numpad2", false, t0, 2100), KEPT);
+    h.backend.send_through();
+    h.backend.send_through();
+    assert_eq!(tap(&h, "Numpad2", false, t0, 2200), KEPT);
+    tick(&h, t0, 2700);
+    assert_eq!(heard(&a), "numpad2 3");
+
+    // Sent, it reached the program: a key its busy module let go of meanwhile is not passed on
+    // after it, as for a key typed.
+    run(&a, r#"heard = {}; tokens = { host.keys.capture("Delete", function() heard[#heard + 1] = "delete" end) }"#);
+    assert_eq!(event(&h, &a, 1, r#"wait("w"); for _, t in ipairs(tokens) do host.keys.release(t) end"#), Delivered::Parked);
+    assert_eq!(arrive_for_1(&h, "Delete", false, W1), Arrived::Delivered(Delivered::Queued));
+    h.backend.send_through();
+    assert!(task::test_release(&*h, "w", Value::Nil));
+    mailbox::run_queued(&*h);
+    assert!(h.backend.take_passed().is_empty(), "overtaken by the key sent");
+    let before = Pressed { seq: h.backend.let_through().wrapping_sub(1), ..at(&h, W1) };
+    assert_eq!(captures::pass_on(&*h, 0x2E, 0, before), PassedOn::NotSent(NotPassed::Overtaken));
+    assert_eq!(heard(&a), "");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// A held key's auto-repeat never counts and never starts the count again: each repeat carries the
+/// count of the press it repeats, and the next press counts on from that press. For a `"final"`
+/// capture a repeat is no press at all: nothing runs for it, and its sequence is heard once.
+#[test]
+fn a_held_key_s_auto_repeat_never_counts() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Down", function(_, press) heard[#heard + 1] = "down " .. press.count end)
+        host.keys.capture("Up", function(_, press) heard[#heard + 1] = "up " .. press.count end, { taps = "final" })"#,
+    );
+    let t0 = Instant::now();
+    tap(&h, "Down", false, t0, 0);
+    tap(&h, "Down", true, t0, 30);
+    tap(&h, "Down", true, t0, 60);
+    tap(&h, "Down", false, t0, 300);
+    tap(&h, "Down", true, t0, 330);
+    tap(&h, "Down", false, t0, 600);
+    assert_eq!(heard(&a), "down 1 | down 1 | down 1 | down 2 | down 2 | down 3");
+    run(&a, "heard = {}");
+    assert_eq!(tap(&h, "Up", false, t0, 2000), KEPT);
+    assert_eq!(tap(&h, "Up", true, t0, 2030), Arrived::Skipped);
+    assert_eq!(tap(&h, "Up", true, t0, 2060), Arrived::Skipped);
+    assert_eq!(tap(&h, "Up", false, t0, 2300), KEPT);
+    tick(&h, t0, 2799);
+    assert_eq!(heard(&a), "", "due 500 ms after the last press, not a repeat");
+    tick(&h, t0, 2800);
+    assert_eq!(heard(&a), "up 2");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// `taps = "final"`: the callback runs once the sequence is over, with its count — one interval
+/// after its last press, by the tick, never earlier; or at once when a press of another key starts
+/// a count of its own, before that press runs. Its own `within` sets the interval. A hotkey's runs
+/// the same way. A binding without it in the same module runs at every press.
+#[test]
+fn a_final_binding_hears_its_sequence_once_with_its_count() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Return", function(_, press) heard[#heard + 1] = "return " .. press.count end, { taps = "final" })
+        host.keys.capture("End", function(_, press) heard[#heard + 1] = "end " .. press.count end, { taps = "final", within = 200 })
+        host.keys.capture("Tab", function(_, press) heard[#heard + 1] = "tab " .. press.count end, { taps = "every" })"#,
+    );
+    let t0 = Instant::now();
+    for ms in [0, 200, 400] {
+        assert_eq!(tap(&h, "Return", false, t0, ms), KEPT);
+    }
+    assert_eq!(h.taps.waiting_due(), Some(t0 + Duration::from_millis(900)), "one interval after the last press");
+    tick(&h, t0, 899);
+    assert_eq!(heard(&a), "");
+    let epoch = h.epoch.get();
+    tick(&h, t0, 900);
+    assert_eq!(heard(&a), "return 3", "once, with its count");
+    assert_eq!(h.epoch.get(), epoch + 1, "the epoch turned for it, as a press's dispatch turns it");
+    tick(&h, t0, 2000);
+    assert_eq!(heard(&a), "return 3", "and only once");
+    assert_eq!(h.taps.waiting_due(), None);
+
+    // Another key ends it at once, and runs after it.
+    run(&a, "heard = {}");
+    tap(&h, "Return", false, t0, 3000);
+    tap(&h, "Return", false, t0, 3200);
+    assert_eq!(tap(&h, "Tab", false, t0, 3300), RAN);
+    assert_eq!(heard(&a), "return 2 | tab 1");
+    // A count that starts again for its own key ends it too: the next sequence is the next.
+    run(&a, "heard = {}");
+    tap(&h, "Return", false, t0, 4000);
+    tap(&h, "Return", false, t0, 4600);
+    assert_eq!(heard(&a), "return 1", "the second press came past the interval");
+    tick(&h, t0, 5100);
+    assert_eq!(heard(&a), "return 1 | return 1");
+    // Its own interval.
+    run(&a, "heard = {}");
+    tap(&h, "End", false, t0, 6000);
+    tap(&h, "End", false, t0, 6150);
+    assert_eq!(h.taps.waiting_due(), Some(t0 + Duration::from_millis(6350)));
+    tick(&h, t0, 6350);
+    assert_eq!(heard(&a), "end 2");
+
+    // A hotkey with taps = "final".
+    let fin = Taps { mode: taps::Mode::Final, within: None };
+    hotkey(&h, &a, 9, "Alt+M", fin, "return function(press) heard[#heard + 1] = 'alt m ' .. press.count end");
+    run(&a, "heard = {}");
+    for ms in [7000, 7300, 7600, 7900] {
+        assert_eq!(hotkey_press(&h, 9, t0, ms, 0), Some(taps::Handed::Kept));
+    }
+    tick(&h, t0, 8399);
+    assert_eq!(heard(&a), "");
+    tick(&h, t0, 8400);
+    assert_eq!(heard(&a), "alt m 4");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// While its module is busy — a handler waits — a press waits in the mailbox with the count it had
+/// when it arrived, and runs with it once the module is free: what counts is when it was pressed. A
+/// `"final"` sequence that ends meanwhile waits there too, with its count, in its turn.
+#[test]
+fn a_press_that_waits_behind_a_busy_module_keeps_its_count() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Tab", function(_, press) heard[#heard + 1] = "tab " .. press.count end)
+        host.keys.capture("Return", function(_, press) heard[#heard + 1] = "return " .. press.count end, { taps = "final" })"#,
+    );
+    hotkey(&h, &a, 7, "Alt+V", Taps::default(), "return function(press) heard[#heard + 1] = 'alt v ' .. press.count end");
+    assert_eq!(event(&h, &a, 1, r#"heard[#heard + 1] = "waits"; wait("w")"#), Delivered::Parked);
+    let queued = Arrived::Delivered(Delivered::Queued);
+    let t0 = Instant::now();
+    for ms in [0, 100, 200] {
+        assert_eq!(tap(&h, "Tab", false, t0, ms), queued);
+    }
+    assert_eq!(tap(&h, "Return", false, t0, 300), KEPT);
+    assert_eq!(tap(&h, "Return", false, t0, 400), KEPT);
+    tick(&h, t0, 900);
+    assert_eq!(h.mail.len(1), 4, "the sequence's end waits in the mailbox too");
+    assert_eq!(hotkey_press(&h, 7, t0, 1000, 0), Some(taps::Handed::Delivered(Delivered::Queued)));
+    assert_eq!(hotkey_press(&h, 7, t0, 1100, 0), Some(taps::Handed::Delivered(Delivered::Queued)));
+    assert_eq!(heard(&a), "waits");
+    assert!(task::test_release(&*h, "w", Value::Nil));
+    mailbox::run_queued(&*h);
+    assert_eq!(heard(&a), "waits | tab 1 | tab 2 | tab 3 | return 2 | alt v 1 | alt v 2");
+    assert!(h.mail.is_empty());
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// A `"final"` sequence stands for all of its presses: one whose capture or hotkey the module let go
+/// of before it was heard is dropped and said, and never passed on to the program as one key, as a
+/// single press would be. A disabled module's is dropped without a word.
+#[test]
+fn a_final_sequence_whose_registration_went_is_dropped_not_passed_on() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    h.backend.set_sends(true);
+    run(
+        &a,
+        r#"heard = {}
+        ret = host.keys.capture("Return", function(_, press) heard[#heard + 1] = "return " .. press.count end, { taps = "final" })"#,
+    );
+    let t0 = Instant::now();
+    tap(&h, "Return", false, t0, 0);
+    tap(&h, "Return", false, t0, 100);
+    run(&a, "host.keys.release(ret)");
+    tick(&h, t0, 600);
+    assert_eq!(heard(&a), "");
+    assert_eq!(h.backend.take_passed(), vec![], "not passed on");
+    // Released while its busy module waited, the sequence waiting in the mailbox: the same.
+    run(&a, r#"ret = host.keys.capture("Return", function(_, press) heard[#heard + 1] = "return " .. press.count end, { taps = "final" })"#);
+    assert_eq!(event(&h, &a, 1, r#"wait("w"); host.keys.release(ret)"#), Delivered::Parked);
+    tap(&h, "Return", false, t0, 1000);
+    tap(&h, "Return", false, t0, 1100);
+    tick(&h, t0, 1600);
+    assert_eq!(h.mail.len(1), 1);
+    assert!(task::test_release(&*h, "w", Value::Nil));
+    mailbox::run_queued(&*h);
+    assert_eq!(heard(&a), "");
+    assert_eq!(h.backend.take_passed(), vec![]);
+    // A hotkey's, the same.
+    let fin = Taps { mode: taps::Mode::Final, within: None };
+    hotkey(&h, &a, 9, "Alt+M", fin, "return function(press) heard[#heard + 1] = 'alt m ' .. press.count end");
+    hotkey_press(&h, 9, t0, 2000, 0);
+    h.hotkeys.borrow_mut().remove(&9);
+    tick(&h, t0, 2500);
+    assert_eq!(heard(&a), "");
+    assert_eq!(h.backend.take_passed(), vec![]);
+    // A module disabled meanwhile hears nothing.
+    run(&a, r#"host.keys.capture("End", function() heard[#heard + 1] = "end" end, { taps = "final" })"#);
+    tap(&h, "End", false, t0, 3000);
+    h.enabled.borrow_mut()[1] = false;
+    tick(&h, t0, 3500);
+    assert_eq!(heard(&a), "");
+    // A hotkey's whose busy module released it while the sequence waited in its mailbox: not sent
+    // to the program as one Alt+M, as a single press of it would be.
+    h.enabled.borrow_mut()[1] = true;
+    hotkey(&h, &a, 10, "Alt+M", fin, "return function(press) heard[#heard + 1] = 'alt m ' .. press.count end");
+    assert_eq!(event(&h, &a, 1, r#"wait("w2")"#), Delivered::Parked);
+    hotkey_press(&h, 10, t0, 4000, 0);
+    hotkey_press(&h, 10, t0, 4100, 0);
+    tick(&h, t0, 4600);
+    assert_eq!(h.mail.len(1), 1);
+    h.hotkeys.borrow_mut().remove(&10);
+    assert!(task::test_release(&*h, "w2", Value::Nil));
+    mailbox::run_queued(&*h);
+    assert_eq!(heard(&a), "");
+    assert_eq!(h.backend.take_passed(), vec![], "not passed on");
+    assert_eq!(
+        captures::final_dropped_line("m1", "Return", 2, Gone::Released),
+        "[m1] Return, pressed 2 time(s) in a row, was not run: its registration was released before the sequence \
+         was handed over. Said at most once every 10 s per module"
+    );
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// A `"final"` sequence is over by what the pump has taken: a press made before its deadline that
+/// still waited in the backend's queue when the pump took it — the loop then busy with other
+/// callbacks past the deadline — goes on with the sequence at the next pump, and the binding hears
+/// 2, once. And a sequence once heard has ended its count: a press counted after it, though stamped
+/// inside its interval by a clock a few milliseconds off, begins another — 1 and 1, never 1 and
+/// then 2 for one sequence.
+#[test]
+fn a_final_sequence_is_heard_once_with_a_press_that_was_still_queued() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Return", function(_, press) heard[#heard + 1] = "return " .. press.count end, { taps = "final" })"#,
+    );
+    let t0 = Instant::now();
+    assert_eq!(tap(&h, "Return", false, t0, 0), KEPT);
+    // The pump took the queues at 470, the second press was queued at 480, and the tick ran at 510,
+    // past the deadline: not over by what the pump had.
+    tick(&h, t0, 470);
+    assert_eq!(heard(&a), "");
+    assert_eq!(tap(&h, "Return", false, t0, 480), KEPT);
+    tick(&h, t0, 520);
+    tick(&h, t0, 979);
+    assert_eq!(heard(&a), "");
+    tick(&h, t0, 980);
+    assert_eq!(heard(&a), "return 2", "once, with both presses");
+
+    // Heard, and then a press stamped inside its interval: another sequence.
+    run(&a, "heard = {}");
+    tap(&h, "Return", false, t0, 2000);
+    tick(&h, t0, 2510);
+    assert_eq!(heard(&a), "return 1");
+    assert_eq!(tap(&h, "Return", false, t0, 2480), KEPT);
+    tick(&h, t0, 2980);
+    assert_eq!(heard(&a), "return 1 | return 1", "never 1 and then 2");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// A key that ends a `"final"` sequence goes to the capture its module holds once that sequence has
+/// run: the sequence is handed on at the key's arrival and runs at once, and its callback may give
+/// the key back and capture it again — an overlay's focus move does so with its keys — and the key
+/// goes to the new capture, as it would have without the sequence.
+#[test]
+fn a_key_that_ends_a_final_sequence_goes_to_the_capture_its_callback_made() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        local function tab(word) return function(_, press) heard[#heard + 1] = word .. " " .. press.count end end
+        tabToken = host.keys.capture("Tab", tab("old tab"))
+        host.keys.capture("Ctrl+1", function(_, press)
+            heard[#heard + 1] = "ctrl 1 " .. press.count
+            host.keys.release(tabToken)
+            tabToken = host.keys.capture("Tab", tab("new tab"))
+        end, { taps = "final" })"#,
+    );
+    let t0 = Instant::now();
+    assert_eq!(tap(&h, "Ctrl+1", false, t0, 0), KEPT);
+    assert_eq!(tap(&h, "Ctrl+1", false, t0, 150), KEPT);
+    assert_eq!(tap(&h, "Tab", false, t0, 300), RAN);
+    assert_eq!(heard(&a), "ctrl 1 2 | new tab 1");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// A capture made again without `taps = "final"` between two quick presses: the second counts on,
+/// and the sequence the earlier capture kept is handed on first, at once — to the capture the module
+/// holds now — not after the press, by the tick.
+#[test]
+fn a_press_that_goes_on_with_a_kept_sequence_for_every_press_hands_it_on_first() {
+    let h = host();
+    let a = vm(&h, 1);
+    h.backend.set_front(W1);
+    run(
+        &a,
+        r#"heard = {}
+        host.keys.capture("Return", function(_, press) heard[#heard + 1] = "final " .. press.count end, { taps = "final" })"#,
+    );
+    let t0 = Instant::now();
+    assert_eq!(tap(&h, "Return", false, t0, 0), KEPT);
+    run(&a, r#"host.keys.capture("Return", function(_, press) heard[#heard + 1] = "every " .. press.count end)"#);
+    assert_eq!(tap(&h, "Return", false, t0, 200), RAN);
+    assert_eq!(heard(&a), "every 1 | every 2");
+    assert_eq!(h.taps.waiting_due(), None);
+    tick(&h, t0, 1000);
+    assert_eq!(heard(&a), "every 1 | every 2", "nothing left for the tick");
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+/// `host.keys.capture`'s options as the binding reads them: a bad one raises — before the hook is
+/// asked for, so nothing is captured — naming the call and what was wrong. A good one is kept with
+/// the capture.
+#[test]
+fn a_capture_s_bad_option_raises_and_captures_nothing() {
+    let h = host();
+    let a = vm(&h, 1);
+    for (opts, said) in [
+        ("{ taps = 'twice' }", "host.keys.capture: taps is \"every\" or \"final\", not \"twice\""),
+        ("{ within = 50 }", "host.keys.capture: within is a number of milliseconds from 100 to 5000, not 50"),
+        ("{ within = '300' }", "within is a number of milliseconds from 100 to 5000, not a string"),
+        ("{ final = true }", "host.keys.capture: 'final' is not an option; the options are menu, taps and within"),
+        ("{ menu = 'take' }", "host.keys.capture: menu is \"through\" or \"taken\", not \"take\""),
+        ("{ menu = false }", "host.keys.capture: menu is \"through\" or \"taken\", not a boolean"),
+    ] {
+        let e = a.load(format!("host.keys.capture('Tab', function() end, {opts})")).exec().unwrap_err().to_string();
+        assert!(e.contains(said), "{opts}: {e}");
+    }
+    assert!(h.backend.keys().0.is_empty(), "nothing captured");
+    let token: i64 = a.load("return host.keys.capture('Tab', function() end, { taps = 'final', within = 250.5 })").eval().unwrap();
+    assert_eq!(h.captures.taps_of(token), Taps { mode: taps::Mode::Final, within: Some(Duration::from_millis(250)) });
+}
+
+/// A module releases its own captures only: the token of a capture another module holds raises,
+/// naming that module, and the capture stands; the module's own token releases
+/// as before. A token no capture holds now — released already, or replaced by a later capture —
+/// releases nothing and raises nothing, whoever it was given to. Until 2026-10-24 the other
+/// module's token released that module's capture.
+#[test]
+fn a_module_releases_its_own_captures_only() {
+    let h = host();
+    let a = vm(&h, 1);
+    let b = vm(&h, 2);
+    h.backend.set_front(W1);
+    run(&a, r#"heard = {}; atab = host.keys.capture("Tab", function() heard[#heard + 1] = "A tab" end)"#);
+    run(&b, r#"heard = {}; btab = host.keys.capture("Space", function() heard[#heard + 1] = "B space" end)"#);
+    let btab: i64 = b.load("return btab").eval().unwrap();
+    a.globals().set("btab", btab).unwrap();
+    let e = a.load("host.keys.release(btab)").set_name("=mod.luau").exec().unwrap_err().to_string();
+    assert!(
+        e.contains(&format!("host.keys.release: token {btab} is a capture of module 'm2'; a module releases only its own captures")),
+        "{e}"
+    );
+    assert_eq!(press(&h, "Space", W1), Some(Capture::Take { owner: 2 }), "B's capture stands");
+    run(&a, "host.keys.release(atab)");
+    assert_eq!(press(&h, "Tab", W1), None, "A's own token releases it");
+    // Stale: released already, or replaced; nobody's capture now, so nothing to refuse.
+    run(&a, "host.keys.release(atab)");
+    run(&b, r#"old = btab; btab = host.keys.capture("Space", function() heard[#heard + 1] = "B space again" end)"#);
+    let old: i64 = b.load("return old").eval().unwrap();
+    a.globals().set("old", old).unwrap();
+    run(&a, "host.keys.release(old)");
+    assert_eq!(press(&h, "Space", W1), Some(Capture::Take { owner: 2 }));
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+}
+
+// ── The test module, examples/taps ──────────────────────────────────────────────────────────────
+
+/// The namespaces the test module is given: what its manifest must declare, and all the host
+/// table it has besides `host.os` and `host.now`, so a call into another one fails here as the
+/// capability gate fails it.
+const TAPS_NAMESPACES: [&str; 9] = ["hotkey", "keys", "input", "timer", "window", "ocr", "screen", "speech", "log"];
+
+/// What `examples/taps` asks of the host and records, beside its VM: `host.window`'s trigger
+/// prelude and `host.os.pick` are the real ones, `host.keys` is the host's own captures with
+/// `describe` for `os`, `host.ocr.recognize` the real wait, and `host.hotkey.register` the real
+/// binding's rules — its options, the application's own keys and `hotkey_claim_for` for `os` —
+/// with a claim recorded as held. Everything else is recorded in Luau: `said` (a line that
+/// interrupts ends in `!`), `logged`, `sent`, `posted`, the `timers` armed and the `snaps` asked
+/// for. `clock` is `host.now()`, `modsDown` what `host.keys.modifiersDown()` answers, `front`
+/// the window `host.window.foreground()` answers, and `chain` what `host.window.focusChain()` does.
+struct TapsModule {
+    lua: Lua,
+    os: backend::KeyOs,
+    /// The id each spec the module registered was given last, by the spec its source wrote.
+    ids: Rc<RefCell<HashMap<String, i32>>>,
+}
+
+impl TapsModule {
+    fn id(&self, spec: &str) -> i32 {
+        *self.ids.borrow().get(spec).unwrap_or_else(|| panic!("{spec} was never registered"))
+    }
+    /// `windows` on Windows, `macos` on a Mac: the module's `host.os.pick`.
+    fn key<'a>(&self, windows: &'a str, macos: &'a str) -> &'a str {
+        if self.os == backend::KeyOs::Windows { windows } else { macos }
+    }
+    fn describe(&self, spec: &str) -> String {
+        backend::describe_spec_for(self.os, spec, backend::KeyStyle::Spoken).unwrap()
+    }
+    /// What it said since the last call, joined; an interrupting line ends in `!`.
+    fn said(&self) -> String {
+        let joined = "local out = {}
+            for _, s in ipairs(said) do out[#out + 1] = s.text .. (s.cut and '!' or '') end
+            said = {}
+            return table.concat(out, ' | ')";
+        self.lua.load(joined).eval().unwrap()
+    }
+    /// The Luau list `name` since the last call, joined, emptied.
+    fn take(&self, name: &str) -> String {
+        self.lua.load(format!("local t = {name}; {name} = {{}}; return table.concat(t, ' | ')")).eval().unwrap()
+    }
+}
+
+/// `examples/taps`, loaded as module 1 for `os`, its window in front W1 — see [`TapsModule`].
+fn load_taps(h: &Rc<Host>, os: backend::KeyOs) -> TapsModule {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/taps");
+    let manifest = module_manifest::ModuleManifest::parse(&std::fs::read_to_string(root.join("module.toml")).unwrap()).unwrap();
+    for ns in TAPS_NAMESPACES {
+        assert!(manifest.capabilities.require.iter().any(|r| r == ns), "module.toml does not declare {ns}");
+    }
+    assert_eq!(manifest.screen.capture.as_deref(), Some("duplication"), "the trigger's picture goes through duplication");
+    let lua = vm(h, 1);
+    let host: mlua::Table = lua.globals().get("host").unwrap();
+    let keys: mlua::Table = host.get("keys").unwrap();
+    let describe = lua.create_function(move |_, spec: String| Ok(backend::describe_spec_for(os, &spec, backend::KeyStyle::Spoken)));
+    keys.set("describe", describe.unwrap()).unwrap();
+    let ids: Rc<RefCell<HashMap<String, i32>>> = Rc::default();
+    let hotkey = lua.create_table().unwrap();
+    let (hh, by_spec, next) = (h.clone(), ids.clone(), Cell::new(100));
+    let register = lua
+        .create_function(move |lua, (spec, cb, opts): (String, Function, Option<mlua::Table>)| {
+            let (foreground, taps) = crate::hotkey_opts(opts.as_ref())?;
+            if let Some(e) = crate::own_key_refusal(os, &spec) {
+                return crate::errors_lua::with_error(lua, Value::Nil, &e);
+            }
+            let (binding, canonical) = match backend::hotkey_claim_for(os, &spec) {
+                Ok(claim) => claim,
+                Err(refusal) => return crate::hotkey_refused(lua, refusal),
+            };
+            let id = next.get();
+            next.set(id + 1);
+            let cb = lua.create_registry_value(cb)?;
+            let reg = crate::HotkeyReg { module_idx: 1, lua: lua.clone(), cb, spec: canonical, binding, live: true, foreground, taps };
+            hh.hotkeys.borrow_mut().insert(id, reg);
+            by_spec.borrow_mut().insert(spec, id);
+            Ok(mlua::MultiValue::from_vec(vec![Value::Integer(id as i64)]))
+        })
+        .unwrap();
+    hotkey.set("register", register).unwrap();
+    let hh = h.clone();
+    let unregister = lua
+        .create_function(move |_, id: i32| {
+            hh.hotkeys.borrow_mut().remove(&id);
+            Ok(())
+        })
+        .unwrap();
+    hotkey.set("unregister", unregister).unwrap();
+    host.set("hotkey", hotkey).unwrap();
+    let input = lua.create_table().unwrap();
+    let hh = h.clone();
+    let send = lua
+        .create_function(move |lua, combo: String| {
+            lua.globals().get::<mlua::Table>("sent")?.push(combo.as_str())?;
+            crate::key_answer(lua, hh.backend.key_send(&combo).answer)
+        })
+        .unwrap();
+    input.set("send", send).unwrap();
+    host.set("input", input).unwrap();
+    for ns in ["os", "window"] {
+        host.set(ns, lua.create_table().unwrap()).unwrap();
+    }
+    let os_name = if os == backend::KeyOs::Windows { "windows" } else { "macos" };
+    run(
+        &lua,
+        &format!(
+            r#"said, logged, sent, posted, timers, snaps, clock, modsDown, initialAsked, chain = {{}}, {{}}, {{}}, {{}}, {{}}, {{}}, 0, false, 0, {{}}
+            front = {{ id = {W1}, title = "Untitled - Notepad", class = "Notepad", own = false,
+              app = {{ name = "notepad", exe = "notepad.exe", pid = 7 }},
+              bounds = {{ x = 0, y = 0, w = 800, h = 600 }}, client = {{ x = 8, y = 31, w = 784, h = 561 }} }}
+            host.os.current = "{os_name}"
+            host.now = function() return clock end
+            host.speech = {{ output = function(text, opts)
+              said[#said + 1] = {{ text = text, cut = not (opts and opts.interrupt == false) }}
+            end }}
+            host.log = {{ info = function(line) logged[#logged + 1] = line end }}
+            host.timer = {{ after = function(ms, cb) timers[#timers + 1] = {{ ms = ms, cb = cb }} end }}
+            host.screen = {{ snapshot = function(opts, cb)
+              assert(type(cb) == "function", "a snapshot with a callback")
+              snaps[#snaps + 1] = {{ opts = opts, cb = cb }}
+            end }}
+            host.keys.modifiersDown = function() return modsDown end
+            host.input.post = function(id, key) posted[#posted + 1] = id .. " " .. key; return true end
+            host.window.foreground = function() return front end
+            host.window.focusChain = function() return chain end
+            host.window._requestInitial = function() initialAsked += 1 end"#
+        ),
+    );
+    crate::install_window_prelude(&lua, &host).unwrap();
+    let names: Vec<String> = host.pairs::<String, Value>().map(|p| p.unwrap().0).collect();
+    for name in &names {
+        assert!(["os", "now"].contains(&name.as_str()) || TAPS_NAMESPACES.contains(&name.as_str()), "host.{name} is not the module's");
+    }
+    let source = std::fs::read_to_string(root.join("src/main.luau")).unwrap();
+    if let Err(e) = lua.load(&source).set_name("=examples/taps/src/main.luau").exec() {
+        panic!("{e}");
+    }
+    TapsModule { lua, os, ids }
+}
+
+/// A key-down of `vk` with modifiers `mask` the hook took for module 1 in W1, queued `ms` after
+/// `t0`: [`tap`] for a key read by the hook's rule rather than by its spec.
+fn tap_vk(h: &Host, vk: u32, mask: u8, t0: Instant, ms: u64) -> Arrived {
+    let pressed = Pressed { queued: Some(t0 + Duration::from_millis(ms)), ..at(h, W1) };
+    captures::arrive(h, vk, mask, 1, false, pressed)
+}
+
+/// The keypad's Enter as the hook reads it by the captures it was handed last: `NumpadEnter`
+/// while one is captured in the window in front, `Return` otherwise.
+fn keypad_enter(h: &Host) -> u32 {
+    let (set, owners) = h.backend.keys();
+    backend::keypad_enter_as(&set, &owners, 0, W1)
+}
+
+/// Runs the timer the module armed first, as a handler: a poll for the modifiers, 15 ms.
+fn fire_timer(h: &Host, m: &TapsModule) -> Delivered {
+    fire_timer_of(h, m, 15)
+}
+
+/// Runs the timer the module armed first, which must be one of `ms`, as a handler.
+fn fire_timer_of(h: &Host, m: &TapsModule, ms: u32) -> Delivered {
+    event(h, &m.lua, 1, &format!("local t = table.remove(timers, 1); assert(t.ms == {ms}, t.ms); t.cb()"))
+}
+
+/// The keys of the test module on its platform that hold a modifier — its hotkeys and `chord`, its
+/// captured one — are nobody else's: no other shipped module, tool or example asks for one there,
+/// and `check` finds nothing against any (the characters a layout types aside, which only the
+/// running system can say). The window probe is loaded in every test session, and of two claims
+/// of one key only the first is held. The bare keys are left out: Return, the keypad's Enter and
+/// Numpad1 are captured beside an overlay's on purpose.
+fn assert_taps_keys_are_its_own(m: &TapsModule, chord: &str) {
+    let mut own: Vec<String> = m.ids.borrow().keys().cloned().collect();
+    own.push(chord.to_string());
+    own.retain(|s| backend::key_spec(s).is_some_and(|(_, mask)| mask != 0));
+    assert_eq!(own.len(), 12, "{own:?}");
+    for spec in &own {
+        let check = backend::check_spec_for(m.os, spec, |_, _| None);
+        assert!(check.reasons.is_empty(), "{spec} on {:?}: {:?}", m.os, check.reasons);
+    }
+    for other in backend::shipped_key_specs() {
+        if other.file.ends_with("examples/taps/src/main.luau") || !other.oses.contains(&m.os) {
+            continue;
+        }
+        let theirs = backend::key_spec(&other.spec);
+        if let Some(mine) = own.iter().find(|s| backend::key_spec(s) == theirs) {
+            panic!("{} asks for '{}', the test module's {mine} on {:?}", other.file.display(), other.spec, m.os);
+        }
+    }
+}
+
+/// Every key of the test module, pressed as the live checks press it, on `os`: each says its
+/// press's count — 1, 2, 3 for quick presses, 1 again after the interval, a count that goes on
+/// queued behind the one before and a 1 or a repeat cutting off — through the host's own count;
+/// the `"final"` hotkey once, when the tick ends its sequence; the hotkey that sends at every press
+/// counts on, the keys it sent ending no count; presses made while its read waits keep their
+/// counts. The captures go on and off in turn — the keypad's Enter is NumpadEnter's beside Return,
+/// and Return's without it — and the hotkey on NumpadEnter is refused on Windows and held on a
+/// Mac. The keypad's sends wait until the modifiers are up, one at a time, and give up after three
+/// seconds; the post goes to the control that has the keyboard. The report of the window in front
+/// is asked at load and said once, and its picture asked for a second later and logged. What a
+/// Mac without Accessibility meets first is said: no hook, nothing sent, no window to post to.
+/// None of its keys is another shipped module's.
+fn the_taps_module_on(os: backend::KeyOs) {
+    let h = host();
+    h.backend.set_front(W1);
+    h.backend.set_sends(true);
+    let m = load_taps(&h, os);
+    let win = os == backend::KeyOs::Windows;
+    let (count, captures) = (m.key("Ctrl+Alt+J", "Cmd+Shift+F1"), m.key("Ctrl+Alt+P", "Cmd+Option+F1"));
+    let chord = m.key("Ctrl+Alt+Y", "Cmd+Option+F3");
+    assert_eq!(
+        m.said(),
+        format!(
+            "Quick repeats test ready. {} says its count, {} turns the captures on. The log lists every key.!",
+            m.describe(count),
+            m.describe(captures)
+        )
+    );
+    let logged = m.take("logged");
+    assert_eq!(logged.split(" | ").count(), 11, "a line for every hotkey: {logged}");
+    assert!(!logged.contains("not registered") && !logged.contains("not held"), "{logged}");
+    assert!(logged.starts_with(&format!("{}: says its count", m.describe(count))), "{logged}");
+    assert!(h.backend.keys().0.is_empty(), "nothing captured until the captures are turned on");
+    assert!(yes(&m.lua, "return initialAsked == 1"), "the report of the window in front is asked once");
+    assert_taps_keys_are_its_own(&m, chord);
+
+    // The report: on the next pass, with the window in front, once; its picture asked for a
+    // second later.
+    assert_eq!(event(&h, &m.lua, 1, "assert(host.window._dispatchInitial(front, false) == 1)"), Delivered::Ran);
+    assert_eq!(m.said(), "Trigger: Untitled - Notepad");
+    assert_eq!(m.take("logged"), "trigger 1: Untitled - Notepad (notepad)");
+    assert!(yes(&m.lua, "return #snaps == 0 and #timers == 1"), "no picture asked in the callback");
+    assert_eq!(fire_timer_of(&h, &m, 1000), Delivered::Ran);
+    assert_eq!(m.take("logged"), "trigger 1: asks for its picture");
+    assert!(yes(&m.lua, "local s = snaps[1]; return #snaps == 1 and s.opts.region.window == front and s.opts.region.fraction[3] == 0.5"));
+    let answer = "local s = table.remove(snaps, 1); s.cb({ release = function() released = true end }, nil, { waited = 3, frames = 1 })";
+    assert_eq!(event(&h, &m.lua, 1, answer), Delivered::Ran);
+    assert_eq!(m.take("logged"), "trigger 1: its picture was taken after 3 ms");
+    assert!(yes(&m.lua, "return released"), "the picture let go of");
+    assert_eq!(event(&h, &m.lua, 1, "assert(host.window._dispatchInitial(front, false) == 0)"), Delivered::Ran);
+    assert_eq!(m.said(), "", "used up");
+
+    // The hotkey: 1, 2, 3, and 1 again past the interval.
+    let t0 = Instant::now();
+    let ran = Some(taps::Handed::Delivered(Delivered::Ran));
+    for ms in [0, 100, 200, 1000] {
+        assert_eq!(hotkey_press(&h, m.id(count), t0, ms, 0), ran);
+    }
+    assert_eq!(m.said(), "1! | 2 | 3 | 1!");
+
+    // taps = "final": once the presses stop.
+    let fin = m.id(m.key("Ctrl+Alt+K", "Cmd+Shift+F2"));
+    for ms in [2000, 2100, 2200] {
+        assert_eq!(hotkey_press(&h, fin, t0, ms, 0), Some(taps::Handed::Kept));
+    }
+    tick(&h, t0, 2699);
+    assert_eq!(m.said(), "");
+    tick(&h, t0, 2700);
+    assert_eq!(m.said(), "final 3");
+
+    // A key sent at every press ends no count.
+    let through = h.backend.taps_through();
+    for ms in [3000, 3100, 3200] {
+        assert_eq!(hotkey_press(&h, m.id(m.key("Ctrl+Alt+L", "Cmd+Shift+F3")), t0, ms, 0), ran);
+    }
+    assert_eq!(m.said(), "1! | 2 | 3");
+    assert_eq!(m.take("sent"), "F13 | F13 | F13");
+    assert_eq!(h.backend.taps_through(), through);
+
+    // Presses made while its read waits wait behind it, with their counts.
+    let waits = m.id(m.key("Ctrl+Alt+W", "Cmd+Option+F2"));
+    assert_eq!(hotkey_press(&h, waits, t0, 4000, 0), Some(taps::Handed::Delivered(Delivered::Parked)));
+    assert_eq!(m.said(), "Reading for two seconds.!");
+    for ms in [4100, 4200, 4300] {
+        assert_eq!(hotkey_press(&h, m.id(count), t0, ms, 0), Some(taps::Handed::Delivered(Delivered::Queued)));
+    }
+    assert_eq!(m.said(), "", "nothing runs while the read waits");
+    run(&m.lua, "clock += 2000");
+    settle(&h, 1);
+    mailbox::run_queued(&*h);
+    assert_eq!(m.said(), "1! | 2 | 3");
+    assert_eq!(m.take("logged"), "waited 2000 ms for 1 read(s)");
+
+    // The captures on: all four, everywhere.
+    assert_eq!(hotkey_press(&h, m.id(captures), t0, 6000, 0), ran);
+    let (numpad_enter, ret) = (m.describe("NumpadEnter"), m.describe("Return"));
+    assert_eq!(
+        m.said(),
+        format!("Captures on: {}, {}, {numpad_enter} and {ret}.!", m.describe(chord), m.describe("Numpad1"))
+    );
+    let captured = |name: &str, named: bool| format!("{name}: captured, says {}its count", if named { "its name and " } else { "" });
+    let (chord_line, numpad1_line) = (captured(&m.describe(chord), false), captured(&m.describe("Numpad1"), false));
+    let (ret_line, enter_line) = (captured(&ret, true), captured(&numpad_enter, true));
+    assert_eq!(m.take("logged"), format!("{chord_line} | {numpad1_line} | {ret_line} | {enter_line}"));
+    assert_eq!(h.backend.keys().0.len(), 4);
+    for spec in [chord, "Numpad1", "Return"] {
+        assert_eq!(press(&h, spec, W2), Some(Capture::Take { owner: 1 }), "{spec}, in any window");
+    }
+    for ms in [7000, 7100, 7200] {
+        assert_eq!(tap(&h, "Numpad1", false, t0, ms), RAN);
+    }
+    assert_eq!(tap(&h, "Numpad1", true, t0, 7230), RAN);
+    assert_eq!(tap(&h, chord, false, t0, 8000), RAN);
+    assert_eq!(tap(&h, chord, false, t0, 8100), RAN);
+    assert_eq!(m.said(), "1! | 2 | 3 | 3! | 1! | 2", "a repeat says its press's count again, cutting off");
+    assert_eq!(keypad_enter(&h), backend::VK_NUMPAD_ENTER, "the keypad's Enter is NumpadEnter's");
+    assert_eq!(tap_vk(&h, backend::VK_NUMPAD_ENTER, 0, t0, 9000), RAN);
+    assert_eq!(tap(&h, "Return", false, t0, 9100), RAN);
+    assert_eq!(m.said(), format!("{numpad_enter} 1! | {ret} 1!"));
+
+    // Return without NumpadEnter, and a hotkey on NumpadEnter: refused on Windows, held on a Mac.
+    assert_eq!(hotkey_press(&h, m.id(captures), t0, 10000, 0), ran);
+    let enter_held = h.hotkeys.borrow().values().any(|r| r.binding == Some((backend::VK_NUMPAD_ENTER, 0)));
+    assert_eq!(enter_held, !win);
+    let step2 = format!("{numpad_enter} not captured: {ret} takes both. ");
+    let line = m.take("logged");
+    let (captures_line, enter_hotkey) = line.split_at(line.rfind(" | ").unwrap());
+    assert_eq!(captures_line, format!("{chord_line} | {numpad1_line} | {ret_line}"));
+    let enter_hotkey = &enter_hotkey[3..];
+    if win {
+        assert_eq!(m.said(), format!("{step2}{numpad_enter} is no hotkey here; the log says why.!"));
+        assert!(enter_hotkey.starts_with(&format!("{numpad_enter}: says hotkey, its name and its count — not registered: ")), "{line}");
+        assert!(enter_hotkey.contains("Windows has no virtual key for the keypad's Enter"), "{line}");
+    } else {
+        assert_eq!(m.said(), format!("{step2}A hotkey on {numpad_enter}.!"));
+        assert_eq!(enter_hotkey, format!("{numpad_enter}: says hotkey, its name and its count"));
+    }
+    assert_eq!(h.backend.keys().0.len(), 3);
+    assert_eq!(keypad_enter(&h), backend::VK_RETURN, "the keypad's Enter is Return's");
+    assert_eq!(tap_vk(&h, keypad_enter(&h), 0, t0, 11000), RAN);
+    assert_eq!(m.said(), format!("{ret} 1!"));
+
+    // The hotkey alone where the platform has it, then off.
+    assert_eq!(hotkey_press(&h, m.id(captures), t0, 12000, 0), ran);
+    assert!(h.backend.keys().0.is_empty());
+    if win {
+        assert_eq!(m.said(), "Captures off.!");
+    } else {
+        assert_eq!(m.said(), format!("Captures off. Only the hotkey on {numpad_enter}.!"));
+        assert_eq!(hotkey_press(&h, m.id("NumpadEnter"), t0, 13000, 0), ran);
+        assert_eq!(m.said(), format!("hotkey {numpad_enter} 1!"));
+        assert_eq!(hotkey_press(&h, m.id(captures), t0, 14000, 0), ran);
+        assert_eq!(m.said(), "Captures off.!");
+    }
+    assert!(!h.hotkeys.borrow().values().any(|r| r.binding == Some((backend::VK_NUMPAD_ENTER, 0))), "the hotkey on NumpadEnter is gone");
+    m.take("logged");
+
+    // The keypad's sends: once the modifiers are up, one waiting at a time.
+    let digit = m.id(m.key("Ctrl+Alt+NumpadAdd", "Cmd+Shift+NumpadAdd"));
+    run(&m.lua, "modsDown = true");
+    assert_eq!(hotkey_press(&h, digit, t0, 20000, 0), ran);
+    assert_eq!(hotkey_press(&h, digit, t0, 20100, 0), ran);
+    assert_eq!(m.said(), "1! | 2");
+    assert!(yes(&m.lua, "return #timers == 1"), "one waits");
+    assert_eq!(fire_timer(&h, &m), Delivered::Ran);
+    assert_eq!(m.take("sent"), "", "not while the modifiers are down");
+    run(&m.lua, "modsDown = false");
+    assert_eq!(fire_timer(&h, &m), Delivered::Ran);
+    let digit_sent = m.key("Numpad5", "Numpad1");
+    assert_eq!(m.take("sent"), digit_sent);
+    assert!(yes(&m.lua, "return #timers == 0"));
+    run(&m.lua, "modsDown = true");
+    assert_eq!(hotkey_press(&h, m.id(m.key("Ctrl+Alt+NumpadSubtract", "Cmd+Shift+NumpadSubtract")), t0, 21000, 0), ran);
+    run(&m.lua, "modsDown = false");
+    assert_eq!(fire_timer(&h, &m), Delivered::Ran);
+    assert_eq!(m.take("sent"), "NumpadEnter");
+    run(&m.lua, "modsDown = true");
+    assert_eq!(hotkey_press(&h, m.id(m.key("Ctrl+Alt+NumpadMultiply", "Cmd+Shift+NumpadMultiply")), t0, 22000, 0), ran);
+    run(&m.lua, "modsDown = false");
+    assert_eq!(fire_timer(&h, &m), Delivered::Ran);
+    assert_eq!(m.take("posted"), format!("{W1} NumpadDivide"), "the window in front, with no focus chain");
+    assert_eq!(m.take("logged"), format!("posts NumpadDivide to {W1} (Notepad)"));
+    assert_eq!(m.said(), "1! | 1!", "each the first press of its key");
+    // Held down for three seconds: nothing sent, and said.
+    run(&m.lua, "modsDown = true");
+    assert_eq!(hotkey_press(&h, digit, t0, 23000, 0), ran);
+    let mut polls = 0;
+    while yes(&m.lua, "return #timers > 0") {
+        assert_eq!(fire_timer(&h, &m), Delivered::Ran);
+        polls += 1;
+        assert!(polls < 300, "it never gave up");
+    }
+    assert_eq!(polls, 199);
+    assert_eq!(m.said(), "1! | Nothing sent: the modifiers were held down for three seconds.!");
+    assert_eq!(m.take("sent"), "");
+    run(&m.lua, "modsDown = false");
+    // Off the keypad, the same three; the post to the control that has the keyboard.
+    let (digit_off, enter_off) = (m.key("Ctrl+Alt+D", "Cmd+Option+F6"), m.key("Ctrl+Alt+R", "Cmd+Option+F7"));
+    let post = m.id(m.key("Ctrl+Alt+NumpadMultiply", "Cmd+Shift+NumpadMultiply"));
+    let post_off = m.id(m.key("Ctrl+Alt+V", "Cmd+Option+F8"));
+    assert_eq!(hotkey_press(&h, m.id(digit_off), t0, 26000, 0), ran);
+    assert_eq!(hotkey_press(&h, m.id(enter_off), t0, 26100, 0), ran);
+    assert_eq!(m.take("sent"), format!("{digit_sent} | NumpadEnter"));
+    run(&m.lua, "chain = { { id = 4242, class = 'Edit' }, { id = front.id, class = front.class } }");
+    assert_eq!(hotkey_press(&h, post_off, t0, 26200, 0), ran);
+    assert_eq!(m.take("posted"), "4242 NumpadDivide");
+    assert_eq!(m.take("logged"), "posts NumpadDivide to 4242 (Edit)");
+    assert_eq!(m.said(), "1! | 1! | 1!");
+
+    // What a Mac without Accessibility meets first. No hook: said, logged, and the next press
+    // starts the steps again.
+    let refused = "SetWindowsHookExW(WH_KEYBOARD_LL) failed (error 5)";
+    h.backend.refuse_hook(Some(crate::errors::HostError::with(&crate::errors::keys::HOOK_REFUSED, refused.into())));
+    assert_eq!(hotkey_press(&h, m.id(captures), t0, 30000, 0), ran);
+    assert_eq!(m.said(), format!("Keys cannot be captured: {refused}!"));
+    assert_eq!(m.take("logged"), format!("{}: not captured: {refused}", m.describe(chord)));
+    assert!(h.backend.keys().0.is_empty());
+    h.backend.refuse_hook(None);
+    assert_eq!(hotkey_press(&h, m.id(captures), t0, 31000, 0), ran);
+    assert!(m.said().starts_with("Captures on: "), "step 1 again");
+    let mut ms = 32000;
+    while m.said() != "Captures off.!" {
+        assert!(ms < 36000, "the captures never went off");
+        assert_eq!(hotkey_press(&h, m.id(captures), t0, ms, 0), ran);
+        ms += 1000;
+    }
+    m.take("logged");
+    // Nothing sent: said, by the hotkey that sends and by a keypad trigger.
+    let not_yet = crate::errors::HostError::of(&crate::errors::common::NOT_YET).message().to_string();
+    h.backend.set_sends(false);
+    assert_eq!(hotkey_press(&h, m.id(m.key("Ctrl+Alt+L", "Cmd+Shift+F3")), t0, 40000, 0), ran);
+    assert_eq!(m.said(), format!("1! | not sent: {not_yet}"));
+    assert_eq!(hotkey_press(&h, digit, t0, 41000, 0), ran);
+    assert_eq!(m.said(), format!("1! | Not sent: {not_yet}!"));
+    h.backend.set_sends(true);
+    m.take("sent");
+    // No window in front, and no focus chain: nothing posted, and said.
+    run(&m.lua, "chain = {}; window = front; front = nil");
+    assert_eq!(hotkey_press(&h, post, t0, 42000, 0), ran);
+    assert_eq!(m.said(), "1! | No window in front to post to.!");
+    assert_eq!(m.take("posted"), "");
+    run(&m.lua, "front = window");
+
+    // Another window in front: an activation is reported too.
+    let calculator = r#"local calc = { id = 9, title = "Calculator", app = { name = "calc" }, client = front.client }
+        assert(host.window._dispatchActivate(calc) == 1)"#;
+    assert_eq!(event(&h, &m.lua, 1, calculator), Delivered::Ran);
+    assert_eq!(m.said(), "Trigger: Calculator");
+    assert_eq!(m.take("logged"), "trigger 2: Calculator (calc)");
+    assert_eq!(fire_timer_of(&h, &m, 1000), Delivered::Ran);
+    let gone = "local s = table.remove(snaps, 1); s.cb(nil, 'the window is gone', { waited = 0, frames = 0 })";
+    assert_eq!(event(&h, &m.lua, 1, gone), Delivered::Ran);
+    assert_eq!(m.take("logged"), "trigger 2: asks for its picture | trigger 2: its picture failed (the window is gone) after 0 ms");
+    assert!(yes(&m.lua, "return #timers == 0 and #snaps == 0"));
+    assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
+    assert_eq!(h.tasks.len(), 0);
+}
+
+#[test]
+fn the_taps_module_on_windows() {
+    the_taps_module_on(backend::KeyOs::Windows);
+}
+
+#[test]
+fn the_taps_module_on_a_mac() {
+    the_taps_module_on(backend::KeyOs::Macos);
 }

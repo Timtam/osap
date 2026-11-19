@@ -6,23 +6,29 @@
 //     had WebKit's message handler and its Windows build an HTTP post; the page starts empty and
 //     asks for its state ("ready"), and sends no action that is not on ACTIONS;
 //   * a value that was not read is said "not read", where the tool showed a value it assumed —
-//     a state comes whole, so a value missing from it was not read — and what the preset
-//     database gave rather than the screen is said with ", from the database";
-//   * left out: the Windows-only block, the OSC rename dialog no control opened, and the focus
-//     retries on timers;
+//     a state comes whole, so a value missing from it was not read — while what the preset
+//     database gave is shown as it is, as the tool showed it (the maintainer's decision of
+//     2026-10-26), and only a count of the OSC tabs the user confirmed says so;
+//   * the Windows-only block made the page's Settings section, on both systems: Correct open
+//     Expansion and the module's settings, shown as the module posts them (applySettings);
+//   * left out: the OSC rename dialog no control opened, and the focus retries on timers;
 //   * the defects of the port's plan: the spelling, the disclosures a re-render closed, and the
 //     central tabs this page cannot reach yet, which now say so;
-//   * Back and Next say they are unavailable where VPS Avenger steps no preset (on Init Preset).
+//   * Back and Next say they are unavailable where VPS Avenger steps no preset (on Init Preset);
+//   * DRUM SQ claims nothing at a click: no pattern SELECTED and no LENGTH before Avenger is read,
+//     and its PASTE items offered from the module's word that a COPY was taken in Avenger's menu;
+//   * the expansions listed are the database's roster, one it has no presets for marked so.
 // Text goes into the page as text (textContent), never as HTML.
 (() => {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
 
-  // Every action this page sends the module, by the tool's names: perform() sends no other, and
-  // says so in the module's log — a name not here is this page's own mistake. The module answers
-  // each one, or says it is not available yet; a test of the repository holds this list against
-  // the module's handlers, and every name this script and the markup send against this list.
+  // Every action this page sends the module, by the tool's names, and the port's own: the
+  // Settings section's two. perform() sends no other, and says so in the
+  // module's log — a name not here is this page's own mistake. The module answers each one; a test
+  // of the repository holds this list against the tool's and the module's handlers, and every name
+  // this script and the markup send against this list.
   const ACTIONS = [
     'prev_preset', 'next_preset', 'start_rename', 'pick_load_preset', 'pick_save_preset_as',
     'pick_initialize_preset', 'cancel_initialize_preset', 'undo', 'redo_menu', 'set_zoom',
@@ -45,7 +51,9 @@
     'central_drum_sq_pattern_player', 'central_drum_sq_auto_follow',
     'select_central_drum_sq_pattern', 'toggle_central_drum_sq_pattern',
     'central_drum_sq_pattern_menu_item', 'central_drum_sq_control',
-    'reset_central_drum_sq_control', 'central_drum_sq_length', 'central_drum_sq_speed'
+    'reset_central_drum_sq_control', 'central_drum_sq_length', 'central_drum_sq_speed',
+    'align_open_expansion', 'set_setting', 'reset_settings',
+    'confirm_osc_count', 'confirm_expansion_view'
   ];
   // To the module; nothing when the page is opened in a browser, to be looked at.
   const post = (value) => {
@@ -67,11 +75,41 @@
     return Number.isFinite(n) ? n : null;
   };
   const readText = (v) => (v == null ? null : String(v));
+  // The drum slots by their roles in the kit, top to bottom: Avenger's twelve fixed names, which its
+  // table draws abbreviated (CRSH … BD) whatever the kit — never read, the same in the module
+  // (src/tables/drums.luau, PART_LABELS: the project's DRUMKIT_PART_LABELS).
+  const DRUMKIT_ROLES = [
+    'Crash',
+    'Open Hi-Hat',
+    'Ride',
+    'Closed Hi-Hat 2',
+    'Percussion 2',
+    'Closed Hi-Hat 1',
+    'Percussion 1',
+    'Snare 2',
+    'Clap',
+    'Snare 1',
+    'Rimshot',
+    'Bassdrum'
+  ];
+  // The twelve drum slots' list as the module posts it: a JSON list, or an object keyed by each
+  // slot's number ("12") where few slots were read and slot 11 or 12 among them, which a JSON list
+  // cannot carry; each entry through `read`, a hole as null. Neither, or an object with no slot (an
+  // empty list, which JSON writes as {}): null.
+  const readSlots = (v, read) => {
+    if (Array.isArray(v)) return v.map(read);
+    if (!v || typeof v !== 'object') return null;
+    const out = [];
+    Object.keys(v).forEach((key) => {
+      const i = parseInt(key, 10);
+      if (String(i) === key && i >= 1 && i <= 12) out[i - 1] = v[key];
+    });
+    return out.length ? Array.from(out, (x) => read(x == null ? null : x)) : null;
+  };
   const ALL_PRESET_CATEGORY = '__all__';
   let currentExpansions = [];
-  let currentExpansionsFromDatabase = false;
-  // An open expansion's categories and presets are the preset database's lists.
-  let currentExpansionListsFromDatabase = false;
+  // A roster's expansion the database has no presets for (the tool keeps it in its list).
+  let currentExpansionsWithoutData = [];
   let currentExpansionView = null;
   let currentZoom = null;
   let currentExpansionOpen = null;
@@ -100,6 +138,8 @@
   let centralDrumSqPatternCopied = false;
   let centralDrumSqPatternStates = { b: null, c: null, d: null };
   let centralDrumSqLengthSteps = null;
+  // LENGTH is never read: the length shown is the one the page's LENGTH set, marked so.
+  let centralDrumSqLengthSet = false;
   let macroPanelOpen = true;
   let openOscMenuId = '';
   let openMacroMenuId = '';
@@ -152,14 +192,16 @@
       .filter((item) => !q || item.name.toLowerCase().includes(q));
     results.setAttribute(
       'aria-label',
-      `Expansions, ${shown.length} result${shown.length === 1 ? '' : 's'}` +
-        (currentExpansionsFromDatabase ? ', from the database' : '')
+      `Expansions, ${shown.length} result${shown.length === 1 ? '' : 's'}`
     );
     shown.forEach((item) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.id = `expansion-search-button-${item.index}`;
       btn.textContent = item.name;
+      if (currentExpansionsWithoutData[item.index] === true) {
+        btn.setAttribute('aria-label', `${item.name}, no presets in the database`);
+      }
       btn.dataset.action = 'open_expansion';
       btn.dataset.index = String(item.index);
       btn.addEventListener('click', () => {
@@ -252,8 +294,18 @@
       );
     }
     if (s.preset == null) {
-      if ($('preset-name').textContent !== 'Preset name, not read') {
-        $('preset-name').textContent = 'Preset name, not read';
+      // A click whose name was not read: the name before it, said as that and never as the preset
+      // now (the maintainer's decision of 2026-10-31).
+      const before = s.preset_before && typeof s.preset_before === 'object' && s.preset_before.name != null
+        ? s.preset_before : null;
+      let text = 'Preset name, not read';
+      if (before) {
+        const exp = String(before.expansion || '').trim();
+        text = `Preset name not read after ${String(before.after || 'the last action')}; before it: ` +
+          `${String(before.name)}${exp ? `, (XP: ${exp})` : ''}`;
+      }
+      if ($('preset-name').textContent !== text) {
+        $('preset-name').textContent = text;
       }
     } else {
       // Render the preset name AND the loaded expansion in the H2 so
@@ -266,9 +318,9 @@
       // or parens in the name itself are rendered literally — no HTML
       // interpretation, no markup injection.
       const exp = (s.expansion || '').trim();
-      // The expansion is the preset database's, never read off Avenger: the module says so.
-      const mark = s.expansion_from_database ? ', from the database' : '';
-      const text = exp ? (s.preset + ', (XP: ' + exp + mark + ')') : s.preset;
+      // The expansion is the preset database's, never read off Avenger, and shown as the tool
+      // showed it: telling it is what the database is there for.
+      const text = exp ? (s.preset + ', (XP: ' + exp + ')') : s.preset;
       if (text !== $('preset-name').textContent) {
         $('preset-name').textContent = text;
       }
@@ -284,15 +336,22 @@
     // The state comes whole: a list or a value missing from it was not read, and nothing of an
     // earlier state is kept in its place.
     currentExpansions = Array.isArray(s.expansions) ? s.expansions : [];
-    currentExpansionsFromDatabase = Array.isArray(s.expansions) && !!s.expansions_from_database;
+    currentExpansionsWithoutData = Array.isArray(s.expansions_without_data)
+      ? s.expansions_without_data.map((v) => v === true)
+      : [];
     currentExpansionView = readText(s.expansion_view);
+    // A view not read — VPS Avenger draws no label for it — says how it came to be: set from this
+    // page, confirmed here, or as stored.
+    const viewFrom = readText(s.expansion_view_from);
+    const viewHow = viewFrom === 'set' ? ', set' : (viewFrom === 'confirmed' ? ', confirmed' : (viewFrom ? ', as stored' : ''));
     const viewTrigger = $('expansion-view-menu-trigger');
     if (viewTrigger) {
-      const words = currentExpansionView == null ? 'Expansion View, not read' : `Expansion View ${currentExpansionView}`;
+      const words = currentExpansionView == null ? 'Expansion View, not read' : `Expansion View ${currentExpansionView}${viewHow}`;
       viewTrigger.textContent = words;
       viewTrigger.setAttribute('aria-label', words);
     }
     updateButtonMenuSelection('expansion-view-menu-items', currentExpansionView);
+    updateButtonMenuSelection('settings-expansion-view-items', currentExpansionView);
     renderExpansions();
     {
       // Not read: shown as the expansions' list is, the view saying it was not read.
@@ -314,11 +373,15 @@
         if (presetSearch) presetSearch.value = '';
         currentSelectedExpansion = selected;
       }
+      // The name posted, as it is also where only its place in the database's list named it (the
+      // maintainer's decision of 2026-10-26): the module's answer to Open said the header did not
+      // read it.
+      // Written only where it changed, as the preset's heading is: the heading is a live region,
+      // and a text node written again with the same words may be said again after every state.
       const name = $('open-expansion-name');
       if (name) {
-        name.textContent = (
-          selected || (currentExpansionOpen ? unknownOpenExpansionText : '')
-        );
+        const text = selected || (currentExpansionOpen ? unknownOpenExpansionText : '');
+        if (name.textContent !== text) name.textContent = text;
       }
     }
     if (s.reset_browser_searches) {
@@ -333,7 +396,6 @@
     }
     {
       currentExpansionCategories = Array.isArray(s.expansion_categories) ? s.expansion_categories : [];
-      currentExpansionListsFromDatabase = Array.isArray(s.expansion_categories) && !!s.expansion_lists_from_database;
       if (
         currentExpansionCategories.length &&
         selectedPresetCategory !== ALL_PRESET_CATEGORY &&
@@ -377,9 +439,8 @@
       oscPanel = {
         count: oscCount,
         names: Array.isArray(s.osc_panel.names) ? s.osc_panel.names : [],
-        names_from_database: Array.isArray(s.osc_panel.names_from_database)
-          ? s.osc_panel.names_from_database.map((v) => v === true)
-          : [],
+        // Where a count the dots did not give came from: 'confirmed' or 'database'.
+        count_from: s.osc_panel.count_from ? String(s.osc_panel.count_from) : null,
         copied: s.osc_panel.copied ? String(s.osc_panel.copied) : '',
         selected_type: s.osc_panel.selected_type ? String(s.osc_panel.selected_type) : null,
         selected_index: readInt(s.osc_panel.selected_index),
@@ -397,30 +458,31 @@
         drum_lock: readFlag(s.osc_panel.drum_lock),
         drum_mode: s.osc_panel.drum_mode ? String(s.osc_panel.drum_mode) : null,
         drumkit_part_selected: s.osc_panel.drumkit_part_selected ? String(s.osc_panel.drumkit_part_selected) : '',
-        drumkit_part_labels: Array.isArray(s.osc_panel.drumkit_part_labels)
-          ? s.osc_panel.drumkit_part_labels.map((label) => String(label || ''))
-          : [
-              'Crash', 'Open Hi-Hat', 'Ride', 'Closed Hi-Hat 2',
-              'Percussion 2', 'Closed Hi-Hat 1', 'Percussion 1', 'Snare 2',
-              'Clap', 'Snare 1', 'Rimshot', 'Bassdrum'
-            ],
-        drumkit_mute_states: Array.isArray(s.osc_panel.drumkit_mute_states) ? s.osc_panel.drumkit_mute_states.map(readFlag) : [],
-        drumkit_solo_states: Array.isArray(s.osc_panel.drumkit_solo_states) ? s.osc_panel.drumkit_solo_states.map(readFlag) : [],
-        drumkit_lock_states: Array.isArray(s.osc_panel.drumkit_lock_states) ? s.osc_panel.drumkit_lock_states.map(readFlag) : [],
-        drumkit_loop_states: Array.isArray(s.osc_panel.drumkit_loop_states) ? s.osc_panel.drumkit_loop_states.map(readFlag) : [],
+        // The strip read covered by a menu of Avenger's; the Drums section kept while the selection
+        // is not read now (the module's state.luau).
+        strip_covered: s.osc_panel.strip_covered === true,
+        drums_kept: s.osc_panel.drums_kept === true,
+        drumkit_mute_states: readSlots(s.osc_panel.drumkit_mute_states, readFlag) || [],
+        drumkit_solo_states: readSlots(s.osc_panel.drumkit_solo_states, readFlag) || [],
+        drumkit_lock_states: readSlots(s.osc_panel.drumkit_lock_states, readFlag) || [],
+        drumkit_loop_states: readSlots(s.osc_panel.drumkit_loop_states, readFlag) || [],
         sample_editor_tab: s.osc_panel.sample_editor_tab ? String(s.osc_panel.sample_editor_tab) : null,
         sample_editor_view: s.osc_panel.sample_editor_view ? String(s.osc_panel.sample_editor_view) : 'editor',
-        sample_editor_amp_states: Array.isArray(s.osc_panel.sample_editor_amp_states) ? s.osc_panel.sample_editor_amp_states.map(readFlag) : [],
-        sample_editor_pitch_states: Array.isArray(s.osc_panel.sample_editor_pitch_states) ? s.osc_panel.sample_editor_pitch_states.map(readFlag) : [],
-        sample_editor_eq_states: Array.isArray(s.osc_panel.sample_editor_eq_states) ? s.osc_panel.sample_editor_eq_states.map(readFlag) : [],
+        sample_editor_amp_states: readSlots(s.osc_panel.sample_editor_amp_states, readFlag) || [],
+        sample_editor_pitch_states: readSlots(s.osc_panel.sample_editor_pitch_states, readFlag) || [],
+        sample_editor_eq_states: readSlots(s.osc_panel.sample_editor_eq_states, readFlag) || [],
         central_panel_tab: s.osc_panel.central_panel_tab ? String(s.osc_panel.central_panel_tab) : null,
         drum_sq_auto_follow: readFlag(s.osc_panel.drum_sq_auto_follow),
         drum_sq_pattern_chain: readFlag(s.osc_panel.drum_sq_pattern_chain),
         drum_sq_pattern_selected: s.osc_panel.drum_sq_pattern_selected ? String(s.osc_panel.drum_sq_pattern_selected) : null,
         drum_sq_pattern_states: Array.isArray(s.osc_panel.drum_sq_pattern_states) ? s.osc_panel.drum_sq_pattern_states.map(readFlag).slice(0, 3) : [],
         drum_sq_length_steps: readInt(s.osc_panel.drum_sq_length_steps),
+        drum_sq_length_set: s.osc_panel.drum_sq_length_set === true,
+        drum_sq_pattern_copied: readFlag(s.osc_panel.drum_sq_pattern_copied),
         trig_mute: readFlag(s.osc_panel.trig_mute),
-        trig_solo: readFlag(s.osc_panel.trig_solo)
+        trig_solo: readFlag(s.osc_panel.trig_solo),
+        // The tabs whose Solo reads on: every other tab's Mute is said as silenced by them.
+        solo_by: Array.isArray(s.osc_panel.solo_by) ? s.osc_panel.solo_by.map(String) : []
       };
       // The tab read, or none: it is read only with the Drums tab selected.
       centralPanelTab = ['editor', 'arp', 'drum_sq', 'step_sq'].includes(oscPanel.central_panel_tab)
@@ -439,7 +501,11 @@
         c: readFlag(drumSqPatternStates[1]),
         d: readFlag(drumSqPatternStates[2])
       };
+      centralDrumSqLengthSet = oscPanel.drum_sq_length_set;
       setCentralDrumSqLengthSteps(oscPanel.drum_sq_length_steps);
+      // PASTE follows the module's word that a COPY of this session was taken in Avenger's menu,
+      // never the page's own click.
+      centralDrumSqPatternCopied = oscPanel.drum_sq_pattern_copied === true;
       renderOscPanel();
     }
     if (s.macro_panel && typeof s.macro_panel === 'object') {
@@ -454,9 +520,6 @@
         selected_index: selectedMacro == null ? null : Math.max(1, Math.min(4, selectedMacro)),
         selected_labels: Array.isArray(s.macro_panel.selected_labels)
           ? s.macro_panel.selected_labels.map(readText)
-          : [],
-        labels_from_database: Array.isArray(s.macro_panel.labels_from_database)
-          ? s.macro_panel.labels_from_database.map((v) => v === true)
           : [],
         button_states: Array.isArray(s.macro_panel.button_states)
           ? s.macro_panel.button_states.map(readFlag)
@@ -474,6 +537,7 @@
 
   // `focus`: the error came while the page was away, and the page comes back on it.
   function showError(msg, focus) {
+    if (!msg) undescribe();
     $('error-text').textContent = msg || '';
     $('error-section').hidden = !msg;
     if (msg && focus) {
@@ -483,17 +547,14 @@
   }
 
   function renderOpenExpansionDetails() {
-    const hasKnownExpansion = !!(
-      $('open-expansion-name') &&
-      $('open-expansion-name').textContent.trim() &&
-      $('open-expansion-name').textContent.trim() !== unknownOpenExpansionText
-    );
+    // By the expansion the module named, not by the heading's text, which is a sentence where an
+    // expansion reads open and its name does not.
+    const hasKnownExpansion = currentSelectedExpansion !== '';
     const categories = $('open-expansion-categories');
-    const fromDatabase = currentExpansionListsFromDatabase ? ', from the database' : '';
     const caption = $('open-expansion-presets-table') && $('open-expansion-presets-table').caption;
-    if (caption) caption.textContent = `Presets${fromDatabase}`;
+    if (caption) caption.textContent = 'Presets';
     if (categories) {
-      categories.setAttribute('aria-label', `Categories${fromDatabase}`);
+      categories.setAttribute('aria-label', 'Categories');
       categories.hidden = !hasKnownExpansion;
       categories.textContent = '';
       if (hasKnownExpansion) {
@@ -714,18 +775,27 @@
     const count = known ? Math.max(1, Math.min(8, parseInt(oscPanel.count, 10) || 1)) : 0;
     const names = Array.isArray(oscPanel.names) ? oscPanel.names.slice(0, count) : [];
     while (names.length < count) names.push(null);
-    const fromDatabase = Array.isArray(oscPanel.names_from_database) ? oscPanel.names_from_database : [];
     const cols = names.map((name, i) => ({
       type: 'osc',
       index: i + 1,
       label: String(name || `OSC ${i + 1}`),
-      // The tab's own words: a name not read says so, and one the database's spelling replaced
-      // is marked.
-      heading: name == null
-        ? `OSC ${i + 1}, name not read`
-        : `${String(name)}${fromDatabase[i] === true ? ', from the database' : ''}`
+      // The tab's own words — in the database's spelling where the module took it, as it is — and
+      // a name not read says so.
+      heading: name == null ? `OSC ${i + 1}, name not read` : String(name)
     }));
     if (!known) cols.push({ type: 'unread', label: 'OSC tabs, not read' });
+    // A strip covered by a menu of Avenger's: nothing of it read now, said in its own column.
+    if (oscPanel.strip_covered) {
+      cols.push({ type: 'unread', label: "The oscillator strip is covered now, perhaps by a menu of VPS Avenger's" });
+    }
+    // A count the dots did not give is a column of its own, never taken for one read: the user's
+    // confirmed one says so, the database's is the count alone.
+    if (known && oscPanel.count_from) {
+      cols.push({
+        type: 'unread',
+        label: `${count} OSC tab${count === 1 ? '' : 's'}${oscPanel.count_from === 'confirmed' ? ', as confirmed' : ''}`
+      });
+    }
     if (known && count < 8) cols.push({ type: 'add', label: 'Add OSC' });
     cols.push({ type: 'drums', label: 'Drums' });
     cols.push({ type: 'trig', label: 'Trig' });
@@ -912,10 +982,22 @@
     return null;
   }
 
+  // Avenger lights every other tab's Mute while a Solo is on, as a Mute pressed: under a Solo a
+  // Mute is said as silenced by it, never ON (src/read/strip.luau, Strip.silencedBy).
+  function silencedWords(col) {
+    const by = Array.isArray(oscPanel.solo_by) ? oscPanel.solo_by : [];
+    if (by.length === 0 || oscButtonState(col, 'solo') === true) return null;
+    if (by.length === 1) return `silenced by ${by[0]}'s Solo`;
+    return `silenced by the Solos of ${by.slice(0, -1).join(', ')} and ${by[by.length - 1]}`;
+  }
+
   function makeOscStateButton(col, kind, action, args, id) {
     const title = kind === 'mute' ? 'Mute' : 'Solo';
     const on = oscButtonState(col, kind);
-    const label = on == null ? `${title}, not read` : `${title} ${on ? 'ON' : 'OFF'}`;
+    const silenced = kind === 'mute' ? silencedWords(col) : null;
+    const label = silenced
+      ? `${title}, ${silenced}`
+      : (on == null ? `${title}, not read` : `${title} ${on ? 'ON' : 'OFF'}`);
     return makeCellButton(label, action, args, id);
   }
 
@@ -1169,11 +1251,7 @@
       : 'sample';
     const slotRead = readInt(oscPanel.drumkit_part_selected);
     const selectedSlot = slotRead == null ? null : Math.max(1, Math.min(12, slotRead));
-    const selectedSampleName = (
-      selectedSlot != null
-      && Array.isArray(oscPanel.drumkit_part_labels)
-      && oscPanel.drumkit_part_labels[selectedSlot - 1]
-    ) ? String(oscPanel.drumkit_part_labels[selectedSlot - 1]) : 'selected';
+    const selectedSampleName = selectedSlot != null ? DRUMKIT_ROLES[selectedSlot - 1] : 'selected';
     const tabLabels = [
       ['sample', 'Sample'],
       ['amp', 'Amp'],
@@ -1815,11 +1893,7 @@
         `central-drum-sq-pattern-${key}`
       );
       btn.title = `Select Pattern ${label}.`;
-      btn.addEventListener('click', () => {
-        centralDrumSqPattern = key;
-        renderCentralDrumSq();
-        requestAnimationFrame(() => focusElementById(`central-drum-sq-pattern-${key}`));
-      });
+      // SELECTED only from what is read: the state the action brings back renders it.
       cell.appendChild(btn);
       patternRow.appendChild(cell);
     }
@@ -1888,9 +1962,6 @@
         openDisclosures.delete(patternMenuId);
         patternMenuButton.setAttribute('aria-expanded', 'false');
         patternMenu.hidden = true;
-        if (key === 'copy' || key === 'copy_first_half' || key === 'copy_second_half') {
-          centralDrumSqPatternCopied = true;
-        }
         trackFocus(patternMenuButton);
         perform('central_drum_sq_pattern_menu_item', { item: key });
         renderCentralDrumSq();
@@ -1989,13 +2060,10 @@
       }
       itemButton.addEventListener('click', () => {
         lengthMenuButtonSafeClose();
-        setCentralDrumSqLengthSteps(steps);
+        // The LENGTH shown is the one read: the state the action brings back sets it.
         trackFocus(lengthButton);
         perform('central_drum_sq_length', { steps: steps });
-        requestAnimationFrame(() => {
-          setCentralDrumSqLengthSteps(steps);
-          focusElementById('central-drum-sq-length');
-        });
+        requestAnimationFrame(() => focusElementById('central-drum-sq-length'));
       });
       lengthMenu.appendChild(itemButton);
     }
@@ -2173,9 +2241,13 @@
     const items = $('osc-tab-detail-items');
     if (!detail) return;
     let label = oscPanel.selected_label || '';
+    // The Drums section kept while the selection is not read now: its controls offered, nothing of
+    // them claimed — each press reads first, and clicks nothing unless Drums reads selected.
+    const drumsKept = oscPanel.selected_type == null && oscPanel.drums_kept === true;
     if (!label) {
       if (oscPanel.selected_type === 'drums') label = 'Drums';
       else if (oscPanel.selected_type === 'trig') label = 'Trig';
+      else if (drumsKept) label = 'Drums, selection not read now';
       else if (oscPanel.selected_type == null) label = 'Selected tab, not read';
       else {
         const idx = Math.max(1, parseInt(oscPanel.selected_index, 10) || 1);
@@ -2187,9 +2259,9 @@
     detail.setAttribute('aria-label', label);
     if (!items) return;
     items.textContent = '';
-    if (oscPanel.selected_type === 'drums') {
+    if (oscPanel.selected_type === 'drums' || drumsKept) {
       const heading = document.createElement('h3');
-      heading.textContent = 'Drumkits & Sequences';
+      heading.textContent = drumsKept ? 'Drumkits & Sequences, selection not read now' : 'Drumkits & Sequences';
       heading.setAttribute('tabindex', '0');
       items.appendChild(heading);
 
@@ -2266,32 +2338,18 @@
           'Select sequence mode.'
         ]
       ], 'drums-three-controls');
+      // Named for what they step — never just Back and Next, the preset's words: the sequence in
+      // SEQUENCE mode without the lock, the drumkit otherwise.
+      const stepsSequence = !oscPanel.drum_lock && drumMode === 'sq';
       appendDrumsRow([
-        ['drums-kit-back', 'Back', 'previous_drumkit', {}, drumBackHelp],
-        ['drums-kit-next', 'Next', 'next_drumkit', {}, drumNextHelp]
+        ['drums-kit-back', stepsSequence ? 'Previous sequence' : 'Previous drumkit', 'previous_drumkit', {}, drumBackHelp],
+        ['drums-kit-next', stepsSequence ? 'Next sequence' : 'Next drumkit', 'next_drumkit', {}, drumNextHelp]
       ]);
       items.appendChild(group);
 
-      const drumkitLabels = [
-        'Crash',
-        'Open Hi-Hat',
-        'Ride',
-        'Closed Hi-Hat 2',
-        'Percussion 2',
-        'Closed Hi-Hat 1',
-        'Percussion 1',
-        'Snare 2',
-        'Clap',
-        'Snare 1',
-        'Rimshot',
-        'Bassdrum'
-      ];
-      const drumkitCurrentLabels = Array.isArray(oscPanel.drumkit_part_labels)
-        ? drumkitLabels.map((fallback, index) => {
-            const value = String(oscPanel.drumkit_part_labels[index] || '').trim();
-            return value || fallback;
-          })
-        : drumkitLabels.slice();
+      // Every slot by its role in the kit: the names Avenger draws are these, abbreviated, whatever
+      // the kit (the developer's Mac test of 2026-10-31; the maintainer's decision of that day).
+      const drumkitCurrentLabels = DRUMKIT_ROLES;
       const drumkitColumns = [
         ['browse', 'Browse'],
         ['back', 'Back'],
@@ -2636,8 +2694,6 @@
     }
     const idx = Math.max(1, Math.min(4, parseInt(macroPanel.selected_index, 10) || 1));
     const labels = macroTabLabels(idx);
-    // The shown tab's names the database's spelling replaced, marked on their slots.
-    const marked = Array.isArray(macroPanel.labels_from_database) ? macroPanel.labels_from_database : [];
     detail.setAttribute('aria-label', `Macro ${idx}`);
     if (items) {
       items.textContent = '';
@@ -2654,10 +2710,7 @@
           slot.className = 'macro-slot';
           slot.setAttribute('role', 'group');
           slot.setAttribute('tabindex', '0');
-          slot.setAttribute(
-            'aria-label',
-            marked[slotIndex - 1] === true ? `${words.label}, from the database` : words.label
-          );
+          slot.setAttribute('aria-label', words.label);
           const isMacroSlider = slotIndex <= 3;
           const isMacroButton = slotIndex >= 4;
           if (isMacroSlider || isMacroButton) {
@@ -2807,6 +2860,43 @@
     return focusTarget($(id));
   }
 
+  // A focus the module's sentence goes with (`described`: a refusal at a limit, Open's "<name>
+  // opened", src/actions.luau's report). The page is told while it is away, and a live region speaks
+  // only while its page is in front — one that appears with its text already in it is, as a rule,
+  // not announced, and the page's own announcement as it comes back cuts off what is said before it
+  // (docs/building-a-page.md, Step 3). So the error region is the target's description for as long as
+  // it keeps the focus, read with it where the focus lands; its own description back at its first
+  // blur — the page going away again is one — or at the next focus described, or an error cleared.
+  // A name read with nothing to say (`describedBy`: ◀ and ▶, Undo, Load, Save as, Initialize, the
+  // browser's Load) makes the preset's heading the description the same way, so that the name the
+  // heading shows is read with the button pressed as the page comes back (the developer's Mac test of
+  // 2026-11-11 heard no name after Next).
+  let described = null; // { el, own }: the element whose description was set, and its own
+  function undescribe() {
+    if (!described) return;
+    const { el, own } = described;
+    described = null;
+    if (own) el.setAttribute('aria-describedby', own);
+    else el.removeAttribute('aria-describedby');
+  }
+  // `target` focused, and `by` (an element's id) its description until it leaves; an element is no
+  // description of itself.
+  function focusTargetDescribed(target, by) {
+    undescribe();
+    if (!focusTarget(target)) return false;
+    if (target.id === by) return true;
+    const own = target.getAttribute('aria-describedby');
+    described = { el: target, own: own };
+    target.setAttribute('aria-describedby', own ? `${own} ${by}` : by);
+    target.addEventListener('blur', () => {
+      if (described && described.el === target) undescribe();
+    }, { once: true });
+    return true;
+  }
+  function focusDescribed(id, by = 'error-text') {
+    return focusTargetDescribed($(id), by);
+  }
+
   function menuOptionId(itemsId, option) {
     return `${itemsId}-${String(option).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
   }
@@ -2858,11 +2948,12 @@
     });
   }
 
-  // The length button's words: "not read" for a length not read.
+  // The length button's words: "not read" for a length not read, and "set, not read" for the one
+  // the page's LENGTH set — LENGTH is a knob with no length drawn, which nothing reads.
   function centralDrumSqLengthWords(steps) {
     if (steps == null) return 'LENGTH, not read';
     const beats = Math.max(1, Math.min(16, steps / 4));
-    return `LENGTH ${beats} BEAT${beats === 1 ? '' : 'S'}, ${steps} STEPS`;
+    return `LENGTH ${beats} BEAT${beats === 1 ? '' : 'S'}, ${steps} STEPS${centralDrumSqLengthSet ? ', set, not read' : ''}`;
   }
 
   function setCentralDrumSqLengthSteps(value) {
@@ -3116,6 +3207,201 @@
     initNo.addEventListener('click', () => closeInitDialog(true));
   }
 
+  // --- The Settings section ---
+  // The tool's Windows-only block made general: its disclosure handler, under the section's ids,
+  // and the controls of the module's settings. Each control sends its change and shows nothing of
+  // it by itself: what the controls show is what the module posts (applySettings), after every
+  // change — this section's or its settings dialog's — and at every ready.
+  const settingsTrigger = $('settings-trigger');
+  const settingsItems = $('settings-menu-items');
+  if (settingsTrigger && settingsItems) {
+    settingsTrigger.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const open = settingsTrigger.getAttribute('aria-expanded') === 'true';
+      settingsTrigger.setAttribute('aria-expanded', open ? 'false' : 'true');
+      settingsItems.hidden = open;
+      trackFocus(settingsTrigger);
+      if (!open) {
+        requestAnimationFrame(() => focusElementById('settings-menu-items'));
+      }
+    });
+  }
+
+  // Expansions List: a disclosure as the Size menu's, its entries the lists the module offers.
+  const rosterTrigger = $('settings-roster-trigger');
+  const rosterItems = $('settings-roster-items');
+  let settingsRosters = [];
+  let settingsRoster = null;
+  function buildRosterItems() {
+    if (!rosterItems) return;
+    rosterItems.textContent = '';
+    settingsRosters.forEach((option) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = option;
+      btn.dataset.baseLabel = option;
+      btn.dataset.menuOption = option;
+      btn.id = menuOptionId('settings-roster-items', option);
+      btn.addEventListener('click', () => {
+        rosterTrigger.setAttribute('aria-expanded', 'false');
+        rosterItems.hidden = true;
+        trackFocus(rosterTrigger);
+        requestAnimationFrame(() => focusElementById('settings-roster-trigger'));
+        perform('set_setting', { key: 'roster', value: option });
+      });
+      rosterItems.appendChild(btn);
+    });
+  }
+  if (rosterTrigger && rosterItems) {
+    rosterTrigger.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const open = rosterTrigger.getAttribute('aria-expanded') === 'true';
+      rosterTrigger.setAttribute('aria-expanded', open ? 'false' : 'true');
+      rosterItems.hidden = open;
+      trackFocus(rosterTrigger);
+      if (!open) {
+        requestAnimationFrame(() => {
+          const selected = selectedButtonMenuItem('settings-roster-items');
+          focusElementById(selected ? selected.id : 'settings-roster-items');
+        });
+      }
+    });
+  }
+
+  // The field whose value was sent last: the settings message that answers it writes that field
+  // even while it has the keyboard — Return sends from the field and leaves it there, and the
+  // `change` Return fires is the only one — so a value refused shows the one in effect again.
+  // Typing in the field again before the answer keeps what is typed.
+  let settingsSentFrom = null;
+
+  // The page key, written as a key spec (Change Page Key, or Return in the field), and its default.
+  const keyInput = $('settings-page-key-input');
+  const keyChange = $('settings-page-key-change');
+  const keyDefault = $('settings-page-key-default');
+  function sendPageKey() {
+    settingsSentFrom = keyInput;
+    perform('set_setting', { key: 'pageKey', value: keyInput ? keyInput.value.trim() : '' });
+  }
+  if (keyChange) {
+    keyChange.addEventListener('click', () => {
+      trackFocus(keyChange);
+      sendPageKey();
+    });
+  }
+  if (keyInput) {
+    keyInput.addEventListener('focus', () => trackFocus(keyInput));
+    keyInput.addEventListener('input', () => {
+      if (settingsSentFrom === keyInput) settingsSentFrom = null;
+    });
+    keyInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      sendPageKey();
+    });
+  }
+  if (keyDefault) {
+    keyDefault.addEventListener('click', () => {
+      trackFocus(keyDefault);
+      perform('reset_settings', { key: 'pageKey' });
+    });
+  }
+
+  // The two switches: each sends the other of what the module last posted.
+  const soundsToggle = $('settings-sounds');
+  const leaveDawToggle = $('settings-leave-daw');
+  [[soundsToggle, 'sounds'], [leaveDawToggle, 'pageLeavesDawActive']].forEach(([toggle, setting]) => {
+    if (!toggle) return;
+    toggle.addEventListener('click', () => {
+      trackFocus(toggle);
+      perform('set_setting', { key: setting, value: toggle.getAttribute('aria-pressed') !== 'true' });
+    });
+  });
+
+  // DRUM SQ's pace, sent as written once the field is left or Return is pressed in it: a number
+  // where it is one, the text otherwise, for the module to say why it is none.
+  const cadenceInput = $('settings-drum-sq-cadence');
+  if (cadenceInput) {
+    cadenceInput.addEventListener('focus', () => trackFocus(cadenceInput));
+    cadenceInput.addEventListener('input', () => {
+      if (settingsSentFrom === cadenceInput) settingsSentFrom = null;
+    });
+    cadenceInput.addEventListener('change', () => {
+      const text = cadenceInput.value.trim();
+      const n = Number(text);
+      settingsSentFrom = cadenceInput;
+      perform('set_setting', { key: 'drumSqCadence', value: text !== '' && Number.isFinite(n) ? n : text });
+    });
+  }
+
+  // Reset Saved Settings: the page's own alertdialog first, as Initialize Preset's; Reset sends
+  // (its data-action, above), Cancel sends nothing; either closes it and goes back to the trigger.
+  const resetTrigger = $('settings-reset-trigger');
+  const resetDialog = $('confirm-reset-dialog');
+  const resetTitle = $('confirm-reset-title');
+  function closeResetDialog() {
+    if (!resetDialog) return;
+    resetDialog.hidden = true;
+    if (resetTrigger) {
+      try { resetTrigger.focus(); } catch (_) {}
+      trackFocus(resetTrigger);
+    }
+  }
+  if (resetTrigger && resetDialog) {
+    resetTrigger.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetDialog.hidden = false;
+      requestAnimationFrame(() => {
+        try { resetTitle.focus(); } catch (_) {}
+        trackFocus(resetTitle);
+      });
+    });
+  }
+  ['confirm-reset-yes', 'confirm-reset-no'].forEach((id) => {
+    const btn = $(id);
+    if (btn) btn.addEventListener('click', () => closeResetDialog());
+  });
+
+  // A settings message: every control set from it, and nothing sent from here — no action, no
+  // event — so a settings message never comes back as a change. The two fields are left alone
+  // while they have the keyboard — what the user is typing stays — except the one whose value was
+  // just sent, which shows the value in effect: the module answers every set_setting with this
+  // message, at once.
+  function applySettings(m) {
+    const sentFrom = settingsSentFrom;
+    settingsSentFrom = null;
+    const values = (m && m.values) || {};
+    const rosters = Array.isArray(m && m.rosters) ? m.rosters.map(String) : [];
+    if (rosters.join('\n') !== settingsRosters.join('\n')) {
+      settingsRosters = rosters;
+      buildRosterItems();
+    }
+    settingsRoster = values.roster == null ? null : String(values.roster);
+    updateButtonMenuSelection('settings-roster-items', settingsRoster);
+    if (rosterTrigger) {
+      rosterTrigger.textContent = settingsRoster ? `Expansions List, ${settingsRoster}` : 'Expansions List';
+    }
+    if (keyInput && values.pageKey != null) {
+      if (document.activeElement !== keyInput || sentFrom === keyInput) keyInput.value = String(values.pageKey);
+    }
+    const keyWords = m && m.keyWords ? String(m.keyWords) : '';
+    if (keyChange && keyWords) {
+      keyChange.title = `Change the key that opens and closes Avenger Control. Current: ${keyWords}.`;
+    }
+    if (keyDefault && m && m.defaultKeyWords) {
+      keyDefault.title = `Set the page key back to ${m.defaultKeyWords}.`;
+    }
+    if (soundsToggle) soundsToggle.setAttribute('aria-pressed', values.sounds === true ? 'true' : 'false');
+    if (leaveDawToggle) leaveDawToggle.setAttribute('aria-pressed', values.pageLeavesDawActive === true ? 'true' : 'false');
+    if (cadenceInput && values.drumSqCadence != null) {
+      if (document.activeElement !== cadenceInput || sentFrom === cadenceInput) {
+        cadenceInput.value = String(values.drumSqCadence);
+      }
+    }
+  }
+
   // --- Header/content disclosure menus ---
   setupButtonMenu(
     'zoom-menu-trigger',
@@ -3131,6 +3417,26 @@
     'expansion-view-menu-items',
     expansionViewOptions,
     'set_expansion_view',
+    'view',
+    (value) => String(value),
+    () => currentExpansionView
+  );
+  // The Settings section's Confirm OSC Count and Confirm Expansion View (the tool's): what the module
+  // posts back shows what was confirmed.
+  setupButtonMenu(
+    'settings-osc-count-trigger',
+    'settings-osc-count-items',
+    [1, 2, 3, 4, 5, 6, 7, 8],
+    'confirm_osc_count',
+    'count',
+    (n) => `${n} OSC${n === 1 ? '' : 's'}`,
+    () => null
+  );
+  setupButtonMenu(
+    'settings-expansion-view-trigger',
+    'settings-expansion-view-items',
+    expansionViewOptions,
+    'confirm_expansion_view',
     'view',
     (value) => String(value),
     () => currentExpansionView
@@ -3225,8 +3531,9 @@
 
   // Restore focus to whatever the user last interacted with. Falls back
   // to the preset name if the tracked element is no longer in the DOM
-  // (to the browser's group, for something in the browser).
-  function restoreFocus() {
+  // (to the browser's group, for something in the browser). `describedBy`:
+  // an element's id, its description until it leaves (focusTargetDescribed).
+  function restoreFocus(describedBy) {
     const el = lastFocusedId ? $(lastFocusedId) : lastFocusedEl;
     const contentFallback = $('content-browser-group');
     const presetFallback = $('preset-name');
@@ -3236,19 +3543,55 @@
     ) ? contentFallback : presetFallback;
     const target = (el && document.contains(el) && !el.disabled &&
                     el.offsetParent !== null) ? el : fallback;
+    if (describedBy) return focusTargetDescribed(target, describedBy);
     return focusTarget(target);
   }
 
   // --- module → page ---
   // Every message is data: the state, whole; an error for the error region; where the focus goes;
-  // or that it goes back where it was. Then the page asks for its state: it starts with nothing.
+  // that it goes back where it was; or the settings. Then the page asks for its state and its
+  // settings: it starts with nothing.
   if (window.platform) {
+    // What the heading shows of the state last applied, echoed to the module's log by its number —
+    // once applied, and again when the page is shown — so that a log says whether the page showed
+    // what was posted, and whether it was hidden then (the developer's Mac test of 2026-10-31: the
+    // heading heard after Next was not in the log; mt-verified, finding 3); and the browser's
+    // heading, whether its section is shown, and whether the page had the keyboard as it applied it
+    // (the developer's Mac test of 2026-11-11: the expansion missing from the browser's heading, and
+    // the name after Next not heard).
+    let appliedSeq = null;
+    const echoApplied = () => {
+      if (appliedSeq == null) return;
+      const browser = $('open-expansion-name');
+      const browserSection = $('open-expansion-section');
+      post({
+        kind: 'applied',
+        seq: appliedSeq,
+        heading: $('preset-name') ? $('preset-name').textContent : '',
+        browser: browser ? browser.textContent : '',
+        browserShown: browserSection ? !browserSection.hidden : false,
+        focused: document.hasFocus(),
+        visible: document.visibilityState === 'visible'
+      });
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') echoApplied();
+    });
     window.platform.onmessage = (message) => {
       if (!message || typeof message !== 'object') return;
-      if (message.kind === 'state') applyState(message.state || {});
+      if (message.kind === 'state') {
+        applyState(message.state || {});
+        appliedSeq = readInt(message.seq);
+        echoApplied();
+      }
       else if (message.kind === 'error') showError(message.text, message.focus === true);
-      else if (message.kind === 'focus') focusElementById(message.id);
-      else if (message.kind === 'restoreFocus') restoreFocus();
+      else if (message.kind === 'focus') {
+        if (message.described === true) focusDescribed(message.id);
+        else if (message.describedBy) focusDescribed(message.id, message.describedBy);
+        else focusElementById(message.id);
+      }
+      else if (message.kind === 'restoreFocus') restoreFocus(message.describedBy);
+      else if (message.kind === 'settings') applySettings(message);
     };
     post({ action: 'ready' });
   } else {

@@ -14,6 +14,8 @@ Where the words actually come out — a screen reader, a speech engine, or Voice
 
 **Braille goes with it.** There is no separate call for a braille display, and that is deliberate rather than an omission: on macOS there is no separate channel to have one for, because VoiceOver brailles whatever it is told to say. A `host.braille` would do something on one platform and nothing on the other, which is an API making a promise it cannot keep. So a line that is spoken is also written to the display, wherever the screen reader has one — on Windows through a single call that does both, on macOS because it always did.
 
+**What each call answers** is under its **Returns**, and what it can fail with under its **Errors** ([Reading an Errors table](./errors.md#reading-an-errors-table)). Only [`use`](#host-speech-use) can answer an [error value](./errors.md). Every other call here answers its value and nothing else. A message may change between versions; its code does not. Two raises are not repeated at each entry. One is the capability gate, for a module that did not declare `speech`. The other is `stopped by the host: …`, once the module has run too long ([the limits](../module-runtime-and-lifecycle.md#limits)).
+
 ## What to declare {#declare}
 
 A module that uses this names it in its manifest:
@@ -27,7 +29,7 @@ See [what that list is and is not](./index.md#capabilities).
 
 ## host.speech.output(text, opts?) {#host-speech-output}
 
-**Signature:** `host.speech.output(text: string, opts: { interrupt: boolean? }?)` → `nil`
+**Signature:** `host.speech.output(text: string | Error, opts: { interrupt: boolean? }?)` → nothing
 
 Speaks `text`, cutting off what is being said unless `opts.interrupt` is `false`. Leaving `opts` out, passing `{}` and passing `{ interrupt = nil }` all interrupt; `false` queues behind what is being said. Output is **not** echoed to the console — a screen reader reading the terminal would double the speech. The call itself does not check whether the module is enabled: a disabled module's callbacks are not called, but its entry file still runs at load, and a line spoken there is heard.
 
@@ -36,15 +38,32 @@ host.speech.output("Reverb enabled")
 host.speech.output("loading...", { interrupt = false })  -- queue, don't cut off
 -- A value read from a data file may be absent; nil interrupts, as leaving it out does.
 host.speech.output(item.name, { interrupt = pack.interrupt })
+-- An error value is spoken as its message.
+host.speech.output(host.errors.new("not_found", "no preset of that name"))
 ```
 
-**Nothing the speech engine does raises; wrong arguments do.** A screen reader that refuses a line, stops answering or is not running, and a voice that fails to open, end in the line going another way or in a log line — never in an error in the module's key handler. The arguments are checked at the call, and these raise: a `text` that is not a string — a number is accepted and spoken as its digits, `nil`, a boolean or a table raise — or a string that is not valid UTF-8; an `opts` that is neither a table nor `nil`; and an `interrupt` that is not `true`, `false` or `nil` (`{ interrupt = 1 }` raises `host.speech.output: interrupt is true or false, not a number`).
+**Nothing the speech engine does raises; wrong arguments do.** A screen reader that refuses a line, stops answering or is not running, and a voice that fails to open, end in the line going another way or in a log line — never in an error in the module's key handler. The arguments are checked at the call (see [Errors](#host-speech-output-errors)).
 
 **Cost.** The call hands the line to a speech thread and returns; it does not wait for the line to be said. It runs on the main thread, like every Lua call.
 
 `interrupt` governs the platform's own queue. On the VoiceOver path, whether an announcement also cuts off what VoiceOver is saying for its own reasons is VoiceOver's decision, not one this API can make.
 
-### Windows
+### Returns {#host-speech-output-returns}
+
+Nothing: the call returns no value, at once. Where the line went, and whether it was said, is not reported to the module. The log says where speech goes whenever that changes.
+
+### Errors {#host-speech-output-errors}
+
+None. It never answers an error value.
+
+**Raises** for a mistake in the call:
+
+- a `text` that is not a string. A number is accepted and spoken as its digits, and an [error value](./errors.md#error-values) as its message, never its `detail`. `nil`, a boolean and any other table raise.
+- a string that is not valid UTF-8.
+- an `opts` that is neither a table nor `nil`.
+- an `interrupt` that is not `true`, `false` or `nil`: `{ interrupt = 1 }` raises `host.speech.output: interrupt is true or false, not a number`.
+
+### Windows {#host-speech-output-windows}
 
 The line goes to the running screen reader if there is one (NVDA, JAWS, ZoomText, ZDSR, PC-Talker, Boy PC Reader or Sense Reader) and **Speak through the screen reader** is ticked in the Application settings tab, as it is by default; otherwise to OneCore, or SAPI where OneCore cannot open. Speech reaches them through prism, compiled into the application, so nothing has to be installed alongside it. What is spoken also reaches a **braille display**, unless **Also send what is said to a braille display** is unticked in the Application settings tab. An empty text, or one of spaces only, says nothing.
 
@@ -61,7 +80,7 @@ None of this runs on the main thread. A look is estimated at about 50 ms of the 
 
 The log says what happened: which reader refused a line and prism's error for it (`JAWS refused a line (prism error 9: Internal backend error, …)`); at start-up with none open, `no screen reader would open` — the start-up look cannot tell a reader that is not running from one that runs and refuses; what the search's first look found (`JAWS is running but would not open (…)`, `ZDSR would not open (…); some of its processes run, but they include its background services…`, or `no screen reader is running`); when that changes; when the pace drops, to 10 or to 30 seconds; the reader once it opens — `back to JAWS` after a refusal or a stall, `JAWS is open now` for a search that began at start-up, `speaking through JAWS` after the box was ticked; and that the search stopped when the setting was unticked.
 
-### macOS
+### macOS {#host-speech-output-macos}
 
 The line goes to the platform's own voice, unless **Speak through VoiceOver** is ticked in the Application settings tab. Ticked, the line goes to VoiceOver and arrives in the user's voice, at their rate, and **on their braille display**, which nothing else can do. Every call also asks macOS whether VoiceOver is running, a lookup in its list of running applications by bundle identifier.
 
@@ -114,13 +133,24 @@ end
 
 The answer is a snapshot from a moment ago and a fresh look is started behind it, so the call costs microseconds rather than the 35 ms a look takes — every callback, captured key and hotkey waits for the event loop, and a look while a speech engine is opening was measured at 2.7 seconds. For "which screen readers are running" a moment-old answer is the right kind: it changes when somebody starts or quits one, not between two lines of Luau.
 
-**It can be empty just after start-up, and that is not the same as "nothing can speak here."** The first snapshot is taken behind the scenes rather than at launch, deliberately — a session that says nothing should not pay for opening a synthesiser — so a module that asks immediately may be told there is nothing. Measured: on one macOS machine the list arrived after 282 ms, while on one Windows machine two consecutive runs took 500 ms and **5500 ms** before a plain voice could be chosen. A module that picks a voice should keep looking rather than ask once and believe the answer; `tools/speech-probe` is written that way and says how long it waited.
+**It can be empty just after start-up, and that is not the same as "nothing can speak here."** The first snapshot is taken behind the scenes rather than at launch, deliberately — a session that says nothing should not pay for opening a synthesiser — so a module that asks immediately may be told there is nothing (on a Mac, nothing but `voiceover`). Measured: on one macOS machine the list arrived after 282 ms, while on one Windows machine two consecutive runs took 500 ms and **5500 ms** before a plain voice could be chosen. A module that picks a voice should keep looking rather than ask once and believe the answer; `tools/speech-probe` is written that way and says how long it waited.
 
-### Windows
+### Returns {#host-speech-engines-returns}
+
+A new list at every call, one table per engine, `{ id, name, screenReader, available }`, in the order the platform sections give. Never `nil`.
+
+- Just after start-up the list may not be read yet (above). On Windows it is then `{}`. On a Mac it then holds `voiceover` alone, until the installed voices are read.
+- On the build for other systems, always `{}`.
+
+### Errors {#host-speech-engines-errors}
+
+None. It never answers an error value. It never raises.
+
+### Windows {#host-speech-engines-windows}
 
 Nine entries once the list has filled, always the same nine, because they are what the application was compiled to reach: `nvda`, `jaws`, `zoomtext`, `zdsr`, `pctalker`, `boypcreader`, `sensereader` — and `sapi` and `onecore`, which are Windows itself and therefore always available. Before it has filled there are none; see above.
 
-### macOS
+### macOS {#host-speech-engines-macos}
 
 `voiceover` first, then every installed system voice by its AVFoundation identifier —
 `com.apple.voice.compact.en-GB.Daniel` and its like. Those identifiers are stable across
@@ -142,18 +172,19 @@ is what the "Offer my Personal Voice to modules" switch does.
 
 ## host.speech.use(id) {#host-speech-use}
 
-**Signature:** `host.speech.use(id: string?)` → `boolean`
+**Signature:** `host.speech.use(id: string?)` → `true`, or `false, Error`
 
-Chooses what speaks for **this module**. `nil` returns it to the ordinary path.
+Chooses what speaks for **this module**. `nil` returns it to the ordinary path, and always answers `true`. Windows and macOS only: on the build for other systems, `host.speech.use` and [`host.speech.engine`](#host-speech-engine) are `nil`.
 
 ```luau
 -- A module that wants its own voice, so its announcements are not mistaken for the reader's
-if not host.speech.use("sapi") then
-  host.log.info("SAPI is not available here; staying with the usual voice")
+local ok, err = host.speech.use("sapi")
+if not ok and err.code ~= host.errors.NOT_READY then -- not_ready: ask again in a moment
+  host.log.info("staying with the usual voice: " .. err)
 end
 ```
 
-Returns `false` when the engine is not there — unknown to this build, or a screen reader that is not running. It refuses rather than accepting and quietly speaking somewhere else, because a call that reports success and does something different is a promise not kept.
+It refuses rather than accepting and quietly speaking somewhere else, because a call that reports success and does something different is a promise not kept.
 
 **The choice belongs to the module VM**, which is the unit this API can honestly promise. `host.speech` falls through to the VM owner rather than to the module that defined the code, so a `use` written inside a shared framework belongs to whichever module inherited it — and that is the module somebody installed and enabled, which makes it the right owner of the decision.
 
@@ -161,13 +192,30 @@ Two things worth knowing before reaching for it. The first line after a choice m
 
 A chosen engine that later stops answering falls through to the ordinary path rather than to silence.
 
-### Windows
+### Returns {#host-speech-use-returns}
 
-Any id from `host.speech.engines()` that reports `available`.
+- `true` — the choice is made: this module's next line goes to that engine. `host.speech.use(nil)` always answers `true`, and the module is back on the ordinary path.
+- `false, err` — the engine is not there, and the choice is left as it was. `err.code` is one of the codes under Errors.
 
-### macOS
+### Errors {#host-speech-use-errors}
 
-Any id from `host.speech.engines()` that reports `available`, including `voiceover`.
+None of these is raised. Each comes as the second value.
+
+| code | arrives | when | message | platform |
+|---|---|---|---|---|
+| `not_found` | return | No engine of this build, nor any voice in the list, has that id. | `no speech engine '…' in this build` | both |
+| `not_ready` | return | The list has not been read since the application started (see [`engines`](#host-speech-engines)), and the id is one it may hold: on Windows one of the nine this build reaches, on a Mac any id but `voiceover`. Ask again in a moment. | `the speech engines are not known yet` | both |
+| `unavailable` | return | The engine is listed and cannot take a line now: a screen reader that is not running, or `voiceover` while VoiceOver is not running. The message names it as `engines` does, such as `'NVDA' is not running`. | `'…' is not running` | both |
+
+**Raises** for a mistake in the call: an `id` that is neither a string, a number nor `nil`. A number is taken as its digits.
+
+### Windows {#host-speech-use-windows}
+
+Any id from `host.speech.engines()` that reports `available`. Before the list has filled, an id of the nine this build reaches is `not_ready` and any other is `not_found`.
+
+### macOS {#host-speech-use-macos}
+
+Any id from `host.speech.engines()` that reports `available`, including `voiceover`; `voiceover` while VoiceOver is not running is `unavailable`. Before the installed voices are read, the list holds `voiceover` alone, and any other id is `not_ready`.
 
 There is no per-voice worker here, unlike Windows: a voice is a property of each utterance
 rather than of the synthesiser, so choosing one costs nothing and the first line after a
@@ -195,4 +243,13 @@ host.log.info(mine and ("speaking through " .. mine) or "speaking the usual way"
 ```
 
 It answers what was **chosen**, not what is currently speaking: a choice that cannot be honoured falls through silently to the ordinary path, and this call still reports the choice. What is actually speaking is a question for the log, which names the voice as it opens.
+
+### Returns {#host-speech-engine-returns}
+
+- A string — the id this module chose with [`use`](#host-speech-use), as [`engines`](#host-speech-engines) lists it.
+- `nil` — it chose none, or chose `nil` since.
+
+### Errors {#host-speech-engine-errors}
+
+None. It never answers an error value. It never raises.
 

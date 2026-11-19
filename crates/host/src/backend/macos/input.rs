@@ -19,8 +19,11 @@
 //! control that was tracking the drag simply never learns that it moved.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use objc2_application_services::AXIsProcessTrusted;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGError, CGEvent, CGEventField, CGEventFlags, CGEventSource,
@@ -28,8 +31,10 @@ use objc2_core_graphics::{
     CGScrollEventUnit, CGWarpMouseCursorPosition,
 };
 
-use super::{keys, post_click};
-use crate::backend::MouseButton;
+use super::front_memory::Presses;
+use super::{click_notes, keys, post_click};
+use crate::backend::{KeyRefusal, MouseButton};
+use crate::errors::{input, HostError};
 
 /// The event field AppKit's own mouse events carry their window's number in, and reads it from:
 /// 51, `kCGSEventWindowIDField` — private, named in no SDK header; WebKit's
@@ -47,6 +52,46 @@ const WINDOW_ID_FIELD: CGEventField = CGEventField(51);
 /// receiving application as one the user is holding. Neither is the per-application cached
 /// state that `GetKeyState` was on Windows and that cost a day of debugging there.
 const SESSION: CGEventSourceStateID = CGEventSourceStateID::CombinedSessionState;
+
+/// The mouse buttons the host holds down with `mouse_down`, each with the application its press went
+/// to, until the host lets go of that button ([`press_held_in`]).
+static PRESSES: Presses = Presses::new();
+
+/// The number of the press the host holds down in application `pid`, if it holds one: a button it
+/// pressed there with `mouse_down` and has not let go of since — with `mouse_up`, or a click, a drag
+/// or a double-click of the same button — and that is down in the session now, so that one the
+/// user's own hand let go of is not. The frontmost-window question is not put to that application
+/// meanwhile (`ax::active_window`, `front_memory::front_question`). Three atomic loads, and the
+/// session's button state for a press in `pid`: no call into any application. Any thread.
+pub(super) fn press_held_in(pid: i32) -> Option<u32> {
+    PRESSES.holding(pid, |b| CGEventSource::button_state(SESSION, cg_button(&b)))
+}
+
+/// A read of where the keyboard is in application `pid` went without its window, not asked for while
+/// the host held a press there (`ax::window_focus_chain`): one focus round once the press is let go
+/// ([`focus_due_after_press`], `front_memory::Presses::focus_skipped`).
+pub(super) fn focus_after_press(pid: i32) {
+    PRESSES.focus_skipped(pid);
+}
+
+/// Whether the focus round [`focus_after_press`] wanted is due: once, when the host holds no press in
+/// that application any more, let go of by the host or by the user's hand. Asked by the drain on
+/// every turn (`queue.rs`): one relaxed load while none is wanted, the session's button state while
+/// one is.
+pub(super) fn focus_due_after_press() -> bool {
+    PRESSES.focus_due(|b| CGEventSource::button_state(SESSION, cg_button(&b)))
+}
+
+/// The application a press at (x, y) goes to: the owner of the window the system's hit test names
+/// there, or the application in front where it names none. One copy of the window server's list,
+/// a few milliseconds, on the event loop; 0 for none.
+fn pressed_in(x: i32, y: i32) -> i32 {
+    super::ax::hit_window_at(x, y)
+        .and_then(super::ax::window_owner)
+        .map(|(pid, _)| pid)
+        .or_else(super::ax::frontmost_pid)
+        .unwrap_or(0)
+}
 
 thread_local! {
     /// One event source for the whole session.
@@ -104,30 +149,27 @@ fn source() -> Option<CFRetained<CGEventSource>> {
     })
 }
 
-static POST_ACCESS_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The post-event access last said (`post_click::PostAccess`, as a number: 0 nothing said yet).
+static POST_ACCESS_SAID: AtomicU8 = AtomicU8::new(0);
 
-/// Records once, in the log, whether this process may synthesise input at all.
+/// Records in the log whether this process may synthesise input — at the first event posted, and
+/// again whenever the answer changes, so a grant made during the run is seen.
 ///
 /// `CGEventPost` returns nothing — not a status, not an error — so from in here a refused
 /// event and a delivered one are the same call. The only thing that can be asked is whether
 /// the permission is present, and a tester whose clicks do nothing needs that one sentence
-/// in the log more than anything else this file could record. Asked lazily, on the first
-/// event actually posted, so the answer in the log is the state at the moment it mattered
-/// rather than at startup.
-fn note_post_access_once() {
-    if POST_ACCESS_LOGGED.swap(true, Ordering::Relaxed) {
-        return;
+/// in the log more than anything else this file could record. Asked lazily, at every event
+/// posted, so the answer in the log is the state at the moment it mattered rather than at startup.
+/// By both checks (`PostAccess`): the post-event check alone went on answering "denied" in a process
+/// granted Accessibility during its run (the second Mac test, 2026-10-24), and said "restart" to a
+/// tester whose clicks then worked. Answers what it found.
+fn note_post_access() -> post_click::PostAccess {
+    let access = post_click::PostAccess::of(CGPreflightPostEventAccess(), unsafe { AXIsProcessTrusted() });
+    let code = access as u8 + 1;
+    if POST_ACCESS_SAID.swap(code, Ordering::Relaxed) != code {
+        crate::logging::line("macos", access.line());
     }
-    if CGPreflightPostEventAccess() {
-        crate::logging::line("macos", "input: post-event access granted");
-    } else {
-        crate::logging::line(
-            "macos",
-            "input: post-event access DENIED — every synthesised click and keystroke from here \
-             on will be discarded by the window server without a word. Grant this application \
-             Accessibility under System Settings > Privacy & Security and restart it.",
-        );
-    }
+    access
 }
 
 /// Posts one event into the session, at the same place hardware enters it.
@@ -136,7 +178,7 @@ fn note_post_access_once() {
 /// including our own — which is exactly the behaviour Windows has with `SendInput`, and
 /// exactly the reason `key_post` exists.
 fn post(event: &CGEvent) {
-    note_post_access_once();
+    note_post_access();
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
 }
 
@@ -199,9 +241,11 @@ fn held_button() -> Option<MouseButton> {
     }
 }
 
-/// Builds and posts one mouse event. `clicks` sets the click-state field, which is what
-/// distinguishes a press from the tail of a double-click; a plain click wants 1.
-fn post_mouse(etype: CGEventType, x: i32, y: i32, button: CGMouseButton, clicks: Option<i64>) {
+/// Builds one mouse event, for a call to post with the others it makes once every one of them is
+/// built: a call whose event the system would not make posts nothing, and so never leaves a
+/// button down (`post_all`). `clicks` sets the click-state field, which is what distinguishes a
+/// press from the tail of a double-click; a plain click wants 1.
+fn mouse_event(etype: CGEventType, x: i32, y: i32, button: CGMouseButton, clicks: Option<i64>) -> Result<CFRetained<CGEvent>, HostError> {
     let point = CGPoint::new(x as f64, y as f64);
     let src = source();
     match CGEvent::new_mouse_event(src.as_deref(), etype, point, button) {
@@ -223,28 +267,35 @@ fn post_mouse(etype: CGEventType, x: i32, y: i32, button: CGMouseButton, clicks:
                     n,
                 );
             }
-            post(&event);
+            Ok(event)
         }
-        None => crate::logging::line(
-            "macos",
-            &format!(
-                "CGEventCreateMouseEvent(type {}) returned NULL at {x},{y}; that mouse event was \
-                 not sent",
-                etype.0
-            ),
-        ),
+        None => {
+            crate::logging::line(
+                "macos",
+                &format!("CGEventCreateMouseEvent(type {}) returned NULL at {x},{y}; nothing of that input was sent", etype.0),
+            );
+            let said = format!("CGEventCreateMouseEvent(type {}) returned NULL; nothing was sent", etype.0);
+            Err(HostError::with(&input::NULL_MOUSE_SENT, said))
+        }
     }
 }
 
-/// Moves the pointer to `(x, y)` and posts the movement, choosing the drag form of the event
-/// when a button is held.
-fn glide_to(x: i32, y: i32) {
+/// Posts a call's events, every one of them built already: `CGEventPost` answers nothing, so once
+/// they are built nothing of the call can fail.
+fn post_all(events: &[CFRetained<CGEvent>]) {
+    for event in events {
+        post(event);
+    }
+}
+
+/// The movement to `(x, y)`, the drag form of the event when a button is held.
+fn glide_event(x: i32, y: i32) -> Result<CFRetained<CGEvent>, HostError> {
     match held_button() {
         Some(b) => {
             let (_, _, dragged) = button_events(&b);
-            post_mouse(dragged, x, y, cg_button(&b), Some(1));
+            mouse_event(dragged, x, y, cg_button(&b), Some(1))
         }
-        None => post_mouse(CGEventType::MouseMoved, x, y, CGMouseButton::Left, None),
+        None => mouse_event(CGEventType::MouseMoved, x, y, CGMouseButton::Left, None),
     }
 }
 
@@ -269,12 +320,53 @@ pub fn cursor_pos() -> (i32, i32) {
     }
 }
 
-pub fn mouse_move(x: i32, y: i32) {
+pub fn mouse_move(x: i32, y: i32) -> Result<(), HostError> {
     crate::logging::trace("macos", || format!("mouse_move {x},{y}"));
-    glide_to(x, y);
+    let glide = glide_event(x, y)?;
+    post_all(&[glide]);
+    Ok(())
 }
 
-pub fn mouse_click(x: i32, y: i32, button: MouseButton) {
+/// When this process noted its first click: the origin [`LAST_CLICK`]'s moments are measured from.
+static CLICK_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// The last click through the input, for the activation after it (`click_notes::LastClick`).
+static LAST_CLICK: click_notes::LastClick = click_notes::LastClick::new();
+
+fn since_click_origin() -> Duration {
+    CLICK_ORIGIN.get_or_init(Instant::now).elapsed()
+}
+
+/// A click through the input at (x, y) is about to be posted — `host.input.click` once or twice,
+/// for `window` when the module named one: the window the system's hit test names at the point,
+/// and whether it is the one the click is for, written before the click goes (a popup it opens
+/// could cover the point after it); and the click noted for the activation after it
+/// (`click_notes.rs`). Decides nothing. On the event loop, which the hit test needs: one copy of the
+/// window server's list, a few milliseconds — and, the first time a named window is paired with the
+/// window server's, another (`ax::window_id`).
+pub fn note_click(x: i32, y: i32, window: Option<isize>) {
+    let for_ = match window {
+        Some(handle) => click_notes::For::Window { handle, number: super::ax::window_number_of(handle) },
+        None => click_notes::For::Front(super::ax::frontmost_pid().map(|pid| (pid, super::ax::exe_for_pid(pid)))),
+    };
+    let hit = super::ax::click_hit(x, y);
+    crate::logging::line("input", &click_notes::click_line(x, y, hit.as_ref(), &for_));
+    LAST_CLICK.note(x, y, since_click_origin());
+}
+
+/// For an application `app` (`pid`) that came to the front: how long after this application's last
+/// click — the first activation after each click, and `None` for every other.
+pub(super) fn after_click_line(app: &str, pid: i32) -> Option<String> {
+    let (x, y, ago) = LAST_CLICK.take(since_click_origin())?;
+    Some(click_notes::after_click_line(app, pid, ago, x, y))
+}
+
+/// The last click's point, told to an activation or not; `None` before the first.
+pub(super) fn last_click() -> Option<(i32, i32)> {
+    LAST_CLICK.last()
+}
+
+pub fn mouse_click(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
     crate::logging::trace("macos", || {
         format!("mouse_click {x},{y} {}", button_name(&button))
     });
@@ -286,9 +378,112 @@ pub fn mouse_click(x: i32, y: i32, button: MouseButton) {
     // position they were never told about lands on whatever they still believe is under the
     // pointer. This leg is not asked whether a button is held: a click is by definition not
     // part of a held gesture, and this is the hottest input path in the system.
-    post_mouse(CGEventType::MouseMoved, x, y, CGMouseButton::Left, None);
-    post_mouse(down, x, y, cg, Some(1));
-    post_mouse(up, x, y, cg, Some(1));
+    let built = [
+        mouse_event(CGEventType::MouseMoved, x, y, CGMouseButton::Left, None)?,
+        mouse_event(down, x, y, cg, Some(1))?,
+        mouse_event(up, x, y, cg, Some(1))?,
+    ];
+    post_all(&built);
+    // Its release lets go of the button, held or not.
+    PRESSES.released(button);
+    Ok(())
+}
+
+/// `host.input.click`'s `clicks = 2`: the job for the host's `input-gesture` thread that makes the
+/// double-click there (`double_click.rs`) with a [`Hand`], `hit` the window the system's hit test
+/// named at the point at the call (`ax::hit_window_at`), whose program's windows the hand compares.
+/// `interval` is the user's double-click time, for the line.
+pub fn double_click(x: i32, y: i32, button: MouseButton, hit: Option<u32>, interval: std::time::Duration) -> crate::backend::ActJob {
+    crate::backend::double_click::job(x, y, button, "click states 1 and 2", interval, move || Hand { x, y, button, hit, up: None })
+}
+
+/// A double-click's hand on a Mac (`double_click.rs`), made on the `input-gesture` thread and used
+/// there alone: its events are that thread's, posted from that thread's own event source (`SOURCE`
+/// is per thread), at the HID level as every click here — `CGEventPost` may be called from any
+/// thread.
+///
+/// What makes the pair a double-click is the click state each event carries
+/// (`kCGMouseEventClickState`), as the VPS Avenger control tool posts it (`clicker/driver.py`,
+/// `double_click` and `right_double_click`): 1 on the first press and release, 2 on the second —
+/// Apple: "A click state of 1 represents a single click. A click state of 2 represents a
+/// double-click." It is what AppKit hands a program as the events' `clickCount`. The move primes the
+/// point once, before the first press, as the tool does (`_prime_cursor`): a custom-drawn view that
+/// hit-tests on movement learns where the press is. The modifier flags are cleared, as on every click
+/// here (`mouse_event`). The right button is `RightMouseDown`/`Up` with `CGMouseButton::Right`.
+///
+/// A pair's events are all made before the first of them is posted, so one the system would not make
+/// posts nothing of the pair: the first pair's answers `input::NULL_MOUSE_SENT`, nothing clicked; the
+/// second's `input::DOUBLE_SECOND_NULL`, the first click made. The release is made with its press and
+/// posted [`double_click::PRESS_MS`](crate::backend::double_click::PRESS_MS) later, stamped afresh
+/// first, so the time from press to release is in the events as well as in their delivery. A press
+/// that went out is released when the hand is dropped with its release still owed — the thread
+/// unwinding between the two.
+///
+/// The window at the point is the window server's list's (`ax::listed_window_at`), CG alone, as any
+/// thread may ask it: the hit test a click asks (`NSWindow`'s) is the main thread's, and only its
+/// window's number comes here — its owner is read off each read's own copy of the list.
+struct Hand {
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    /// The window the hit test named at the point at the call, whose program's windows alone are
+    /// compared; `None` where it named none.
+    hit: Option<u32>,
+    /// The release owed: the press of its pair went out, it has not.
+    up: Option<CFRetained<CGEvent>>,
+}
+
+impl crate::backend::double_click::Hand for Hand {
+    fn at_point(&mut self) -> Option<u64> {
+        super::ax::listed_window_at(self.x, self.y, self.hit).map(u64::from)
+    }
+
+    fn press(&mut self, n: u8) -> Result<(), HostError> {
+        let (down, up, _) = button_events(&self.button);
+        let cg = cg_button(&self.button);
+        let (x, y) = (self.x, self.y);
+        let clicks = Some(i64::from(n));
+        // The second pair's event not made: the first click was.
+        let make = |etype: CGEventType, b: CGMouseButton, clicks: Option<i64>| {
+            mouse_event(etype, x, y, b, clicks).map_err(|e| {
+                if n == 1 {
+                    e
+                } else {
+                    let said = format!("CGEventCreateMouseEvent(type {}) returned NULL for the second click; the first click was made", etype.0);
+                    HostError::with(&input::DOUBLE_SECOND_NULL, said)
+                }
+            })
+        };
+        let mut built = Vec::with_capacity(2);
+        if n == 1 {
+            built.push(make(CGEventType::MouseMoved, CGMouseButton::Left, None)?);
+        }
+        built.push(make(down, cg, clicks)?);
+        let release = make(up, cg, clicks)?;
+        post_all(&built);
+        self.up = Some(release);
+        Ok(())
+    }
+
+    fn release(&mut self, _n: u8) -> Result<(), HostError> {
+        if let Some(up) = self.up.take() {
+            // Stamped now: it was made with its press, PRESS_MS ago. A snapshot of the input state
+            // carries the moment it was made, in the events' own unit, as `cursor_pos` reads it.
+            if let Some(now) = CGEvent::new(None) {
+                CGEvent::set_timestamp(Some(&up), CGEvent::timestamp(Some(&now)));
+            }
+            post(&up);
+            // On the `input-gesture` thread; the record is atomics.
+            PRESSES.released(self.button);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Hand {
+    fn drop(&mut self) {
+        let _ = crate::backend::double_click::Hand::release(self, 0);
+    }
 }
 
 /// `host.input.click`'s `via = "post"`: the move, the press and the release at (x, y) handed to the
@@ -306,12 +501,13 @@ pub fn mouse_click(x: i32, y: i32, button: MouseButton) {
 /// warped to the point with `move_pointer`; then the three posts, back to back. Never sleeps, and
 /// never waits for the program: a post is a message into its event stream.
 ///
-/// The modifier flags are cleared, as on every click here (`post_mouse`): a Control held from the
+/// The modifier flags are cleared, as on every click here (`mouse_event`): a Control held from the
 /// hotkey that asked for the click would make it a secondary click.
-pub fn post_click(window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<String, String> {
-    note_post_access_once();
-    if !CGPreflightPostEventAccess() {
-        return Err(post_click::NO_POST_ACCESS.to_string());
+pub fn post_click(window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<String, HostError> {
+    // Refused only where neither check allows it: the post-event check's "denied" with
+    // Accessibility granted refuses nothing (`PostAccess`).
+    if note_post_access().refuses() {
+        return Err(HostError::of(&input::NO_POST_ACCESS));
     }
     let target = super::ax::post_target(window, x, y)?;
     let at = post_click::window_location(x, y, target.bounds);
@@ -323,7 +519,8 @@ pub fn post_click(window: isize, x: i32, y: i32, button: MouseButton, move_point
     let mut built = Vec::with_capacity(3);
     for (etype, b, clicks) in [(CGEventType::MouseMoved, CGMouseButton::Left, None), (down, cg, Some(1)), (up, cg, Some(1))] {
         let Some(event) = CGEvent::new_mouse_event(src.as_deref(), etype, point, b) else {
-            return Err(format!("CGEventCreateMouseEvent(type {}) returned NULL; nothing was posted", etype.0));
+            let said = format!("CGEventCreateMouseEvent(type {}) returned NULL; nothing was posted", etype.0);
+            return Err(HostError::with(&input::NULL_MOUSE_EVENT, said));
         };
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         let set = |field: CGEventField, value: i64| CGEvent::set_integer_value_field(Some(&event), field, value);
@@ -339,7 +536,7 @@ pub fn post_click(window: isize, x: i32, y: i32, button: MouseButton, move_point
         set(CGEventField::EventSourceUserData, post_click::POSTED_CLICK_MARK);
         // Last: the place in the window, which nothing set after it may move.
         if !super::ffi::set_window_location(&event, CGPoint::new(at.0, at.1)) {
-            return Err(post_click::NO_WINDOW_LOCATION.to_string());
+            return Err(HostError::of(&input::NO_WINDOW_LOCATION));
         }
         built.push(event);
     }
@@ -373,47 +570,58 @@ fn warp(point: CGPoint) -> Result<bool, i32> {
     }
 }
 
-pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) {
+pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) -> Result<(), HostError> {
     crate::logging::trace("macos", || {
         format!("mouse_drag {x1},{y1} -> {x2},{y2} {}", button_name(&button))
     });
     let (down, up, dragged) = button_events(&button);
     let cg = cg_button(&button);
-    glide_to(x1, y1);
-    post_mouse(down, x1, y1, cg, Some(1));
     // No dwell between the press and the move, matching Windows. The single intermediate
     // drag event is what a scrollbar needs; a control that only reveals itself after a
     // sustained press is served by `mouse_down`/`mouse_up` and a timer instead, which is
     // the whole reason those two exist separately.
-    post_mouse(dragged, x2, y2, cg, Some(1));
-    post_mouse(up, x2, y2, cg, Some(1));
+    let built = [
+        glide_event(x1, y1)?,
+        mouse_event(down, x1, y1, cg, Some(1))?,
+        mouse_event(dragged, x2, y2, cg, Some(1))?,
+        mouse_event(up, x2, y2, cg, Some(1))?,
+    ];
+    post_all(&built);
+    PRESSES.released(button);
+    Ok(())
 }
 
-pub fn mouse_down(x: i32, y: i32, button: MouseButton) {
+pub fn mouse_down(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
     crate::logging::trace("macos", || {
         format!("mouse_down {x},{y} {}", button_name(&button))
     });
     let (down, _, _) = button_events(&button);
-    glide_to(x, y);
-    post_mouse(down, x, y, cg_button(&button), Some(1));
+    let built = [glide_event(x, y)?, mouse_event(down, x, y, cg_button(&button), Some(1))?];
+    // Where it lands, asked before it goes: the press could bring another window over the point.
+    let pid = pressed_in(x, y);
+    post_all(&built);
+    PRESSES.pressed(button, pid);
+    Ok(())
 }
 
-pub fn mouse_up(x: i32, y: i32, button: MouseButton) {
+pub fn mouse_up(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
     crate::logging::trace("macos", || {
         format!("mouse_up {x},{y} {}", button_name(&button))
     });
     let (_, up, _) = button_events(&button);
     // Moving before releasing is what makes "press here, glide there, let go" work when the
-    // caller composes it out of down, a timer and up: `glide_to` sees our own button still
-    // held and posts a drag, so the release lands on a control that has been following the
+    // caller composes it out of down, a timer and up: `glide_event` sees our own button still
+    // held and makes a drag, so the release lands on a control that has been following the
     // pointer all the way rather than on one that never heard it leave.
-    glide_to(x, y);
-    post_mouse(up, x, y, cg_button(&button), Some(1));
+    let built = [glide_event(x, y)?, mouse_event(up, x, y, cg_button(&button), Some(1))?];
+    post_all(&built);
+    PRESSES.released(button);
+    Ok(())
 }
 
-pub fn mouse_scroll(x: i32, y: i32, lines: i32) {
+pub fn mouse_scroll(x: i32, y: i32, lines: i32) -> Result<(), HostError> {
     crate::logging::trace("macos", || format!("mouse_scroll {x},{y} by {lines} line(s)"));
-    glide_to(x, y);
+    let glide = glide_event(x, y)?;
     let src = source();
     // `lines` arrives already converted — see the trait implementation, which is where the
     // two units meet. The trait counts what Windows counts, 120 units to a detent, because
@@ -434,7 +642,7 @@ pub fn mouse_scroll(x: i32, y: i32, lines: i32) {
             // Setting it explicitly means the target does not depend on the move posted just
             // above having been processed first.
             CGEvent::set_location(Some(&event), CGPoint::new(x as f64, y as f64));
-            // Cleared for the same reason `post_mouse` clears, and here because leaving one
+            // Cleared for the same reason `mouse_event` clears, and here because leaving one
             // synthesised mouse event inheriting the chord is worse than leaving all of
             // them: Shift plus a wheel is a horizontal scroll to AppKit and a fine step to
             // several plug-in frameworks, so a module scrolling from its own hotkey handler
@@ -442,12 +650,13 @@ pub fn mouse_scroll(x: i32, y: i32, lines: i32) {
             // caller does that today — both reach `scroll` from bare captures — which is why
             // this is symmetry rather than a fix for something measured.
             CGEvent::set_flags(Some(&event), CGEventFlags::empty());
-            post(&event);
+            post_all(&[glide, event]);
+            Ok(())
         }
-        None => crate::logging::line(
-            "macos",
-            &format!("CGEventCreateScrollWheelEvent2 returned NULL; no scroll sent at {x},{y}"),
-        ),
+        None => {
+            crate::logging::line("macos", &format!("CGEventCreateScrollWheelEvent2 returned NULL; no scroll sent at {x},{y}"));
+            Err(HostError::of(&input::NULL_SCROLL_EVENT))
+        }
     }
 }
 
@@ -470,12 +679,17 @@ static KEY_POST_ROUTE_LOGGED: AtomicBool = AtomicBool::new(false);
 /// `WM_COMMAND` menu driver was deleted for exactly that reason. `AXUIElementPostKeyboardEvent`
 /// would be the per-element route and is not one — it is deprecated, undocumented as to which
 /// element it actually targets, and reported not to work at all on recent systems.
-pub fn key_post(hwnd: isize, key: &str) -> Result<(), String> {
+/// A key name that is not one raises; a key the layout cannot type, a handle that is no window's,
+/// and an event that could not be made are answered.
+pub fn key_post(hwnd: isize, key: &str) -> Result<(), KeyRefusal> {
     let vk = crate::backend::key_to_vk(key).ok_or_else(|| format!("unknown key '{key}'"))?;
-    let code = keys::vk_to_keycode(vk)
-        .ok_or_else(|| format!("key '{key}' (VK {vk:#04x}): {}", keys::why_no_keycode(vk)))?;
+    let code = keys::vk_to_keycode(vk).ok_or_else(|| {
+        let said = format!("key '{key}' (VK {vk:#04x}): {}", keys::why_no_keycode(vk));
+        KeyRefusal::Answer(HostError::with(&input::POST_NO_KEYCODE, said))
+    })?;
     let entry = super::handles::get(hwnd).ok_or_else(|| {
-        format!("key_post: {hwnd} is not a handle this backend issued, so there is no process to post '{key}' to")
+        let said = format!("key_post: {hwnd} is not a handle this backend issued, so there is no process to post '{key}' to");
+        KeyRefusal::Answer(HostError::with(&input::POST_NO_PROCESS, said))
     })?;
     if !KEY_POST_ROUTE_LOGGED.swap(true, Ordering::Relaxed) {
         crate::logging::line(
@@ -491,23 +705,29 @@ pub fn key_post(hwnd: isize, key: &str) -> Result<(), String> {
         );
     }
     let src = source();
+    // Both built before either is posted, so an event the system would not make posts nothing and
+    // leaves no key down.
+    let mut built = Vec::with_capacity(2);
     for is_down in [true, false] {
         match CGEvent::new_keyboard_event(src.as_deref(), code, is_down) {
             Some(event) => {
                 // Cleared rather than inherited. A source built on the hardware state hands
                 // the new event whatever modifiers are physically held, and `key_post` is
                 // called from inside a hotkey callback — that is, while the combination that
-                // triggered it is still down. Melodyne wants a bare F-key, not Alt+F-key.
-                CGEvent::set_flags(Some(&event), CGEventFlags::empty());
-                note_post_access_once();
-                CGEvent::post_to_pid(entry.pid as libc::pid_t, Some(&event));
+                // triggered it is still down. Melodyne wants a bare F-key, not Alt+F-key. A key
+                // of the keypad keeps the keypad's flag, as the keyboard's own event has it.
+                CGEvent::set_flags(Some(&event), CGEventFlags(keys::keypad_flag(code)));
+                built.push(event);
             }
             None => {
-                return Err(format!(
-                    "CGEventCreateKeyboardEvent returned NULL for '{key}' (keycode {code})"
-                ))
+                let said = format!("CGEventCreateKeyboardEvent returned NULL for '{key}' (keycode {code})");
+                return Err(KeyRefusal::Answer(HostError::with(&input::NULL_KEY_EVENT, said)));
             }
         }
+    }
+    note_post_access();
+    for event in &built {
+        CGEvent::post_to_pid(entry.pid as libc::pid_t, Some(event));
     }
     crate::logging::trace("macos", || {
         format!("key_post '{key}' (keycode {code}) to pid {}", entry.pid)
@@ -515,15 +735,17 @@ pub fn key_post(hwnd: isize, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn key_send(combo: &str) -> Result<(), String> {
+/// A spec that does not parse, or a modifier tap, raises; a key the layout cannot type, and an
+/// event that could not be made, are answered.
+pub fn key_send(combo: &str) -> Result<(), KeyRefusal> {
     // The shared parser, so a spec means here what it means to a hotkey: its modifiers are
     // roles, and `keys::MODIFIER_KEYS` makes them Mac keys — `"Ctrl+C"` is Command+C, which
     // copies, as it does on Windows; `"Win+C"` (or `"Meta+C"`) is Control+C.
     let (vk, mask) = crate::backend::parse_key_spec(combo)?;
     if mask & crate::backend::MASK_TAP != 0 {
-        return Err(format!(
+        return Err(KeyRefusal::Mistake(format!(
             "'{combo}' is a modifier tap, which is something to capture, not a key to send"
-        ));
+        )));
     }
 
     // The modifiers become flags on the key event rather than key events of their own, and
@@ -548,13 +770,20 @@ pub fn key_send(combo: &str) -> Result<(), String> {
     // The cost, if a tester finds an application that ignores flag-only modifiers: the fix is
     // to bracket the pair below with `FlagsChanged` events carrying the accumulating and then
     // receding flag set. Nothing else in this file would change.
-    let flags = CGEventFlags(keys::mask_to_cg_flags(mask));
     // The mask also picks the letter table: with Command held (the Ctrl role) a letter is the
     // key the layout's Command table puts it on (`keys::letters_for`).
-    let code = keys::vk_to_keycode_for(vk, mask)
-        .ok_or_else(|| format!("'{combo}' (VK {vk:#04x}): {}", keys::why_no_keycode(vk)))?;
+    let code = keys::vk_to_keycode_for(vk, mask).ok_or_else(|| {
+        let said = format!("'{combo}' (VK {vk:#04x}): {}", keys::why_no_keycode(vk));
+        KeyRefusal::Answer(HostError::with(&input::SEND_NO_KEYCODE, said))
+    })?;
+    // A key of the keypad carries the keypad's flag besides the modifiers', as the keyboard's own
+    // event does: setting the flags replaces the whole set.
+    let flags = CGEventFlags(keys::mask_to_cg_flags(mask) | keys::keypad_flag(code));
 
     let src = source();
+    // Both built before either is posted, so an event the system would not make sends nothing and
+    // leaves no key down.
+    let mut built = Vec::with_capacity(2);
     for is_down in [true, false] {
         match CGEvent::new_keyboard_event(src.as_deref(), code, is_down) {
             Some(event) => {
@@ -563,15 +792,18 @@ pub fn key_send(combo: &str) -> Result<(), String> {
                 // flags disagree with its press as a modifier that was let go early, and some
                 // of them then behave as though it were still held.
                 CGEvent::set_flags(Some(&event), flags);
-                post(&event);
+                // Marked, so that the tap leaves the key-down out of the count that ends a count
+                // of quick repeats (`keys::SEND_MARK`); it takes and matches the key as ever.
+                CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, keys::SEND_MARK);
+                built.push(event);
             }
             None => {
-                return Err(format!(
-                    "CGEventCreateKeyboardEvent returned NULL for '{combo}' (keycode {code})"
-                ))
+                let said = format!("CGEventCreateKeyboardEvent returned NULL for '{combo}' (keycode {code})");
+                return Err(KeyRefusal::Answer(HostError::with(&input::NULL_KEY_EVENT, said)));
             }
         }
     }
+    post_all(&built);
     crate::logging::trace("macos", || {
         format!("key_send '{combo}' -> keycode {code} flags {:#x}", flags.0)
     });
@@ -634,7 +866,9 @@ pub fn pass_on(vk: u32, mask: u8, phys: Option<u16>, strokes: &[crate::backend::
     Ok(())
 }
 
-pub fn type_text(text: &str) {
+/// Every character's down and up built before they are posted, so an event the system would not
+/// make ends the typing between two characters, never inside one: the answer says how far it got.
+pub fn type_text(text: &str) -> Result<(), HostError> {
     // The keyboard layout is bypassed entirely, exactly as `KEYEVENTF_UNICODE` does on
     // Windows: the events carry keycode 0 and a Unicode payload that overrides it, so what
     // arrives is the character asked for rather than whatever the user's current layout puts
@@ -649,6 +883,7 @@ pub fn type_text(text: &str) {
         // nothing. Encoding per character keeps a surrogate pair together in one payload.
         let mut buf = [0u16; 2];
         let units: &[u16] = ch.encode_utf16(&mut buf);
+        let mut pair = Vec::with_capacity(2);
         for is_down in [true, false] {
             match CGEvent::new_keyboard_event(src.as_deref(), 0, is_down) {
                 Some(event) => {
@@ -667,24 +902,23 @@ pub fn type_text(text: &str) {
                             units.as_ptr(),
                         );
                     }
-                    post(&event);
+                    pair.push(event);
                 }
                 None => {
-                    crate::logging::line(
-                        "macos",
-                        &format!(
-                            "CGEventCreateKeyboardEvent returned NULL while typing; {sent} of {} \
-                             characters were sent",
-                            text.chars().count()
-                        ),
+                    let said = format!(
+                        "CGEventCreateKeyboardEvent returned NULL while typing; {sent} of {} characters were sent",
+                        text.chars().count()
                     );
-                    return;
+                    crate::logging::line("macos", &said);
+                    return Err(HostError::with(&input::TEXT_CUT, said));
                 }
             }
         }
+        post_all(&pair);
         sent += 1;
     }
     crate::logging::trace("macos", || format!("type_text sent {sent} character(s)"));
+    Ok(())
 }
 
 /// Are any of Command / Option / Control / Shift held right now? Read from the hardware

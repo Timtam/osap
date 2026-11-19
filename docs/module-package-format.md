@@ -195,8 +195,9 @@ memory_mib = 512   # leave it out for the default, 256
 ```
 
 - **The value** is a whole number from **256 to 2048**; leaving it out means 256. 256 is about
-  thirteen times the largest need measured so far — VPS Avenger with all 124 of its expansion
-  files uses 19 MB — and 2048 is the bound against a mistyped value.
+  thirteen times the largest need measured so far — VPS Avenger with all of its preset
+  database's expansion files: 19 MB with the 124 of 1.0.0, and the 129 of 1.1.0 decode 4 %
+  larger — and 2048 is the bound against a mistyped value.
 - **A wrong value fails the manifest**, as a bad `id` does, wherever the manifest is read: at
   start-up (the folder is skipped, with the reason in the log), on a hot-load, when an install
   or an update works out what it adds — before its review, so nothing is written — and for a
@@ -283,7 +284,10 @@ this context`.
   into [`host.settings`](api/settings.md) — booleans, numbers and strings.
 - **Nothing confines a path to the module.** `host.path`, `host.resource`, `host.sound.play`
   and the image-search paths join a path onto the module's folder as written: `..` is not
-  refused and an absolute path is used as it stands. Only `host.include` checks that a path
+  refused and an absolute path is used as it stands. Where the path leads still matters to what a
+  call answers: a sound, or a template where a call first names it, inside the module's folder
+  that is missing or broken raises, as a mistake in the module, and one outside it is answered
+  `not_found` or `invalid` ([Return or raise](api/errors.md#return-or-raise)). Only `host.include` checks that a path
   stays inside the module, the same way on every platform: a path that leaves it, such as
   `"../other/x.luau"`, is refused (see [its page](api/include.md#host-include)).
 - **Text files are UTF-8, and a byte-order mark is accepted.** Tools such as .NET's

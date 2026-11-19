@@ -9,9 +9,15 @@
 //! Three rules hold for every function here, taken from the Windows implementation because
 //! the host depends on them: never panic and never propagate an error (a failure is `None`,
 //! `false` or empty); bound every traversal by nodes and by depth, since an unbounded walk
-//! against an unresponsive plugin hangs the thread that carries the keyboard; and return
+//! against an unresponsive plugin hangs the event loop every captured key waits for; and return
 //! `None` for an element whose rectangle is collapsed or off-screen, so nothing ever clicks
 //! the centre of a zero-size box.
+//!
+//! **Not known is not "not there".** A module's question (`host.element`, asked through
+//! `element_ask` in `mod.rs`) that met an application that did not answer one of its reads, an
+//! application in the not-answering quarantine, or a walk stopped at its bound, is noted while it
+//! is asked (`question.rs`): what it found stands, nothing found is answered `nil, err`, and a dump
+//! its list so far with why — as UI Automation's answers are on Windows (`uia.rs`).
 //!
 //! Two macOS-specific facts shape the rest.
 //!
@@ -53,14 +59,19 @@ use objc2_core_foundation::{
     CGSize, Type,
 };
 use objc2_core_graphics::{
-    kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
-    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
+    kCGWindowOwnerPID, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+    CGWindowListOption,
 };
 use objc2_foundation::NSString;
 
-use super::budget::Budget;
-use super::front_memory::{Memory, Recall};
+use crate::errors::{element, HostError};
+
+use super::budget::{may_read, Budget, SlowThisTurn, Walk};
+use super::question::not_known;
+use super::front_memory::{front_question, Answer, Memory, Recall};
 use super::handles;
+use super::unanswered;
 use crate::backend::{ControlInfo, DumpNode, WinInfo};
 
 /// How long any one accessibility call may take before it is abandoned, in seconds.
@@ -113,11 +124,15 @@ const CHILDREN_MAX: usize = 256;
 /// 2026-09-04: after its per-call timeout went in, one window still took thirty seconds to
 /// walk, because a budget that counts nodes cannot see a clock.
 ///
-/// **300 ms is not a guess.** It is the figure this file already names as the point past
-/// which macOS stops waiting for the event tap and switches it off — see the pump's own
-/// warning line. A walk that crosses it has already cost the user their keyboard, so there is
-/// nothing to be gained by letting it finish. Twenty times the pump's 15 ms budget, so it
-/// cannot fire on a healthy tree.
+/// **300 ms is what a person waits for one question.** It was first given as the point past
+/// which macOS stops waiting for the event tap and switches it off; the logs measured that point
+/// at about a second, and since 2026-10 the tap answers on a thread of its own, so a walk no longer
+/// holds the keyboard at all (`tap.rs`). What it still holds is the overlay: every captured key,
+/// every hotkey and every spoken line waits on the main thread while it runs, so a walk that has
+/// not found its answer in 300 ms is stopped rather than let finish. Twenty times the pump's 15 ms
+/// budget, so it cannot fire on a healthy tree. It is asked before every read of the walk, not only
+/// as it enters a node (`budget.rs`, `may_read`), so a walk ends at most one read — a
+/// [`MESSAGING_TIMEOUT`] — past it.
 const HOT_DEADLINE: Duration = Duration::from_millis(300);
 
 /// And how long the DIAGNOSTIC dump may take, which is a different trade.
@@ -233,6 +248,10 @@ thread_local! {
     /// When a served-from-memory answer was last written to the log, so the note appears
     /// without one line per pump tick.
     static LAST_REMEMBERED: Cell<Option<Instant>> = const { Cell::new(None) };
+
+    /// The press of the host's whose served window was last written to the log
+    /// ([`note_held`]), so the note appears once per press; 0 before the first.
+    static HELD_SAID: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Records what an application answered, so the next question has a fall-back if it stops.
@@ -354,6 +373,44 @@ fn note_remembered(pid: i32, age: Duration) {
     }
 }
 
+/// Says that an answer came out of memory because the host holds a mouse button down in the
+/// application (press `press`, `input::press_held_in`) — once per press, at line level for the
+/// reason `note_remembered` gives: the window served may since have moved.
+fn note_held(pid: i32, age: Duration, press: u32) {
+    if HELD_SAID.with(|s| s.replace(press)) == press {
+        return;
+    }
+    crate::logging::line(
+        "macos",
+        &format!(
+            "active_window: not asking {} (pid {pid}) while the host holds a mouse button down in \
+             it — serving the window it last described, {} ms ago, until the button is let go",
+            exe_for_pid(pid),
+            age.as_millis()
+        ),
+    );
+}
+
+/// Whether to leave the frontmost-window question unasked of `pid` because the host holds a mouse
+/// button down in it (`input::press_held_in`): the application is following the host's own press in
+/// its tracking loop then, and answers late — 961 and 985 ms on the developer's Mac test
+/// (2026-11-11), Logic during VPS Avenger's amount gesture. Traced, as `skip_busy` is: it is asked
+/// on every tick. For the questions that are never answered from memory; `active_window` serves
+/// the remembered window instead (`front_memory::front_question`).
+fn not_while_held(pid: i32, what: &str) -> bool {
+    let Some(press) = super::input::press_held_in(pid) else {
+        return false;
+    };
+    crate::logging::trace("macos", || {
+        format!(
+            "{what}: not asking {} (pid {pid}) which window is in front while the host holds press \
+             {press} down in it",
+            exe_for_pid(pid)
+        )
+    });
+    true
+}
+
 /// How long an application that failed to answer is left alone.
 ///
 /// Long enough that a wedged plugin cannot dominate the pump, short enough that one that
@@ -368,12 +425,15 @@ fn note_remembered(pid: i32, age: Duration) {
 pub(super) const BUSY_PENALTY: Duration = Duration::from_millis(5000);
 
 /// Note that an application is not answering. Also fed by a refused observer subscription
-/// (`watch::create_observer`), which asks the same process the same way.
+/// (`watch::create_observer`), which asks the same process the same way. Inside a module's
+/// question it makes that question "not known" (`question.rs`).
 pub(super) fn note_busy(pid: i32) {
     if pid > 0 {
         BUSY_UNTIL.with(|b| b.borrow_mut().insert(pid, Instant::now() + BUSY_PENALTY));
+        not_known(HostError::of(&element::NOT_ANSWERING));
     }
 }
+
 
 /// Is this application still in the penalty box? Expired entries are dropped as they are
 /// found, so the map cannot grow beyond the applications that have recently misbehaved.
@@ -389,6 +449,21 @@ pub(super) fn is_busy(pid: i32) -> bool {
             None => false,
         }
     })
+}
+
+/// When the quarantine of `pid` ends, while it is in one: the instant [`is_busy`] answers `false`
+/// from.
+fn busy_until(pid: i32) -> Option<Instant> {
+    BUSY_UNTIL.with(|b| b.borrow().get(&pid).copied().filter(|until| *until > Instant::now()))
+}
+
+/// A read of where the keyboard is was skipped for `pid`'s quarantine, or failed into it: one focus
+/// round is armed for the moment the quarantine ends (`queue::arm_after_busy`), so where the
+/// keyboard went meanwhile is read once the application answers. Nothing while it is not in one.
+fn focus_after_busy(pid: i32) {
+    if let Some(until) = busy_until(pid) {
+        super::queue::arm_after_busy(until);
+    }
 }
 
 /// Whether to give up on a call into an application that is not answering.
@@ -424,6 +499,9 @@ fn skip_busy(pid: i32, what: &str) -> bool {
 /// `APIDisabled` means the Accessibility permission was never granted and *every* call from
 /// now on will fail the same way, and `CannotComplete` means the plugin is not answering.
 /// A tester who can only send us a log file needs those three to read differently.
+///
+/// Inside a walk, each `CannotComplete` is also counted with its element, for the walk's own line
+/// (`unanswered.rs`): this line names neither, and says one in five seconds at most.
 fn note_error(err: AXError, what: &str) {
     match err {
         AXError::AttributeUnsupported | AXError::NoValue | AXError::ActionUnsupported => {}
@@ -442,6 +520,7 @@ fn note_error(err: AXError, what: &str) {
             }
         }
         AXError::CannotComplete => {
+            unanswered::note(what);
             let now = Instant::now();
             let due = LAST_BUSY
                 .with(|c| c.get())
@@ -545,7 +624,14 @@ pub(super) fn app_element(pid: i32) -> CFRetained<AXUIElement> {
 /// `Ok(None)` from the API (the call succeeded, the value was NULL) and an outright failure
 /// both come back as `None` — no caller in this backend distinguishes them, and the failure
 /// has already been classified into the log by then.
+///
+/// Inside a walk, a read past the walk's deadline is not begun, and is `None` too: the walk ends at
+/// it as at a node past its time (`budget.rs`, `may_read`). Nothing is noted against the
+/// application for it.
 pub(super) fn attribute(el: &AXUIElement, name: &CFString) -> Option<CFRetained<CFType>> {
+    if !may_read() {
+        return None;
+    }
     let mut raw: *const CFType = core::ptr::null();
     let err = unsafe { el.copy_attribute_value(name, NonNull::from(&mut raw)) };
     if err != AXError::Success {
@@ -620,7 +706,8 @@ fn attribute_bool(el: &AXUIElement, name: &CFString) -> Option<bool> {
     v.downcast_ref::<CFNumber>().and_then(|n| n.as_i64()).map(|n| n != 0)
 }
 
-/// The children of an element, capped.
+/// The children of an element, capped. One read through [`attribute`], so a walk past its deadline
+/// does not begin it.
 pub(super) fn children(el: &AXUIElement) -> Vec<CFRetained<AXUIElement>> {
     let Some(v) = attribute(el, a_children()) else {
         return Vec::new();
@@ -662,6 +749,13 @@ fn ax_value_size(v: &AXValue) -> Option<CGSize> {
     let mut out = CGSize::new(0.0, 0.0);
     let ptr = NonNull::from(&mut out).cast::<c_void>();
     unsafe { v.value(AXValueType::CGSize, ptr) }.then_some(out)
+}
+
+/// The error a value holds when it is a failed read's placeholder (`kAXValueAXErrorType`).
+fn ax_value_error(v: &AXValue) -> Option<AXError> {
+    let mut out = AXError::Success;
+    let ptr = NonNull::from(&mut out).cast::<c_void>();
+    unsafe { v.value(AXValueType::AXError, ptr) }.then_some(out)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -739,7 +833,12 @@ pub(super) fn snapshot(el: &AXUIElement) -> Snap {
     snapshot_individually(el)
 }
 
+/// Not begun past the deadline of the walk it is made in (`budget.rs`, `may_read`); the single reads
+/// it falls back to are not either, so a node a walk reaches after its time is not read at all.
 fn snapshot_batched(el: &AXUIElement) -> Option<Snap> {
+    if !may_read() {
+        return None;
+    }
     let keys = snap_keys();
     let mut raw: *const CFArray = core::ptr::null();
     // Options 0 (not StopOnError): an element that lacks one attribute still answers for
@@ -773,6 +872,17 @@ fn snapshot_batched(el: &AXUIElement) -> Option<Snap> {
             ),
         );
         return None;
+    }
+    // The call succeeded, but a slot can hold the error of its own read (options 0, above): one the
+    // application could not complete is counted for the walk's line, as `note_error` counts a read
+    // made alone (`unanswered.rs`).
+    for i in 0..SNAP_ATTRS {
+        let failed = typed.get(i).and_then(|v| v.downcast_ref::<AXValue>().and_then(ax_value_error));
+        if failed == Some(AXError::CannotComplete) {
+            if let Some(name) = keys.get(i) {
+                unanswered::note(&name.to_string());
+            }
+        }
     }
 
     let text = |i: usize| -> String {
@@ -904,6 +1014,15 @@ pub(super) fn join_class(s: &Snap) -> String {
 /// call site — and a bound is not a nicety on this platform: these trees are written by
 /// plugin vendors, one of them will be cyclic or merely enormous, and the thread that would
 /// pay for it is the one carrying the keyboard. Returns `false` if `visit` stopped the walk.
+///
+/// Each read in it that the application could not complete is counted with the element it was of,
+/// and a walk that met one writes a line of its own (`unanswered.rs`), once in five seconds at most
+/// for its kind in its application — for the Mac session that is to say whether a plug-in that
+/// works ever answers so. The walk goes on past them as before.
+///
+/// Every read on this thread while it runs — its own, and those its `visit` makes — is bounded by
+/// its deadline (`budget.rs`, `may_read`): one not begun ends the walk as at a node past its time,
+/// the last read of a walk included, after which no node would have asked.
 fn walk(
     el: &AXUIElement,
     depth: i32,
@@ -911,48 +1030,92 @@ fn walk(
     budget: &mut Budget,
     visit: &mut impl FnMut(&AXUIElement, &Snap, i32) -> WalkStep,
 ) -> bool {
-    if !budget.spend() {
-        // Said out loud, once, and not at trace level. A walk that ran out returns exactly
-        // what a walk that finished and found nothing returns, so without this line a plugin
-        // whose tree is larger than the bound answers "that element is not here" to every
-        // question, for ever, and the overlay simply never activates — with nothing anywhere
-        // to distinguish it from a plugin we do not support.
-        //
-        // Which bound ran out is named, because the two want opposite responses: a node
-        // budget reached means raise the count for that walk, a deadline reached means the
-        // application is answering too slowly to walk at all and no count will help.
-        if !BUDGET_REPORTED.with(Cell::get) {
-            BUDGET_REPORTED.with(|c| c.set(true));
-            crate::logging::line(
-                "macos",
-                if budget.ran_out_of_time() {
-                    "an accessibility walk ran out of TIME and stopped early — the application \
-                     is answering too slowly to walk, so any answer from it is 'not found so \
-                     far', not 'not there'. A larger node budget would not help this one."
-                } else {
-                    "an accessibility walk hit its NODE budget and stopped early — any answer \
-                     from it is 'not found so far', not 'not there'. If detection is failing \
-                     on a large plugin, this is the first thing to look at."
-                },
-            );
+    // Ended below; dropped by a panic in the walk, it stops the count all the same.
+    let counting = unanswered::begin(budget.kind().words());
+    let _reads = budget.bound_reads();
+    let on = walk_from(el, depth, max_depth, budget, visit);
+    if budget.out_of_time() {
+        stopped(budget);
+    }
+    if let Some(counting) = counting {
+        // The application is asked for after the walk, and named only for a line to write.
+        if let Some(line) = counting.end(Instant::now(), || element_pid(el), exe_for_pid) {
+            crate::logging::line("macos", &line);
         }
+    }
+    on
+}
+
+/// [`walk`]'s steps, from `el` down, saying where they are for the count of reads not completed.
+fn walk_from(
+    el: &AXUIElement,
+    depth: i32,
+    max_depth: i32,
+    budget: &mut Budget,
+    visit: &mut impl FnMut(&AXUIElement, &Snap, i32) -> WalkStep,
+) -> bool {
+    if !budget.spend() {
+        stopped(budget);
         return true;
     }
     if depth > max_depth {
         return true;
     }
     let snap = snapshot(el);
+    // Its snapshot, or part of it, not read for the walk's deadline: an element not read is not
+    // visited — a visit would take its empty role and name for an answer — and the walk ends here.
+    if budget.out_of_time() {
+        stopped(budget);
+        return true;
+    }
+    unanswered::read(&snap.role, &snap.title);
     match visit(el, &snap, depth) {
         WalkStep::Stop => return false,
         WalkStep::Skip => return true,
         WalkStep::Descend => {}
     }
-    for child in children(el) {
-        if !walk(&child, depth + 1, max_depth, budget, visit) {
+    for (i, child) in children(el).into_iter().enumerate() {
+        unanswered::enter(i);
+        let on = walk_from(&child, depth + 1, max_depth, budget, visit);
+        unanswered::leave();
+        if !on {
             return false;
         }
     }
     true
+}
+
+/// A walk stopped at one of its bounds: a module's question is told which, and the log once.
+fn stopped(budget: &Budget) {
+    // A module's question is told which bound: nothing it found is "not known" then, and a dump
+    // is not all of the tree (`Budget::cut`).
+    if let Some(why) = budget.cut() {
+        not_known(why);
+    }
+    // Said out loud, once, and not at trace level. A walk that ran out returns exactly what a
+    // walk that finished and found nothing returns, so without this line a plugin whose tree is
+    // larger than the bound answers "that element is not here" to every question, for ever, and
+    // the overlay simply never activates — with nothing anywhere to distinguish it from a plugin
+    // we do not support.
+    //
+    // Which bound ran out is named, because the two want opposite responses: a node budget
+    // reached means raise the count for that walk, a deadline reached means the application is
+    // answering too slowly to walk at all and no count will help.
+    if !BUDGET_REPORTED.with(Cell::get) {
+        BUDGET_REPORTED.with(|c| c.set(true));
+        crate::logging::line(
+            "macos",
+            if budget.ran_out_of_time() {
+                "an accessibility walk ran out of TIME and stopped early — the application \
+                 is answering too slowly to walk, so any answer from it is 'not found so \
+                 far', not 'not there'. A larger node budget would not help this one."
+            } else {
+                "an accessibility walk hit its NODE budget and stopped early — any answer \
+                 from it is 'not found so far', not 'not there'. If detection is failing \
+                 on a large plugin, this is the first thing to look at."
+            },
+        );
+    }
 }
 
 enum WalkStep {
@@ -1461,9 +1624,59 @@ fn number_owns_point(ours: u32, x: i32, y: i32, what: &str) -> Option<bool> {
     Some(false)
 }
 
+/// The window a click at the screen point lands in: the hit test's (`number_owns_point`'s, which
+/// skips windows that let clicks through), its number — for a double-click's check of the window at
+/// the point between its two clicks (`input::double_click`), which compares that window's program's
+/// windows alone. The hit test alone, on the event loop: who owns the window is looked up on the
+/// host's `input-gesture` thread, in each read's own copy of the window list ([`listed_window_at`]).
+/// `None` off the main thread, where the hit test names no window, or for none there.
+pub(super) fn hit_window_at(x: i32, y: i32) -> Option<u32> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    let (_, height) = super::capture::screen_size();
+    if height <= 0 {
+        return None;
+    }
+    let point = CGPoint::new(x as f64, (height - y) as f64);
+    let hit = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
+    if hit <= 0 {
+        return None;
+    }
+    Some(hit as u32)
+}
+
+/// The window at the screen point for a double-click (`input::Hand`): the front-most window on
+/// screen of the window server's list that holds the point and is drawn, of the program that owns
+/// window `hit` in the same list — the window the hit test named at the call — when one is given
+/// (`double_click::front_window_for_hit`); its number, 0 for none. `None` when the list could not be
+/// had. The list is CG's alone, which any thread may ask — the double-click asks it on the host's
+/// `input-gesture` thread — and costs one copy of it, a few milliseconds.
+pub(super) fn listed_window_at(x: i32, y: i32, hit: Option<u32>) -> Option<u32> {
+    let list = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    )?;
+    // SAFETY: CGWindowListCopyWindowInfo is documented to return an array of dictionaries.
+    let typed: &CFArray<CFDictionary> = unsafe { list.cast_unchecked::<CFDictionary>() };
+    let listed: Vec<crate::backend::double_click::Listed> = (0..typed.len().min(512)).filter_map(|i| {
+        let dict = typed.get(i)?;
+        let r = dict_rect(&dict)?;
+        Some(crate::backend::double_click::Listed {
+            number: dict_i64(&dict, unsafe { kCGWindowNumber }).unwrap_or(0) as u32,
+            pid: dict_i64(&dict, unsafe { kCGWindowOwnerPID }).unwrap_or(0) as i32,
+            // A window that says nothing of its alpha is drawn.
+            alpha: dict_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0),
+            x: r.origin.x,
+            y: r.origin.y,
+            w: r.size.width,
+            h: r.size.height,
+        })
+    }).collect();
+    Some(crate::backend::double_click::front_window_for_hit(&listed, x, y, hit))
+}
+
 /// Who owns a window number, and at what level. From the on-screen list; `None` for a
 /// number the list does not carry.
-fn window_owner(number: u32) -> Option<(i32, i32)> {
+pub(super) fn window_owner(number: u32) -> Option<(i32, i32)> {
     let list = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
@@ -1480,6 +1693,65 @@ fn window_owner(number: u32) -> Option<(i32, i32)> {
         return Some((pid, layer));
     }
     None
+}
+
+/// What a click through the input at (x, y) lands in, for its line (`click_notes::click_line`): the
+/// window the system's hit test names there — the test a click's `window` is checked by, which skips
+/// windows that let clicks through — and its application and layer from the window server's list,
+/// whoever's it is. Main thread only, as the hit test is: `None` off it, and where it names no
+/// window. One copy of the list.
+pub(super) fn click_hit(x: i32, y: i32) -> Option<super::click_notes::Hit> {
+    let number = hit_window_at(x, y)?;
+    let owner = window_owner(number).map(|(pid, layer)| (pid, exe_for_pid(pid), layer));
+    Some(super::click_notes::Hit { number, owner })
+}
+
+/// The window server's number of the window `handle` is, or lies in for a control; 0 when it cannot
+/// be paired with one (`window_id`).
+pub(super) fn window_number_of(handle: isize) -> u32 {
+    if crate::backend::own_number(handle).is_some() {
+        return window_id(handle);
+    }
+    match handles::get(handle) {
+        Some(e) if e.owner != 0 && e.owner != handle => window_id(e.owner),
+        Some(_) => window_id(handle),
+        None => 0,
+    }
+}
+
+/// Every window of `pid` on screen, front-most first: number, layer, place, alpha and name — for
+/// the line of an application that came to the front naming no window
+/// (`click_notes::windowless_line`). One copy of the window server's list, read by any thread; a
+/// name is there only with Screen Recording, and is whatever the application calls the window.
+pub(super) fn listed_windows_of(pid: i32) -> Vec<super::click_notes::Listed> {
+    let Some(list) = CGWindowListCopyWindowInfo(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        0,
+    ) else {
+        return Vec::new();
+    };
+    // SAFETY: CGWindowListCopyWindowInfo is documented to return an array of dictionaries.
+    let typed: &CFArray<CFDictionary> = unsafe { list.cast_unchecked::<CFDictionary>() };
+    (0..typed.len().min(512))
+        .filter_map(|i| {
+            let dict = typed.get(i)?;
+            if dict_i64(&dict, unsafe { kCGWindowOwnerPID }) != Some(i64::from(pid)) {
+                return None;
+            }
+            let r = dict_rect(&dict)?;
+            Some(super::click_notes::Listed {
+                number: dict_i64(&dict, unsafe { kCGWindowNumber }).unwrap_or(0) as u32,
+                layer: dict_i64(&dict, unsafe { kCGWindowLayer }).unwrap_or(0) as i32,
+                x: r.origin.x,
+                y: r.origin.y,
+                w: r.size.width,
+                h: r.size.height,
+                // A window that says nothing of its alpha is drawn.
+                alpha: dict_f64(&dict, unsafe { kCGWindowAlpha }).unwrap_or(1.0),
+                name: dict_string(&dict, unsafe { kCGWindowName }),
+            })
+        })
+        .collect()
 }
 
 /// Who owns a window number, and its rectangle. From the on-screen list, as [`window_owner`];
@@ -1522,9 +1794,8 @@ fn frame_of(r: CGRect) -> super::post_click::Frame {
 /// needs: the window — an id from `host.window`, a control's included, or a window of ours — still
 /// there and paired with the window server's number, on screen, the point in it and, for a
 /// window, in its content rather than on its title bar or border, and nothing else drawn over the
-/// point. `Err` with the refusal: [`GONE`](crate::backend::GONE),
-/// [`OUTSIDE`](crate::backend::OUTSIDE), [`FRAME`](crate::backend::FRAME),
-/// [`COVERED`](crate::backend::COVERED), or one of the Mac's own in `post_click.rs`.
+/// point. `Err` with the refusal: the window gone, the point outside it or on its frame, something
+/// drawn over it, or one of the Mac's own (`errors::input`, named in `post_click.rs`).
 ///
 /// What it asks: the window's number, paired once per window (`window_id`, which reads the window
 /// server's list itself the first time); that list of windows on screen, once; the hit test the `window` of every click asks
@@ -1542,11 +1813,13 @@ fn frame_of(r: CGRect) -> super::post_click::Frame {
 /// accessibility.
 ///
 /// Main thread only, as the hit test is; the event loop is.
-pub(super) fn post_target(handle: isize, x: i32, y: i32) -> Result<PostTarget, String> {
-    use super::post_click::{place, NOT_ANSWERING, NOT_ON_SCREEN, NOT_PAIRED};
-    use crate::backend::{COVERED, GONE};
+pub(super) fn post_target(handle: isize, x: i32, y: i32) -> Result<PostTarget, HostError> {
+    use super::post_click::place;
+    use crate::errors::common::WINDOW_GONE as GONE;
+    use crate::errors::input::{COVERED, NOT_ANSWERING, NOT_ON_SCREEN, NOT_PAIRED, OFF_MAIN_THREAD};
+    let no = |r: &'static crate::errors::Reason| HostError::of(r);
     if objc2::MainThreadMarker::new().is_none() {
-        return Err("a posted click is made on the event loop's thread only".to_string());
+        return Err(no(&OFF_MAIN_THREAD));
     }
     // Who is asked, and the window the point has to be in.
     enum Of {
@@ -1559,8 +1832,8 @@ pub(super) fn post_target(handle: isize, x: i32, y: i32) -> Result<PostTarget, S
     }
     let (pid, number, of) = match crate::backend::own_number(handle) {
         Some(n) => {
-            super::own::kind_of(n).ok_or_else(|| GONE.to_string())?;
-            let w = super::own::info(handle, false).ok_or_else(|| NOT_ON_SCREEN.to_string())?;
+            super::own::kind_of(n).ok_or_else(|| no(&GONE))?;
+            let w = super::own::info(handle, false).ok_or_else(|| no(&NOT_ON_SCREEN))?;
             let content = super::post_click::Frame {
                 x: f64::from(w.client_x),
                 y: f64::from(w.client_y),
@@ -1570,30 +1843,30 @@ pub(super) fn post_target(handle: isize, x: i32, y: i32) -> Result<PostTarget, S
             (std::process::id() as i32, n, Of::Own(content))
         }
         None => {
-            let entry = handles::get(handle).ok_or_else(|| GONE.to_string())?;
+            let entry = handles::get(handle).ok_or_else(|| no(&GONE))?;
             let window = if entry.owner == handle { handle } else { entry.owner };
             if window == 0 {
-                return Err(NOT_PAIRED.to_string());
+                return Err(no(&NOT_PAIRED));
             }
             if skip_busy(entry.pid, "posted click") {
-                return Err(NOT_ANSWERING.to_string());
+                return Err(no(&NOT_ANSWERING));
             }
             let number = window_id(window);
             if number == 0 {
-                return Err(NOT_PAIRED.to_string());
+                return Err(no(&NOT_PAIRED));
             }
             let pid = entry.pid;
             (pid, number, if window == handle { Of::Window(entry) } else { Of::Control(entry) })
         }
     };
-    let (owner, bounds) = window_listed(number).ok_or_else(|| NOT_ON_SCREEN.to_string())?;
+    let (owner, bounds) = window_listed(number).ok_or_else(|| no(&NOT_ON_SCREEN))?;
     // A number the window server gave another program's window since: the window paired with it
     // has gone.
     if owner != pid {
-        return Err(GONE.to_string());
+        return Err(no(&GONE));
     }
     // A read of the program's that came back with nothing: it did not answer, or the element went.
-    let unread = || if is_busy(pid) { NOT_ANSWERING.to_string() } else { GONE.to_string() };
+    let unread = || if is_busy(pid) { no(&NOT_ANSWERING) } else { no(&GONE) };
     let (frame, content) = match &of {
         Of::Own(content) => (frame_of(bounds), Some(*content)),
         Of::Window(entry) => {
@@ -1605,7 +1878,7 @@ pub(super) fn post_target(handle: isize, x: i32, y: i32) -> Result<PostTarget, S
                     // The snapshot may have been the read that timed out; the walk would pay it
                     // again for every child (`win_info` stops here for the same reason).
                     if skip_busy(pid, "posted click") {
-                        return Err(NOT_ANSWERING.to_string());
+                        return Err(no(&NOT_ANSWERING));
                     }
                     if snap.rect.is_none() {
                         return Err(unread());
@@ -1617,9 +1890,9 @@ pub(super) fn post_target(handle: isize, x: i32, y: i32) -> Result<PostTarget, S
         }
         Of::Control(entry) => (frame_of(element_rect_cg(&entry.element).ok_or_else(unread)?), None),
     };
-    place(x, y, frame, content).map_err(str::to_string)?;
+    place(x, y, frame, content).map_err(no)?;
     if number_owns_point(number, x, y, &format!("window {handle}")) == Some(false) {
-        return Err(COVERED.to_string());
+        return Err(no(&COVERED));
     }
     Ok(PostTarget { pid, number, bounds: frame_of(bounds) })
 }
@@ -1679,8 +1952,8 @@ pub fn windows_of(pid: u32) -> Vec<crate::backend::WindowSpot> {
 ///
 /// The process-wide timeout is a second, and the unfiltered listing asks every running
 /// application in turn, so one process that never answers costs the whole second on the
-/// thread that carries the event tap — measured on the third Mac session at 2.0-2.3 s of a
-/// 3 s stall per probe press, four presses out of four, each of them switching the tap off.
+/// main thread — measured on the third Mac session at 2.0-2.3 s of a 3 s stall per probe press,
+/// four presses out of four, each of them switching the tap off while it shared that thread.
 /// A quarter second is what the messaging timeout used to be before a slow-but-alive plugin
 /// on a 2015 Air needed the full second, and that plugin is exactly the case this bound does
 /// NOT touch: an application a matcher names is asked through `enumerate_windows_of`, at the
@@ -1908,18 +2181,26 @@ fn is_ours(pid: i32) -> bool {
     pid == std::process::id() as i32
 }
 
-/// Whether the keyboard can be in this application: it is the frontmost application (`front`), or
-/// one of its windows has the keyboard by AppKit's account inside this process
-/// (`own::has_keyboard`), whatever the workspace names. A system-wide read of the focused element
-/// is then answered by this process — the main thread asking the main thread — so the reads of
-/// where the keyboard is answer "not known" instead, without asking.
+/// Whether the keyboard can be in this application: it is the frontmost application (`front`), one
+/// of its windows has the keyboard by AppKit's account inside this process (`own::has_keyboard`),
+/// whatever the workspace names, or it has asked for the front and neither has answered yet
+/// (`app::activation_asked`). A system-wide read of the focused element is then answered by this
+/// process — the main thread asking the main thread — so the reads of where the keyboard is
+/// (`window_focus_chain`, `focus_step`, `focus_within`) answer "not known" instead, without asking.
 ///
-/// Either half alone leaves a moment open: the workspace names an application frontmost apart
+/// The first two alone leave a moment open: the workspace names an application frontmost apart
 /// from AppKit telling this process that one of its windows took or lost the keyboard, and which
-/// comes first is not known (MW17 in TODO.md). Both together never ask this process; what they
-/// cost is a "not known" while the keyboard is on its way to or from another application.
+/// comes first is not known (MW17 in TODO.md). And both leave open the moment between this
+/// application's request for the front and either answer: the window server may give it the front
+/// before either notice reaches it, and a read in that moment waited out the messaging bound,
+/// 1,001 ms (the third Mac test, 2026-10-25) — the third half closes it, until the workspace, AppKit,
+/// another application's focus or a key typed elsewhere answers (`backend::ActivationAsked`). The
+/// three together never ask this process; what they cost is a "not known" while the keyboard is on
+/// its way to or from another application, read again by the first read after the answer — the
+/// focus round that the workspace's notice, AppKit's and a focus notification each bring, or an
+/// overlay's next poll.
 fn keyboard_is_ours(front: Option<i32>) -> bool {
-    front.is_some_and(is_ours) || super::own::has_keyboard()
+    front.is_some_and(is_ours) || super::own::has_keyboard() || super::app::activation_asked()
 }
 
 /// Whether the window in front is this application's, for the answers that name that window
@@ -2037,6 +2318,10 @@ pub(super) fn frontmost_window_element() -> Option<(CFRetained<AXUIElement>, i32
     if is_ours(pid) {
         return None;
     }
+    // Nor one of an application the host holds a mouse button down in: no answer then.
+    if not_while_held(pid, "frontmost_window_element") {
+        return None;
+    }
     match front_window_of(pid) {
         Front::Fresh(el) => Some((el, pid)),
         Front::Silent | Front::NoWindow => None,
@@ -2067,61 +2352,84 @@ pub fn active_window() -> Option<WinInfo> {
     // because a remembered answer is fast, and a fast line that does not say so reads as a
     // healthy application — which is the opposite of what it means.
     let mut from_memory = false;
-    let info = match front_window_of(pid) {
-        Front::Fresh(el) => {
-            // Interned BEFORE the snapshot, not after. It costs no call into the application
-            // — the handle table is local — and it is the only way to know afterwards WHICH
-            // window the application named, in the case where it named one and then stopped
-            // describing it. `win_info` interns the same element again and gets the same
-            // number back.
-            let named = handles::intern(el.clone(), pid, 0);
-            match win_info(el, false) {
-                Some(w) => {
-                    remember_front(pid, w.hwnd, Some(w.clone()));
-                    // The key tap holds a NUMBER rather than asking this question itself —
-                    // asking it inside the tap callback is the one cross-process call that
-                    // must never happen there. That number is told to it by two
-                    // notifications, and a notification that arrives while the application
-                    // is quarantined tells it nothing, so it can go stale and stay stale:
-                    // no further notification is due while the user works inside one plugin.
-                    // This is the same fact, resolved fresh, on the tick, for free. It costs
-                    // one atomic store and it is what makes the gate self-heal.
-                    //
-                    // Only on this arm on purpose: a REMEMBERED window is an answer about
-                    // geometry, not about which window has the keyboard now, and writing it
-                    // here would arm the gate from something nobody has confirmed.
-                    super::tap::note_foreground(w.hwnd);
-                    Some(w)
-                }
-                // `win_info` reads a dozen attributes of its own and any of them can be the
-                // one that times out, so the same rule applies a second time: the quarantine
-                // is what separates "no window" from "no answer".
-                None if is_busy(pid) => {
-                    let got = remembered_info(pid, Some(named));
-                    from_memory = got.is_some();
-                    got
-                }
-                None => {
-                    forget_front(pid);
-                    None
+    // And out of memory without asking, while the host holds a mouse button down in it: the
+    // application is following that press and answers late (`front_memory::front_question`). It
+    // is asked as before when the memory has nothing to stand behind.
+    let press = super::input::press_held_in(pid);
+    let mut held = false;
+    let answer = LAST_FRONT.with(|m| front_question(m, pid, press, Instant::now(), || front_window_of(pid)));
+    let info = match answer {
+        Answer::Held { info, age, press } => {
+            note_held(pid, age, press);
+            held = true;
+            Some(info)
+        }
+        Answer::Asked(front) => match front {
+            Front::Fresh(el) => {
+                // Interned BEFORE the snapshot, not after. It costs no call into the application
+                // — the handle table is local — and it is the only way to know afterwards WHICH
+                // window the application named, in the case where it named one and then stopped
+                // describing it. `win_info` interns the same element again and gets the same
+                // number back.
+                let named = handles::intern(el.clone(), pid, 0);
+                match win_info(el, false) {
+                    Some(w) => {
+                        remember_front(pid, w.hwnd, Some(w.clone()));
+                        // The key tap holds a NUMBER rather than asking this question itself —
+                        // asking an application inside the tap callback is the cross-process call
+                        // that must never happen there. That number is told to it by two
+                        // notifications, and a notification that arrives while the application
+                        // is quarantined tells it nothing, so it can go stale and stay stale:
+                        // no further notification is due while the user works inside one plugin.
+                        // This is the same fact, resolved fresh, on the tick, for free. It costs
+                        // a lock held for a comparison — and a call into the system when the window's
+                        // application changed (`note_foreground`) — and it is what makes the gate
+                        // self-heal.
+                        //
+                        // Only on this arm on purpose: a REMEMBERED window is an answer about
+                        // geometry, not about which window has the keyboard now, and writing it
+                        // here would arm the gate from something nobody has confirmed.
+                        super::tap::note_foreground(w.hwnd);
+                        Some(w)
+                    }
+                    // `win_info` reads a dozen attributes of its own and any of them can be the
+                    // one that times out, so the same rule applies a second time: the quarantine
+                    // is what separates "no window" from "no answer".
+                    None if is_busy(pid) => {
+                        let got = remembered_info(pid, Some(named));
+                        from_memory = got.is_some();
+                        got
+                    }
+                    None => {
+                        forget_front(pid);
+                        None
+                    }
                 }
             }
-        }
-        // Nothing was named here — the application was not asked at all — so there is no
-        // identity to check the memory against, and the memory is the best that exists.
-        Front::Silent => {
-            let got = remembered_info(pid, None);
-            from_memory = got.is_some();
-            got
-        }
-        Front::NoWindow => {
-            forget_front(pid);
-            None
-        }
+            // Nothing was named here — the application was not asked at all — so there is no
+            // identity to check the memory against, and the memory is the best that exists.
+            Front::Silent => {
+                let got = remembered_info(pid, None);
+                from_memory = got.is_some();
+                got
+            }
+            Front::NoWindow => {
+                forget_front(pid);
+                None
+            }
+        },
     };
     let ms = t.elapsed().as_millis();
     crate::logging::trace("macos", || {
-        let how = if from_memory { " (remembered — the application is not answering)" } else { "" };
+        let how = if held {
+            " (remembered — the host holds a mouse button down in the application)"
+        } else if from_memory {
+            " (remembered — the application is not answering)"
+        } else if press.is_some() {
+            " (asked although the host holds a mouse button down in it: nothing remembered to serve)"
+        } else {
+            ""
+        };
         match &info {
             Some(w) => format!(
                 "active_window: id {} '{}' class {} at {},{} {}x{} client {},{} {}x{} in \
@@ -2176,6 +2484,11 @@ pub fn foreground_window_id() -> Option<isize> {
     };
     if is_ours(pid) {
         return Some(super::own::front_id());
+    }
+    // Not asked while the host holds a mouse button down in it, and never from memory (below):
+    // not known then, as for an application that did not answer.
+    if not_while_held(pid, "foreground_window_id") {
+        return None;
     }
     match front_window_of(pid) {
         Front::Fresh(el) => {
@@ -2261,7 +2574,7 @@ pub fn foreground_window() -> Option<crate::backend::Foreground> {
         });
         return None;
     }
-    if skip_busy(pid, "foreground_window") {
+    if skip_busy(pid, "foreground_window") || not_while_held(pid, "foreground_window") {
         return None;
     }
     let app_el = app_element(pid);
@@ -2353,20 +2666,21 @@ fn remembered_info(pid: i32, named: Option<isize>) -> Option<WinInfo> {
 /// become it now, and the window is raised and focused ([`raise_and_focus`]) when the workspace
 /// says that application has — not in the same breath as the request, when it is not in front yet.
 ///
-/// Reports what happened rather than assuming: `true` when the system took the request, or, for an
+/// Reports what happened rather than assuming: `Ok` when the system took the request, or, for an
 /// application in front already, when the window took the raise or the focus. macOS can decline
 /// either — an application that is not scriptable by us, a window that has gone away between being
 /// listed and being asked — and a caller that believes it moved the focus when it did not would
-/// tell a blind user they are somewhere they are not.
-pub fn focus_window(handle: isize) -> bool {
+/// tell a blind user they are somewhere they are not. A handle this backend never issued, or one
+/// whose application has quit, is `gone`; a refusal, `refused` (`front::Handed::answer`).
+pub fn focus_window(handle: isize) -> Result<(), HostError> {
     if crate::backend::own_number(handle).is_some() {
         return super::own::focus(handle);
     }
     let Some(entry) = handles::get(handle) else {
         crate::logging::line("macos", &format!("cannot focus window {handle}: no such handle"));
-        return false;
+        return Err(HostError::of(&crate::errors::window::NO_SUCH_WINDOW));
     };
-    super::front::hand_front_to(entry.pid, handle, None, super::front::HANDING).accepted()
+    super::front::hand_front_to(entry.pid, handle, None, super::front::HANDING).answer()
 }
 
 /// Raises window `handle` of another application inside that application, and sets its
@@ -2491,6 +2805,18 @@ pub(super) fn dict_i64(dict: &CFDictionary, key: &CFString) -> Option<i64> {
     num.downcast_ref::<CFNumber>()?.as_i64()
 }
 
+/// A fractional number in a window-list entry: `kCGWindowAlpha`.
+fn dict_f64(dict: &CFDictionary, key: &CFString) -> Option<f64> {
+    let ptr: *const c_void = (key as *const CFString).cast();
+    let v = unsafe { dict.value(ptr) };
+    if v.is_null() {
+        return None;
+    }
+    // SAFETY: the value is borrowed from the dictionary, which outlives this call.
+    let num: &CFType = unsafe { &*(v as *const CFType) };
+    num.downcast_ref::<CFNumber>()?.as_f64()
+}
+
 /// Whether a window-list entry holds a string under `key` — for `kCGWindowName`, whose PRESENCE is
 /// what Screen Recording governs (`perm::screen_recording`). The text is never read.
 pub(super) fn dict_has_string(dict: &CFDictionary, key: &CFString) -> bool {
@@ -2502,6 +2828,19 @@ pub(super) fn dict_has_string(dict: &CFDictionary, key: &CFString) -> bool {
     // SAFETY: the value is borrowed from the dictionary, which outlives this call.
     let any: &CFType = unsafe { &*(v as *const CFType) };
     any.downcast_ref::<CFString>().is_some()
+}
+
+/// A string in a window-list entry: `kCGWindowName`, which the system gives only with Screen
+/// Recording. `None` where there is none.
+fn dict_string(dict: &CFDictionary, key: &CFString) -> Option<String> {
+    let ptr: *const c_void = (key as *const CFString).cast();
+    let v = unsafe { dict.value(ptr) };
+    if v.is_null() {
+        return None;
+    }
+    // SAFETY: the value is borrowed from the dictionary, which outlives this call.
+    let any: &CFType = unsafe { &*(v as *const CFType) };
+    any.downcast_ref::<CFString>().map(|s| s.to_string())
 }
 
 #[allow(dead_code)]
@@ -2621,7 +2960,7 @@ pub fn window_controls(hwnd: isize) -> Vec<ControlInfo> {
     // hands in a window, which is what it does.
     let owner = entry.owner;
     let mut out: Vec<ControlInfo> = Vec::new();
-    let mut budget = Budget::new(CONTROL_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Host, CONTROL_NODES, HOT_DEADLINE);
     walk(
         &entry.element,
         0,
@@ -2747,7 +3086,7 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
     // The quarantine applies here too, and this is the one read that could never record it.
     // The question goes to the SYSTEM-WIDE element, whose pid is 0, so a timeout here marked
     // nobody busy: while REAPER was not answering, every overlay recheck paid the full messaging
-    // timeout again — once per epoch, on the thread that carries the event tap, while the
+    // timeout again — once per epoch, on the main thread, while the
     // library overlays' 500 ms landmark polls turn epochs over constantly with a Kontakt window
     // in front. The frontmost application is asked of the workspace, which is local, and it is
     // the application the system-wide read would have been waiting on. Empty is the honest
@@ -2761,8 +3100,13 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
         });
         return Vec::new();
     }
+    // Not asked while the application is in the quarantine, and read again when that ends
+    // (`focus_after_busy`), here and wherever below a read fails into it: an empty chain keeps an
+    // overlay's stay in its window (the overlay runtime), so a visit to the application's own
+    // controls meanwhile would otherwise go unseen until something else brought a round.
     if let Some(p) = front {
         if skip_busy(p, "focus_chain") {
+            focus_after_busy(p);
             return Vec::new();
         }
     }
@@ -2779,9 +3123,15 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
         Ok(None) => match frontmost_window_element() {
             Some((w, p)) => (Some(w), p),
             None => {
-                // Not while the application is quarantined as busy: that is no answer from it.
-                if !front.is_some_and(is_busy) {
-                    note_focus_unreadable(front, "no focused element and no front window");
+                // Not while the application is quarantined as busy, nor while its window was not
+                // asked for because the host holds a mouse button down in it: neither is an answer
+                // from it, and each is read again when it ends.
+                match front.filter(|&p| is_busy(p)) {
+                    Some(p) => focus_after_busy(p),
+                    None => match front.filter(|&p| super::input::press_held_in(p).is_some()) {
+                        Some(p) => super::input::focus_after_press(p),
+                        None => note_focus_unreadable(front, "no focused element and no front window"),
+                    },
                 }
                 (None, 0)
             }
@@ -2790,6 +3140,7 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
             if err == AXError::CannotComplete {
                 if let Some(p) = front {
                     note_busy(p);
+                    focus_after_busy(p);
                 }
             } else if !matches!(err, AXError::APIDisabled | AXError::NotImplemented) {
                 note_focus_unreadable(front, err_name(err));
@@ -2852,6 +3203,10 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
                 client_w: cw,
                 client_h: ch,
             });
+        } else if let Some(p) = front.filter(|&p| super::input::press_held_in(p).is_some()) {
+            // Its window not asked for while the host holds a press in it: the chain ends short of it
+            // now, and is read again once the press is let go.
+            super::input::focus_after_press(p);
         }
     }
     // The links were interned before their window was reached; they lie in the window at the
@@ -2859,6 +3214,11 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
     if let Some(window) = out.last().map(|c| c.hwnd).filter(|&w| handles::owner_of(w) == w) {
         let links: Vec<isize> = out.iter().map(|c| c.hwnd).collect();
         handles::adopt(&links, window);
+    }
+    // A read of a link, or of the window in front, that failed into the quarantine leaves the chain
+    // short of it: read again when that ends.
+    for p in front.into_iter().chain([pid]) {
+        focus_after_busy(p);
     }
     let ms = t.elapsed().as_millis();
     crate::logging::trace("macos", || {
@@ -2875,6 +3235,37 @@ pub fn window_focus_chain() -> Vec<ControlInfo> {
 // The uia_* family
 // ---------------------------------------------------------------------------------------
 
+thread_local! {
+    /// The applications whose walk of a module's question ran out of time in this turn of the
+    /// event loop (`budget::SlowThisTurn`). Main thread only, as every walk here is.
+    static SLOW_THIS_TURN: RefCell<SlowThisTurn> = RefCell::new(SlowThisTurn::default());
+}
+
+/// The process of the window or control behind handle `hwnd`, while the handle is live.
+pub(super) fn pid_of_handle(hwnd: isize) -> Option<i32> {
+    handles::get(hwnd).map(|e| e.pid)
+}
+
+/// A walk of a module's question to `pid` ran out of time: its later questions in this turn are
+/// answered without one.
+pub(super) fn ran_out_this_turn(pid: i32) {
+    SLOW_THIS_TURN.with(|s| s.borrow_mut().ran_out(pid));
+}
+
+/// Whether a module's question to `pid` is answered "too slow" without a walk in this turn.
+pub(super) fn slow_this_turn(pid: i32) -> bool {
+    SLOW_THIS_TURN.with(|s| s.borrow_mut().skip(pid))
+}
+
+/// A turn of the event loop begins (`pump_pending`): every application is walked afresh, and the
+/// turn that ended says, in one line, what it answered without a walk.
+pub(super) fn next_turn() {
+    let skipped = SLOW_THIS_TURN.with(|s| s.borrow_mut().next_turn());
+    if let Some(line) = super::budget::slow_turn_line(&skipped, exe_for_pid) {
+        crate::logging::line("macos", &line);
+    }
+}
+
 /// Where a query starts: the element behind the handle.
 fn root_of(hwnd: isize, what: &str) -> Option<CFRetained<AXUIElement>> {
     match handles::get(hwnd) {
@@ -2882,7 +3273,11 @@ fn root_of(hwnd: isize, what: &str) -> Option<CFRetained<AXUIElement>> {
         // every one of them starts here and then walks. A module reaches them with a handle
         // it got from `active()`, so a remembered window would otherwise hand each of them
         // an application already known not to be answering.
-        Some(e) if skip_busy(e.pid, what) => None,
+        Some(e) if skip_busy(e.pid, what) => {
+            // Not asked: a question to it is not known, never "not there".
+            not_known(HostError::of(&element::QUARANTINED));
+            None
+        }
         Some(e) => Some(e.element),
         None => {
             crate::logging::trace("macos", || format!("{what}: {hwnd} is not a live handle"));
@@ -2908,7 +3303,7 @@ pub fn find(hwnd: isize, name: &str, control_type: i32) -> bool {
     }
     let t = Instant::now();
     let mut hit = false;
-    let mut budget = Budget::new(QUERY_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Search, QUERY_NODES, HOT_DEADLINE);
     walk(&root, 0, QUERY_DEPTH, &mut budget, &mut |_, snap, _| {
         if role_matches(snap, roles) && snap.matches_name(name) {
             hit = true;
@@ -3003,7 +3398,7 @@ pub fn find_any(hwnd: isize, names: &[String], types: &[i32]) -> Option<usize> {
     let root = root_of(hwnd, "find_any")?;
     let t0 = Instant::now();
     let mut best: Option<usize> = None;
-    let mut budget = Budget::new(QUERY_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Search, QUERY_NODES, HOT_DEADLINE);
     walk(&root, 0, QUERY_DEPTH, &mut budget, &mut |_, snap, _| {
         if !role_matches(snap, &roles) {
             return WalkStep::Descend;
@@ -3052,7 +3447,7 @@ fn first_match(
     let mut found: Option<(CFRetained<AXUIElement>, Snap)> = None;
     // A hot query like the others: it runs on the pump, so it gets the deadline that says
     // the event tap is about to be switched off rather than the diagnostic one.
-    let mut budget = Budget::new(nodes, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Search, nodes, HOT_DEADLINE);
     walk(root, 0, depth, &mut budget, &mut |el, snap, _| {
         if role_matches(snap, roles) && snap.matches_name(name) {
             found = Some((el.retain(), snap.clone()));
@@ -3106,7 +3501,7 @@ fn plugin_containers(root: &AXUIElement, container_name: &str) -> Vec<CFRetained
     let window_roles = roles_for_type(50032).unwrap_or(&[]);
     let pane_roles = roles_for_type(50033).unwrap_or(&[]);
     let mut found: Vec<(bool, CFRetained<AXUIElement>)> = Vec::new();
-    let mut budget = Budget::new(QUERY_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Search, QUERY_NODES, HOT_DEADLINE);
     walk(root, 0, QUERY_DEPTH, &mut budget, &mut |el, snap, _| {
         // An exact name match, not `Snap::matches_name`: an empty container name means "a
         // container with no name", the way it does on Windows, and not "any container".
@@ -3217,7 +3612,8 @@ pub fn dump(hwnd: isize) -> Vec<DumpNode> {
         // application is in the five-second busy quarantine, and both of ITS notices are
         // traced rather than logged. So an empty answer arrived with no explanation anywhere,
         // and the probe's own escape clause ("if the dump line above says it was complete")
-        // pointed at a line that was never written.
+        // pointed at a line that was never written. The module is told the quarantine as well,
+        // beside the empty list (`root_of`); a handle that is not live is a window that is gone.
         crate::logging::line(
             "macos",
             &format!(
@@ -3228,7 +3624,7 @@ pub fn dump(hwnd: isize) -> Vec<DumpNode> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut budget = Budget::new(DUMP_NODES, DUMP_DEADLINE);
+    let mut budget = Budget::new(Walk::Dump, DUMP_NODES, DUMP_DEADLINE);
     walk(&root, 0, DUMP_DEPTH, &mut budget, &mut |_, snap, depth| {
         let name = if snap.title.is_empty() {
             snap.description.clone()
@@ -3273,7 +3669,7 @@ pub fn dump(hwnd: isize) -> Vec<DumpNode> {
     // that will never be pointed at the tree.
     let whole = if budget.ran_out_of_time() {
         " — STOPPED ON TIME, so this is PART of the tree and not all of it"
-    } else if budget.nodes_left() <= 0 {
+    } else if budget.ran_out_of_nodes() {
         " — STOPPED ON THE NODE BUDGET, so this is PART of the tree and not all of it"
     } else {
         // Not "complete". Neither bound was reached, which is a smaller claim: `walk` also
@@ -3372,7 +3768,7 @@ pub fn class_nav_point(
     let roles = roles_or_log(ctype)?;
     let root = root_of(hwnd, "class_nav_point")?;
     let mut found: Option<CFRetained<AXUIElement>> = None;
-    let mut budget = Budget::new(QUERY_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Search, QUERY_NODES, HOT_DEADLINE);
     walk(&root, 0, QUERY_DEPTH, &mut budget, &mut |el, snap, _| {
         if role_matches(snap, roles) && snap.identifier.contains(class_substr) {
             found = Some(el.retain());
@@ -3390,7 +3786,7 @@ pub fn class_nav_point(
         // object name against it could only ever succeed by accident, and on a German
         // machine not even that. The batched snapshot has already fetched this one, so the
         // pass costs no extra round trip per element.
-        let mut budget = Budget::new(QUERY_NODES, HOT_DEADLINE);
+        let mut budget = Budget::new(Walk::Search, QUERY_NODES, HOT_DEADLINE);
         walk(&root, 0, QUERY_DEPTH, &mut budget, &mut |_el, snap, _| {
             if role_matches(snap, roles) && snap.description.contains(class_substr) {
                 found = Some(_el.retain());
@@ -3479,7 +3875,7 @@ pub fn focus_step(hwnd: isize, direction: i32) -> Option<crate::backend::FocusSt
     let scope = root.clone();
 
     let mut items: Vec<(CFRetained<AXUIElement>, Snap)> = Vec::new();
-    let mut budget = Budget::new(FOCUS_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Focus, FOCUS_NODES, HOT_DEADLINE);
     walk(&scope, 0, FOCUS_DEPTH, &mut budget, &mut |el, snap, depth| {
         if depth == 0 {
             return WalkStep::Descend; // the scope itself is not a stop on the ring
@@ -3623,7 +4019,7 @@ pub fn focus_within(hwnd: isize, x: i32, y: i32, w: i32, h: i32) -> Option<(Stri
         cx >= x as f64 && cx <= (x + w) as f64 && cy >= y as f64 && cy <= (y + h) as f64
     };
     let mut items: Vec<(CFRetained<AXUIElement>, Snap)> = Vec::new();
-    let mut budget = Budget::new(FOCUS_NODES, HOT_DEADLINE);
+    let mut budget = Budget::new(Walk::Focus, FOCUS_NODES, HOT_DEADLINE);
     walk(&root, 0, FOCUS_DEPTH, &mut budget, &mut |el, snap, depth| {
         if depth == 0 {
             return WalkStep::Descend;
@@ -3701,6 +4097,10 @@ fn is_focusable(el: &AXUIElement) -> bool {
     let mut settable: u8 = 0;
     let err = unsafe { el.is_attribute_settable(a_focused(), NonNull::from(&mut settable)) };
     if err != AXError::Success {
+        // Noted nowhere else, and asked only inside a focus walk: counted for its line.
+        if err == AXError::CannotComplete {
+            unanswered::note("whether AXFocused is settable");
+        }
         return false;
     }
     settable != 0

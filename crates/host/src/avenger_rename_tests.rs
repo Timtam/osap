@@ -114,6 +114,13 @@ fn rename_preset_double_clicks_the_name_sees_the_editor_hands_over_and_reads_the
         T.tick()
         T.ok(S.holding["Return"] and S.holding["Escape"] and T.open() == true and S.scopedTo == W.id, "handed over")
         T.ok(#S.speech == said, "nothing said: " .. T.said(said + 1))
+        -- Tab does nothing in Avenger's editor (Act.SWALLOWED): taken while Return and Escape go
+        -- through, the rename's sentence once, interrupting.
+        T.ok(S.menuTaken["Tab"] and S.menuTaken["Shift+Tab"], "Tab and Shift+Tab swallowed")
+        T.ok(T.typed("Tab") == "taken" and T.typed("Shift+Tab") == "taken" and T.typed("Tab") == "taken", "taken")
+        T.ok(#S.speech == said + 1 and T.lastSaid() == "Return keeps the name, Escape cancels."
+          and S.speech[#S.speech].interrupt == true, T.said(said + 1))
+        said = #S.speech
         T.ok(T.count("[avenger] [editor] 'preset': open — changed true, settled true") == 1, T.dump())
         T.ok(T.count("[avenger] [rename] 'preset': the keyboard after the double-click: ") == 1, T.dump())
         T.ok(#T.page().posts == posts, "nothing posted while the user types")
@@ -127,6 +134,7 @@ fn rename_preset_double_clicks_the_name_sees_the_editor_hands_over_and_reads_the
         T.ok(p[#p - 1].kind == "error" and p[#p - 1].text == "" and p[#p].kind == "focus" and p[#p].id == "rename-preset-button",
           tostring(p[#p].id))
         T.ok(S.front == T.PAGE_WIN and not S.holding["Return"] and T.open() == false, "the page back, the keys back")
+        T.ok(not S.menuTaken["Tab"] and not S.menuTaken["Shift+Tab"], "Tab and Shift+Tab given back")
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
@@ -158,7 +166,7 @@ fn rename_preset_with_escape_or_the_same_name_keeps_the_database_place() {
               T.ok(st.preset == back and st.expansion == nil, case .. ": " .. tostring(st.preset) .. " " .. tostring(st.expansion))
               T.ok(T.count("the user's own") == 1, T.dump())
             else
-              T.ok(st.preset == back and st.expansion == "Alpha" and st.expansion_from_database == true,
+              T.ok(st.preset == back and st.expansion == "Alpha",
                 case .. ": " .. tostring(st.preset) .. " " .. tostring(st.expansion))
               T.ok(T.count("the name before ('" .. shown .. "') kept") == 1, T.dump())
             end
@@ -296,7 +304,8 @@ fn the_page_key_or_another_window_while_renaming_posts_the_name_as_not_read() {
             end
             T.settle(2)
             if how ~= "key" and how ~= "other" then T.run(2200) end
-            T.ok(not S.holding["Return"] and T.open() ~= true, how .. ": the keys back")
+            T.ok(not S.holding["Return"] and not S.menuTaken["Tab"] and not S.menuTaken["Shift+Tab"] and T.open() ~= true,
+              how .. ": the keys back, Tab and Shift+Tab among them")
             T.ok(T.lastPost("state").state.preset == nil, how .. ": the preset posted as not read")
             local want = how ~= "other" and "Renaming the preset: stopped by the page key; what VPS Avenger did then was not read"
               or "Renaming the preset: another window came to the front; nothing more was done"
@@ -308,7 +317,7 @@ fn the_page_key_or_another_window_while_renaming_posts_the_name_as_not_read() {
     }
 }
 
-/// The keyboard not handed over — a Mac without the Accessibility grant, a capture raising: a rename
+/// The keyboard not handed over — a Mac without the Accessibility grant, a capture refused: a rename
 /// whose editor is open says so, Browse Presets says nothing of pressing Return; no flag is set, no
 /// key is held, and the preset is posted as not read.
 #[test]
@@ -331,7 +340,8 @@ fn a_hand_over_refused_is_said_and_nothing_is_held() {
               and "Renaming the preset: the keyboard cannot be handed to VPS Avenger now; its editor is still open"
               or "Browse Presets: the keyboard cannot be handed to VPS Avenger now"
             T.ok(T.lastPost("error").text == want, tostring(T.lastPost("error").text))
-            T.ok(T.count("the keyboard is not handed over — capturing Return raised") == 1, T.dump())
+            T.ok(T.count("the keyboard is not handed over — Return is not captured: the event tap could not be created "
+              .. "(Accessibility)") == 1, T.dump())
             for i = flags + 1, #S.menuOpen do T.ok(S.menuOpen[i] ~= true, "no flag set") end
             T.ok(next(S.holding) == nil or (not S.holding["Return"] and not S.holding["Escape"]), "no key held")
             for i = said + 1, #S.speech do
@@ -431,6 +441,75 @@ fn rename_osc_double_clicks_the_tab_reads_its_name_unsnapped_and_focuses_its_ren
     "##));
 }
 
+/// The ring names a tab as the page last took it (the review of 2026-10-26): on AR Band Pass Slide,
+/// whose tabs the database names Arp, OSC 2 and Lead, the key's read of the first as Pluck is the
+/// check of the database's names since 0.16 (D3), and the page shows "Arp, from the database"; OSC 2
+/// is renamed Wobble from the page. Back in Avenger the Oscillator stepper says Wobble. A rename is
+/// an edit of the preset's tabs, so the database's names name none of them any more — not even as
+/// the page key took them: the first is OSC 1 a step to the left, and the third OSC 3, not Lead.
+/// ▶ to AR Deep Arp forgets the edit, and ◀ back to AR Band Pass Slide loads it from its file again:
+/// the stepper says the database's Arp.
+#[test]
+fn the_rings_stepper_says_a_tab_as_the_page_read_it_and_none_of_the_databases_after_a_rename() {
+    run_mac(&scenario(r##"
+        T.presets()
+        local header, _, W = T.avengerAt80("AR Band Pass Slide")
+        local SEL1 = { osc = 3, selected = "osc", index = 1 }
+        local SEL2 = { osc = 3, selected = "osc", index = 2 }
+        local SEL3 = { osc = 3, selected = "osc", index = 3 }
+        local i = nil
+        for k, c in ipairs(header.controls) do if c.label == "Oscillator" then i = k end end
+        T.paintAvenger(98, 84, 1.6, SEL2)
+        T.words({ preset = "AR Band Pass Slide", ["osc 1"] = "Pluck" })
+        header.focus = i - 1
+        T.tab()
+        T.ok(T.lastSaid() == "Oscillator, OSC 2, slider", T.said())
+        T.pageReady()
+        T.openPage()
+        T.event()
+        T.ok(T.lastPost("state").state.osc_panel.names[1] == "Arp, from the database", "checked at the key: "
+          .. tostring(T.lastPost("state").state.osc_panel.names[1]))
+        T.reads("AR Band Pass Slide", "Wobble", { preset = "AR Band Pass Slide", ["osc 1"] = "Pluck" })
+        T.renameOpen({ action = "rename_osc", args = { index = 2 }, focused = true }, W, SEL2, { 341.4, 28, 438.6, 42 })
+        T.ok(S.holding["Return"], "handed over")
+        T.commit("Return", SEL2)
+        local o = T.lastPost("state").state.osc_panel
+        T.ok(o.names[1] == nil and o.names[2] == "Wobble" and o.names[3] == nil, tostring(o.names[1]) .. " "
+          .. tostring(o.names[2]))
+        T.event()
+        S.focusAtOnce, S.focusLands = true, function() S.front, S.chain = W, { W } end
+        T.pageKey()
+        T.event()
+        T.run(400)
+        T.ok(header.active and S.front == W, "the header again")
+        T.ok(T.lastSaid() == "Oscillator, Wobble, slider", "the arrival: " .. T.said())
+        T.stepAt(header, i, -1)
+        T.repaint(SEL1)
+        T.tick(4)
+        T.ok(string.find(T.lastSaid() or "", "OSC 1", 1, true) ~= nil and string.find(T.lastSaid(), "Arp", 1, true) == nil,
+          T.said())
+        T.stepAt(header, i, 1)
+        T.repaint(SEL2)
+        T.tick(4)
+        T.stepAt(header, i, 1)
+        T.repaint(SEL3)
+        T.tick(4)
+        T.ok(string.find(T.lastSaid() or "", "OSC 3", 1, true) ~= nil and string.find(T.lastSaid(), "Lead", 1, true) == nil,
+          T.said())
+        T.repaint({ osc = 1, selected = "osc", index = 1 })
+        T.ok(T.step(header, 3, "AR Band Pass Slide", "AR Deep Arp") == "AR Deep Arp", T.said())
+        header.focus = i - 1
+        T.tab()
+        T.ok(T.lastSaid() == "Oscillator, One Osc, slider", T.said())
+        T.repaint(SEL1)
+        T.step(header, 2, "AR Deep Arp", "AR Band Pass Slide")
+        header.focus = i - 1
+        T.tab()
+        T.ok(T.lastSaid() == "Oscillator, Arp, slider", "the file's names again: " .. T.said())
+        T.ok(T.held() == 0, "every picture released: " .. T.held())
+    "##));
+}
+
 /// The selection is no editor: renaming OSC 2 with OSC 1 selected, Avenger painting the selection
 /// at the first click, the field's picture is taken once the selection has been seen, so the
 /// double-click's open wait sees no change — an editor that never opens is said, with the strip as
@@ -469,8 +548,8 @@ fn rename_osc_takes_no_selection_for_the_editor_and_double_clicks_a_selected_tab
     "##));
 }
 
-/// An OSC tab past the count, or a strip whose dots read no count, is refused with nothing clicked;
-/// no index at all is refused at once, with no trip.
+/// An OSC tab past the count, a strip whose dots read no count, or one covered — no dot at OSC 1's
+/// place — is refused with nothing clicked; no index at all is refused at once, with no trip.
 #[test]
 fn rename_osc_refuses_a_tab_past_the_count_or_with_no_count_and_clicks_nothing() {
     run_mac(&scenario(r##"
@@ -481,11 +560,20 @@ fn rename_osc_refuses_a_tab_past_the_count_or_with_no_count_and_clicks_nothing()
         T.ok(#S.clicks == clicks and T.lastPost("error").text
           == "Renaming an oscillator: OSC 4 is not there; VPS Avenger shows 3 oscillators", tostring(T.lastPost("error").text))
         T.event()
-        T.paintAvenger(98, 84, 1.6, {})
+        -- OSC 1's dot and one that fits no count's step: not counted.
+        local GREEN = { 100, 220, 180 }
+        T.paintAvenger(98, 84, 1.6, { osc = 3, dots = { { 246, 3, GREEN }, { 266, 3, GREEN } } })
         T.tripFrom({ action = "rename_osc", args = { index = 1 }, focused = true }, W)
         T.settle(2)
         T.ok(#S.clicks == clicks and T.lastPost("error").text == "Renaming an oscillator: the oscillator tabs cannot be "
           .. "counted now", tostring(T.lastPost("error").text))
+        -- No dot at all, OSC 1's among them: the strip covered (read/strip.luau, A COVERED STRIP).
+        T.event()
+        T.paintAvenger(98, 84, 1.6, {})
+        T.tripFrom({ action = "rename_osc", args = { index = 1 }, focused = true }, W)
+        T.settle(2)
+        T.ok(#S.clicks == clicks and T.lastPost("error").text == "Renaming an oscillator: the oscillator strip is covered "
+          .. "now, perhaps by a menu of VPS Avenger's; nothing was clicked", tostring(T.lastPost("error").text))
         T.event()
         focus = #S.focusCalls
         T.pageMsg({ action = "rename_osc", args = {}, focused = true })
@@ -560,8 +648,15 @@ fn browse_presets_says_the_tools_sentence_holds_only_return_clicks_nothing_and_r
         T.ok(S.holding["Return"] and not S.holding["Escape"] and T.open() == true, "Return alone, let through")
         T.ok(T.lastSaid() == "Browse presets in Avenger. To return to Avenger Control, press Return."
           and S.speech[#S.speech].interrupt == false, tostring(T.lastSaid()))
-        T.answer(T.lastRead("vps-avenger browse"), T.nameRead("LD Palm´s Lead 1"))
+        -- No read of the name before (until 0.16 one, for a log line alone: mt-verified, finding 13).
+        T.ok(T.lastRead("vps-avenger browse") == nil, "no read before the hand-over")
         T.ok(T.typed("Escape") == "passed", "Escape is Avenger's browser's")
+        -- Tab does nothing in Avenger's browser (Act.SWALLOWED): taken, the browser's sentence once.
+        T.ok(S.menuTaken["Tab"] and S.menuTaken["Shift+Tab"], "Tab and Shift+Tab swallowed")
+        local sw = #S.speech
+        T.ok(T.typed("Tab") == "taken" and T.typed("Shift+Tab") == "taken", "taken")
+        T.ok(#S.speech == sw + 1 and T.lastSaid() == "To return to Avenger Control, press Return."
+          and S.speech[#S.speech].interrupt == true, T.said(sw + 1))
         T.tick()
         T.ok(S.holding["Return"], "and no end")
         T.typed("Return")
@@ -569,12 +664,11 @@ fn browse_presets_says_the_tools_sentence_holds_only_return_clicks_nothing_and_r
         T.runDue()
         T.nameReads("AR Deep Arp", 1200)
         local st = T.lastPost("state").state
-        T.ok(st.preset == "AR Deep Arp" and st.expansion == "Alpha" and st.expansion_from_database == true,
+        T.ok(st.preset == "AR Deep Arp" and st.expansion == "Alpha",
           tostring(st.preset) .. " " .. tostring(st.expansion))
         T.ok(T.lastPost().kind == "focus" and T.lastPost().id == "browse-expansion-presets-button", tostring(T.lastPost().id))
-        T.ok(T.count("[avenger] [browse] the name at the start 'LD Palm´s Lead 1', after Return 'AR Deep Arp' (read ") == 1,
-          T.dump())
-        T.ok(S.front == T.PAGE_WIN and not S.holding["Return"], "the page back, the keys back")
+        T.ok(T.count("[avenger] [browse] the name after Return 'AR Deep Arp' (read ") == 1, T.dump())
+        T.ok(S.front == T.PAGE_WIN and not S.holding["Return"] and not S.menuTaken["Tab"], "the page back, the keys back")
         T.ok(T.held() == 0, "every picture released: " .. T.held())
     "##));
 }
@@ -596,7 +690,8 @@ fn browse_presets_ended_by_the_page_key_or_another_window_posts_the_name_as_not_
               T.show(T.OTHER)
             end
             T.settle(2)
-            T.ok(not S.holding["Return"] and T.open() ~= true, how .. ": the keys back")
+            T.ok(not S.holding["Return"] and not S.menuTaken["Tab"] and not S.menuTaken["Shift+Tab"] and T.open() ~= true,
+              how .. ": the keys back, Tab and Shift+Tab among them")
             T.ok(T.lastPost("state").state.preset == nil, how .. ": the preset posted as not read")
             T.ok(T.starts(T.lastPost("error").text, "Browse Presets: "), tostring(T.lastPost("error").text))
         "##;
@@ -604,12 +699,38 @@ fn browse_presets_ended_by_the_page_key_or_another_window_posts_the_name_as_not_
     }
 }
 
+/// Browse Presets with Avenger's window leaving the front between the act's check and the hand-over
+/// (as handOver reads its keys): handOver answers `not_in_front`, having given the trip up itself,
+/// so the module ends nothing — the page hears the give-up's words, and no "the keyboard was not
+/// handed over" follows on a trip already over.
+#[test]
+fn browse_presets_refused_for_the_front_leaves_the_words_to_the_give_up() {
+    run_mac(&scenario(r##"
+        local _, _, W = T.pageOn({ osc = 1, selected = "osc", index = 1 }, { preset = "LD Lead 1" })
+        local normalize = T.host.keys.normalize
+        rawset(T.host.keys, "normalize", function(k)
+          if debug.info(2, "n") == "handOver" then
+            S.listed, S.front, S.chain = { W, T.OTHER }, T.OTHER, { T.OTHER }
+          end
+          return normalize(k)
+        end)
+        T.tripFrom({ action = "browse_expansion_presets", args = {}, focused = true }, W)
+        T.settle(2)
+        T.ok(not S.holding["Return"], "nothing handed over")
+        T.ok(T.count("done after the trip ended") == 0, T.dump())
+        T.ok(T.lastPost("error").text == "Browse Presets: another window came to the front; nothing more was done",
+          tostring(T.lastPost("error").text))
+    "##));
+}
+
 // ---------------------------------------------------------------------------------------------
 // No key of the module's own; the pictures for calibration; Windows.
 // ---------------------------------------------------------------------------------------------
 
 /// The module sends, types and captures no key of its own while renaming or browsing: nothing is
-/// sent, and every capture made from the message on is the runtime's two, Return and Escape.
+/// sent, and every capture made from the message on is the runtime's — Return and Escape, Return
+/// alone for the browser — and the two it swallows for the module's `swallow`, Tab and Shift+Tab,
+/// taken in a menu.
 #[test]
 fn the_module_sends_types_and_captures_no_key_while_renaming() {
     run_mac(&scenario(r##"
@@ -618,9 +739,9 @@ fn the_module_sends_types_and_captures_no_key_while_renaming() {
         T.reads("LD Lead 1", "My Bass")
         local captured = {}
         local capture = T.host.keys.capture
-        rawset(T.host.keys, "capture", function(spec, fn)
-          captured[#captured + 1] = spec
-          return capture(spec, fn)
+        rawset(T.host.keys, "capture", function(spec, fn, opts)
+          captured[#captured + 1] = spec .. ((opts and opts.menu == "taken") and " (taken)" or "")
+          return capture(spec, fn, opts)
         end)
         local sent = #S.sent
         T.renameOpen({ action = "start_rename", args = {}, focused = true }, W, PLAIN, { 34, 7, 214, 22 })
@@ -632,7 +753,8 @@ fn the_module_sends_types_and_captures_no_key_while_renaming() {
         T.runDue()
         T.nameReads("LD Lead 2", 1200)
         T.ok(#S.sent == sent, "nothing sent: " .. table.concat(S.sent, ","))
-        T.ok(table.concat(captured, ",") == "Return,Escape,Return", table.concat(captured, ","))
+        T.ok(table.concat(captured, ",") == "Return,Escape,Tab (taken),Shift+Tab (taken),Return,Tab (taken),Shift+Tab (taken)",
+          table.concat(captured, ","))
         T.ok(S.front == T.PAGE_WIN and T.held() == 0, "back, nothing held")
     "##));
 }

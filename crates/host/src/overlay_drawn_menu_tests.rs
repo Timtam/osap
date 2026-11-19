@@ -19,16 +19,45 @@
 use super::overlay_menu_tests::run_with;
 
 /// The helpers, added to the harness's `T`.
-const DR: &str = r##"
+pub(super) const DR: &str = r##"
 local S = T.S
 S.clicks = {}
 S.owns = true
 S.ownsAsked = {}
 
 rawset(T.host, "input", T.strict("host.input", {
-  click = function(x, y, opts)
-    S.clicks[#S.clicks + 1] = { x, y, button = opts and opts.button }
+  -- Answered as the host answers a click: true, or false and its error value (S.clickErr, for
+  -- every click asked while it is set). A double-click (`clicks = 2`) as the host makes one on a
+  -- thread of its own: its first click at the call, refused there with S.clickErr; its second, and
+  -- the callback, 100 ms later, as long as the host's gesture takes — the second not sent and the
+  -- callback told S.secondErr while that is set. Each of its clicks is an entry of S.clicks marked
+  -- with its number, `double`. The callback of any click is answered once, on a later tick, as the
+  -- host answers it.
+  click = function(x, y, opts, cb)
+    local double = opts and opts.clicks == 2
+    S.clicks[#S.clicks + 1] = { x, y, button = opts and opts.button, double = double and 1 or nil }
     S.order[#S.order + 1] = "click"
+    local function later(fn, ms) S.after[#S.after + 1] = { at = S.now + (ms or 0), fn = fn } end
+    if S.clickErr then
+      local err = S.clickErr
+      if cb then later(function() cb(false, err) end) end
+      return false, err
+    end
+    if double then
+      later(function()
+        local err = S.secondErr
+        if err == nil then
+          S.clicks[#S.clicks + 1] = { x, y, button = opts.button, double = 2 }
+          S.order[#S.order + 1] = "click"
+        end
+        if cb then
+          if err ~= nil then cb(false, err) else cb(true) end
+        end
+      end, 100)
+    elseif cb then
+      later(function() cb(true) end)
+    end
+    return true
   end,
 }))
 rawset(T.host.window, "ownsPoint", function(id, x, y, opts)
@@ -181,7 +210,7 @@ end
 function T.choose(o, spec)
   S.done = S.done or {}
   local s = { label = "Zoom", at = { 262, 14 }, menuItem = { 10, 20 },
-    onDone = function(_, chosen, why) S.done[#S.done + 1] = tostring(chosen) .. ":" .. tostring(why) end }
+    onDone = function(_, chosen, err) S.done[#S.done + 1] = tostring(chosen) .. ":" .. tostring(err and err.code) end }
   for k, v in pairs(spec or {}) do s[k] = v end
   local out
   assert(T.call("key", function() out = o:chooseMenuItem(s) end) == "Ran")
@@ -290,7 +319,7 @@ fn an_animation_a_flash_and_an_outline_are_no_menu() {
           T.tick(1)
         end
         T.ok(#S.clicks == 1, "no item clicked: " .. #S.clicks)
-        T.ok(S.done[1] == "false:due" and T.count("'Zoom' not chosen — no menu test saw a menu within 8000 ms") == 1,
+        T.ok(S.done[1] == "false:no_menu" and T.count("'Zoom' not chosen — no menu test saw a menu within 8000 ms") == 1,
           tostring(S.done[1]))
         -- Past the press's look, the test is asked once in eight ticks, and stops comparing then.
         T.tick(10)
@@ -365,9 +394,9 @@ fn a_press_where_the_picture_cannot_wait_arms_nothing_and_one_that_moved_on_clic
         local opened = nil
         T.ok(T.call("key", function()
           opened = o:chooseMenuItem({ label = "Zoom", at = { 262, 14 }, menuItem = { 10, 20 },
-            onDone = function(_, chosen, why) S.done[#S.done + 1] = tostring(chosen) .. ":" .. tostring(why) end })
+            onDone = function(_, chosen, err) S.done[#S.done + 1] = tostring(chosen) .. ":" .. tostring(err and err.code) end })
         end) == "Ran")
-        T.ok(opened == false and S.done[1] == "false:inactive" and #S.clicks == clicks, "nothing clicked: " .. tostring(S.done[1]))
+        T.ok(opened == false and S.done[1] == "false:not_in_front" and #S.clicks == clicks, "nothing clicked: " .. tostring(S.done[1]))
         T.ok(T.count("[menu] 'Avenger' 'Zoom': not acting after the picture before the press — the overlay is no longer active") == 1,
           T.dump())
     "##);
@@ -397,6 +426,117 @@ fn a_highlighted_row_keeps_the_popup_and_a_redraw_under_it_is_the_item_taken() {
         T.ok(#S.clicks == 3, "not clicked again")
         T.ok(T.count("[menu item] 'Avenger': 'Zoom' chosen — clicked 2 time(s) at (372,100); the menu has closed") == 1, T.dump())
         T.ok(T.count("drawn: a popup ") == 1, "the redraw is no new popup: " .. T.dump())
+    "##);
+}
+
+/// The second Mac test of VPS Avenger (2026-10-24, its finding 7): Avenger stopped drawing while it
+/// opened Logic's file panel, and its popup, frozen, read as a click it had not taken — the item was
+/// clicked four times. A popup drawn exactly as at the item's click is the click still pending: it is
+/// waited for and not clicked again, said once; once it goes the item is chosen, clicked once. Still
+/// drawn so at the bound, the click was not taken.
+#[test]
+fn a_popup_drawn_as_at_the_click_is_the_click_pending_and_not_clicked_again() {
+    run_mac(r##"
+        local S = T.S
+        local o = T.overlayWith({ T.drawnTest() })
+        T.choose(o)
+        T.drawPopup(362, 80, 482, 200)
+        T.tick(3)
+        T.ok(#S.clicks == 2, "the item: " .. #S.clicks)
+        T.tick(6)
+        T.ok(#S.clicks == 2, "not clicked again: " .. T.dump())
+        T.ok(T.count("[menu item] 'Avenger': 'Zoom' — test 'drawn' sees the menu drawn as at the item's click: the "
+          .. "click is waited for, not made again") == 1, T.dump())
+        T.clearPopup()
+        T.tick(4)
+        T.ok(#S.clicks == 2 and T.count("[menu item] 'Avenger': 'Zoom' chosen — clicked 1 time(s) at (372,100); the menu "
+          .. "has closed") == 1, T.dump())
+        -- Frozen until the bound.
+        T.choose(o)
+        T.drawPopup(362, 80, 482, 200)
+        T.tick(70)
+        T.ok(#S.clicks == 4, "the opener and the item once: " .. #S.clicks)
+        T.ok(S.done[#S.done] == "false:refused" and T.count("not chosen — the menu was still there after 1 click(s) on the item at (372,100)") == 1, tostring(S.done[#S.done]))
+    "##);
+}
+
+/// A click made again — the popup drawn again, its row under the pointer highlighted — is the one a
+/// frozen popup is compared with from then on: a plug-in that took that click and stopped drawing
+/// while it acts on it is not clicked a third and a fourth time. Once the popup goes the item is
+/// chosen, clicked twice.
+#[test]
+fn a_popup_frozen_after_a_click_made_again_is_that_click_pending() {
+    run_mac(r##"
+        local S = T.S
+        local o = T.overlayWith({ T.drawnTest() })
+        T.choose(o)
+        T.drawPopup(362, 80, 482, 200)
+        T.tick(3)
+        T.ok(#S.clicks == 2, "the item: " .. #S.clicks)
+        T.drawPopup(362, 95, 482, 106, { 90, 90, 200 })
+        T.tick(2)
+        T.ok(#S.clicks == 3, "clicked again: " .. T.dump())
+        T.tick(10)
+        T.ok(#S.clicks == 3, "not clicked a third time: " .. T.dump())
+        T.ok(T.count("[menu item] 'Avenger': 'Zoom' — test 'drawn' sees the menu drawn as at the item's click: the "
+          .. "click is waited for, not made again") == 1, T.dump())
+        T.clearPopup()
+        T.tick(4)
+        T.ok(#S.clicks == 3 and T.count("[menu item] 'Avenger': 'Zoom' chosen — clicked 2 time(s) at (372,100); the menu "
+          .. "has closed") == 1, T.dump())
+    "##);
+}
+
+/// A window of the plug-in's process that came over the item's point after its click is the item
+/// taken — a dialog the item opened — though the popup under it was drawn again: not clicked again.
+/// One away from the point is not; one listed as soon as the click returns is, since the windows are
+/// listed before it.
+#[test]
+fn a_new_window_of_the_plugin_over_the_items_point_is_the_item_taken() {
+    run(r##"
+        local S = T.S
+        local DIALOG = { id = 950, title = "Load Preset...", class = "#32770", app = { pid = 4242, exe = "reaper.exe" },
+          bounds = { x = 300, y = 60, w = 600, h = 400 }, client = { x = 300, y = 60, w = 600, h = 400 } }
+        local FAR = { id = 951, title = "Elsewhere", class = "#32770", app = { pid = 4242, exe = "reaper.exe" },
+          bounds = { x = 1200, y = 600, w = 100, h = 100 }, client = { x = 1200, y = 600, w = 100, h = 100 } }
+        local o = T.overlayWith({ T.drawnTest() })
+        T.choose(o)
+        T.drawPopup(362, 80, 482, 200)
+        T.tick(3)
+        T.ok(#S.clicks == 2, "the item: " .. #S.clicks)
+        -- Away from the point: the popup drawn again is a click not taken, as before.
+        S.listed = { T.MAIN, T.FX, FAR }
+        T.drawPopup(362, 95, 482, 106, { 90, 90, 200 })
+        T.tick(2)
+        T.ok(#S.clicks == 3, "clicked again: " .. T.dump())
+        -- Over the point.
+        S.listed = { T.MAIN, T.FX, FAR, DIALOG }
+        T.drawPopup(362, 95, 482, 106, { 90, 200, 90 })
+        T.tick(2)
+        T.ok(#S.clicks == 3, "not clicked again: " .. T.dump())
+        T.ok(T.count("[menu item] 'Avenger': 'Zoom' chosen — clicked 2 time(s) at (372,100); a new window of the "
+          .. "plug-in's process, 'Load Preset...' (id 950), is over the item's point") == 1, T.dump())
+    "##);
+    // One that is listed as the item's click returns: the plug-in's windows are taken before it.
+    run(r##"
+        local S = T.S
+        local DIALOG = { id = 950, title = "Load Preset...", class = "#32770", app = { pid = 4242, exe = "reaper.exe" },
+          bounds = { x = 300, y = 60, w = 600, h = 400 }, client = { x = 300, y = 60, w = 600, h = 400 } }
+        local o = T.overlayWith({ T.drawnTest() })
+        T.choose(o)
+        T.drawPopup(362, 80, 482, 200)
+        local click = T.host.input.click
+        rawset(T.host, "input", { click = function(x, y, opts)
+          local r, e = click(x, y, opts)
+          if #S.clicks == 2 then S.listed = { T.MAIN, T.FX, DIALOG } end
+          return r, e
+        end })
+        T.tick(3)
+        T.ok(#S.clicks == 2 and S.listed ~= nil, "the item: " .. #S.clicks)
+        T.drawPopup(362, 95, 482, 106, { 90, 200, 90 })
+        T.tick(2)
+        T.ok(#S.clicks == 2 and T.count("[menu item] 'Avenger': 'Zoom' chosen — clicked 1 time(s) at (372,100); a new "
+          .. "window of the plug-in's process, 'Load Preset...' (id 950), is over the item's point") == 1, T.dump())
     "##);
 }
 
@@ -474,6 +614,116 @@ fn a_sparse_popup_goes_by_most_of_its_lines() {
     "##);
 }
 
+/// The developer's Mac test of 2026-10-31 (its finding 1): two Tabs went through to VPS Avenger's
+/// MENU popup and highlighted one of its four rows, and the drawn test said the popup had gone —
+/// "29 columns and 19 rows not as they were, a popup at least 48x36.8; 63 of its 111 lines as they
+/// were" — while the strip's reads still photographed it; every later press began with it on
+/// screen. Replayed in MENU's region at 80 % (152 x 96, the smallest popup 48 x 36.8): a popup of
+/// 92 x 78 at the region's left, its item clicked and chosen at the click (`retries = 0`, as MENU's
+/// items were), then a band of 19 rows of a lighter colour across it — every column of the popup
+/// and the band's rows no longer read as at the sighting, 111 of its 170 lines, so the share rule
+/// alone says gone. It is ONE band of rows, under the smallest popup's height, and none of those
+/// lines reads as before the press: the popup is still there, said once, and the keys stay the
+/// popup's. Cleared, it has gone and the keys come back.
+#[test]
+fn a_highlighted_row_in_a_four_row_popup_is_not_its_close() {
+    run_mac(r##"
+        local S = T.S
+        S.region = { 384, 162, 536, 258 }
+        local o = T.overlayWith({ T.drawnTest({ 48, 36.8 }) })
+        T.choose(o, { retries = 0 })
+        T.drawPopup(384, 162, 476, 240, { 60, 60, 60 })
+        T.tick(3)
+        T.ok(T.count("[menu] 'Avenger': drawn: a popup 92x78 at 384,162, alike at readings") == 1, T.dump())
+        T.ok(#S.clicks == 2 and T.clickAt(2) == "394,182", "the item: " .. T.clickAt(2))
+        T.ok(T.open() == true, "open")
+        -- The row highlighted.
+        T.drawPopup(384, 181, 476, 200, { 140, 140, 140 })
+        T.tick(4)
+        T.ok(T.count("has gone") == 0 and T.open() == true, "still there, the keys the popup's: " .. T.dump())
+        T.ok(T.count("[menu] 'Avenger': drawn: the popup 92x78 at 384,162 is still there at reading ") == 1
+          and T.count("though 111 of its 170 lines are not as they were — one band of 19 rows at 181-199, under a "
+          .. "popup's height (36.8), 0 of the 111 lines not as they were read as before the press: a row highlighted, "
+          .. "not its close") == 1, "said once: " .. T.dump())
+        T.ok(#S.clicks == 2, "not clicked again: " .. #S.clicks)
+        T.clearPopup()
+        T.tick(4)
+        T.ok(T.count("[menu] 'Avenger': drawn: the popup 92x78 at 384,162 has gone at reading ") == 1, T.dump())
+        T.ok(T.open() == false and #S.clicks == 2, "closed, the keys back")
+    "##);
+}
+
+/// The guard on the rule above: a popup that differs from what lies under it in six bands of rows
+/// (rows between them unchanged by it, and so not compared), gone with the plug-in redrawn in
+/// another colour under it — none of its lines reads as before the press any more, nor as at the
+/// sighting — is gone: the rows that changed span more than the smallest popup's height, which no
+/// highlighted row does. And two of its bands changed with one between them as it was are two
+/// bands, no highlighted row either: gone, the rule erring toward "gone", though the lines read
+/// otherwise than before the press. The log says why each time.
+#[test]
+fn a_sparse_popup_closing_over_a_redrawn_plugin_is_still_gone() {
+    let scenario = |change: &str, why: &str| {
+        format!(r##"
+        local S = T.S
+        local o = T.overlayWith({{ T.drawnTest({{ 100, 100 }}) }})
+        T.choose(o)
+        for b = 0, 5 do T.drawPopup(362, 80 + b * 20, 482, 90 + b * 20) end
+        T.tick(3)
+        T.ok(T.count("[menu] 'Avenger': drawn: a popup 120x110 at 362,80, alike at readings 1 and 2") == 1, T.dump())
+        T.ok(#S.clicks == 2, "the item")
+        {change}
+        T.tick(4)
+        T.ok(T.count("[menu] 'Avenger': drawn: the popup 120x110 at 362,80 has gone at reading ") == 1
+          and T.count("{why} — not comparing until the next press") == 1, T.dump())
+        T.ok(T.count("is still there") == 0, T.dump())
+        T.ok(#S.clicks == 2 and T.open() == false, "closed, clicked once")
+        "##)
+    };
+    run(&scenario(
+        "T.clearPopup()
+        T.background({ 70, 50, 30 })",
+        "(120 columns and 60 rows not as they were, a popup at least 100x100; 0 of its 180 lines as they were), the \
+         rows not as they were span 110 pixels, not under a popup's height",
+    ));
+    run(&scenario(
+        "T.drawPopup(362, 80, 482, 90, { 90, 90, 200 })
+        T.drawPopup(362, 120, 482, 130, { 90, 90, 200 })",
+        "(120 columns and 20 rows not as they were, a popup at least 100x100; 40 of its 180 lines as they were), the \
+         rows not as they were in 2 bands, with rows as they were between them",
+    ));
+}
+
+/// The rule's second half (the review of 0.16, its finding 2): a popup whose fill differs from the
+/// plug-in under it in one band of rows only — 21 rows across its top, its sides a line of a pixel
+/// below them, which changes the rows' extremes and not their fill — fewer than the smallest popup's
+/// height (36.8), so that all its rows changing back are one band under a popup's height, as a
+/// highlighted row is. It closes over the plug-in as it was: every one of those lines reads as
+/// before the press again, more than half of them, which no highlight does — gone, and the log says
+/// why. Without that half the popup would be "still there" for good, the keys the plug-in's.
+#[test]
+fn a_popup_of_one_band_closing_over_the_plugin_as_it_was_is_gone() {
+    run_mac(r##"
+        local S = T.S
+        local o = T.overlayWith({ T.drawnTest({ 48, 36.8 }) })
+        T.choose(o)
+        T.drawPopup(362, 80, 454, 101)
+        T.drawPopup(362, 101, 363, 120)
+        T.drawPopup(453, 101, 454, 120)
+        T.tick(3)
+        T.ok(T.count("[menu] 'Avenger': drawn: a popup 92x40 at 362,80, alike at readings") == 1, T.dump())
+        T.ok(#S.clicks == 2, "the item")
+        T.ok(T.open() == true, "open")
+        T.clearPopup()
+        T.tick(4)
+        T.ok(T.count("[menu] 'Avenger': drawn: the popup 92x40 at 362,80 has gone at reading ") == 1
+          and T.count("(92 columns and 21 rows not as they were, a popup at least 48x36.8; 0 of its 113 lines as they "
+            .. "were), the rows not as they were one band, but 113 of the 113 lines not as they were read as before the "
+            .. "press — not comparing until the next press") == 1, T.dump())
+        T.ok(T.count("is still there") == 0, T.dump())
+        T.ok(#S.clicks == 2 and T.open() == false, "closed, clicked once, the keys back")
+    "##);
+}
+
 /// The smallest popup: a change smaller than it is no menu, whether the smallest is the test's own
 /// default (12 x 12) or the one the region answers with its rectangle; the log says which.
 #[test]
@@ -523,7 +773,7 @@ fn a_press_covered_after_its_picture_a_late_reading_and_a_failed_one() {
           S.owns = false
         end
         T.choose(o)
-        T.ok(#S.clicks == 0 and S.done[1] == "false:refused", "refused, nothing clicked: " .. tostring(S.done[1]))
+        T.ok(#S.clicks == 0 and S.done[1] == "false:covered", "refused, nothing clicked: " .. tostring(S.done[1]))
         T.ok(T.count("drawn: armed on") == 0, "nothing armed: " .. T.dump())
         S.owns = true
         -- A reading of the last press, answered after the next one.
@@ -569,6 +819,8 @@ fn a_choice_follows_the_test_that_placed_its_item_not_another_of_its_name() {
         T.drawPopup(362, 80, 482, 200)
         T.tick(3)
         T.ok(#S.clicks == 2 and T.count("drawn: a popup 120x100 at 362,80") == 1, "both see it: " .. T.dump())
+        -- Drawn again — its row under the pointer highlighted — and still there: not taken.
+        T.drawPopup(362, 95, 482, 106, { 90, 90, 200 })
         T.tick(2)
         T.ok(#S.clicks == 3 and T.count("sees another window in its place") == 0, "clicked again: " .. T.dump())
         T.clearPopup()
@@ -578,10 +830,14 @@ fn a_choice_follows_the_test_that_placed_its_item_not_another_of_its_name() {
     "##);
 }
 
-/// RG4: `O.doubleClick` with `button`, both clicks with it and the callback once the second has gone
-/// out (90 ms later, as a handler of the timer's); without options, two plain clicks as ever; a
-/// button it does not know, options that are not a table and a callback that is not a function
-/// raise, naming them.
+/// RG4: `O.doubleClick` with `button` — one double-click of the host's (`clicks = 2`), both clicks
+/// with it — and the callback once, after the second click has gone out; without options, or with
+/// the left button, a double-click of the left button; a button it does not know, options that are
+/// not a table and a callback that is not a function raise, naming them, and click nothing. And
+/// D41: it answers as the host's click does, `true` at the call and the gesture's answer to the
+/// callback; a double-click the host refuses at the call answers its error there and the callback
+/// hears the same table on a later turn; one whose second half the host did not send — the window at
+/// the point changed — is `true` at the call and `covered` to the callback, handed on as it came.
 #[test]
 fn a_double_click_takes_a_button_and_calls_back_after_the_second_click() {
     run(r##"
@@ -590,16 +846,18 @@ fn a_double_click_takes_a_button_and_calls_back_after_the_second_click() {
         T.ok(T.call("key", function()
           T.O.doubleClick(410, 120, { button = "right" }, function() after = #S.clicks end)
         end) == "Ran")
-        T.ok(#S.clicks == 1 and S.clicks[1].button == "right" and after == nil, "the first click, right")
+        T.ok(#S.clicks == 1 and S.clicks[1].button == "right" and S.clicks[1].double == 1 and after == nil,
+          "one double-click asked of the host, its first click at the call, right")
         T.tick(1)
-        T.ok(#S.clicks == 2 and S.clicks[2].button == "right" and S.clicks[2][1] == 410 and after == 2,
-          "the second, then the callback: " .. tostring(after))
+        T.ok(#S.clicks == 2 and S.clicks[2].button == "right" and S.clicks[2].double == 2 and S.clicks[2][1] == 410
+          and after == 2, "the second, then the callback: " .. tostring(after))
         T.O.doubleClick(5, 6)
         T.tick(1)
-        T.ok(#S.clicks == 4 and S.clicks[3].button == nil and S.clicks[4].button == nil, "two plain clicks")
+        T.ok(#S.clicks == 4 and S.clicks[3].button == nil and S.clicks[4].button == nil and S.clicks[4].double == 2,
+          "a double-click of the left button")
         T.O.doubleClick(5, 6, { button = "left" })
         T.tick(1)
-        T.ok(#S.clicks == 6 and S.clicks[6].button == nil, "left is a plain click")
+        T.ok(#S.clicks == 6 and S.clicks[6].button == nil, "left is the host's default button")
         local ok, err = pcall(T.O.doubleClick, 1, 2, { button = "x" })
         T.ok(not ok and string.find(err, 'O.doubleClick: opts.button must be "left", "right" or "middle", got x', 1, true), err)
         ok, err = pcall(T.O.doubleClick, 1, 2, "right")
@@ -607,5 +865,35 @@ fn a_double_click_takes_a_button_and_calls_back_after_the_second_click() {
         ok, err = pcall(T.O.doubleClick, 1, 2, nil, 5)
         T.ok(not ok and string.find(err, "the callback (fourth argument) must be a function or nil, got number", 1, true), err)
         T.ok(#S.clicks == 6, "nothing clicked by a call that raised")
+        local answers = nil
+        local calls = 0
+        local first = table.pack(T.O.doubleClick(410, 120, nil, function(...) calls += 1; answers = table.pack(...) end))
+        T.ok(first.n == 1 and first[1] == true, "true at the call")
+        T.tick(1)
+        T.ok(answers and answers[1] == true and answers[2] == nil, "the callback hears the gesture's answer")
+        T.tick(2)
+        T.ok(calls == 1, "called once: " .. calls)
+        local covered = T.E("covered", "something else is drawn over the point")
+        S.clickErr = covered
+        answers = nil
+        local ok2, err2 = T.O.doubleClick(410, 120, nil, function(...) answers = table.pack(...) end)
+        T.ok(ok2 == false and rawequal(err2, covered) and #S.clicks == 9 and answers == nil,
+          "the host's refusal at the call, and nothing called back yet: " .. T.what(err2))
+        T.tick(1)
+        T.ok(#S.clicks == 9 and answers and answers[1] == false and rawequal(answers[2], covered),
+          "no second click, and the callback hears the same error value")
+        T.ok(T.count("overlay: a double-click at (410,120) was not made — something else is drawn over the point") == 1,
+          T.dump())
+        S.clickErr = nil
+        -- The second half not sent by the host: true at the call, `covered` to the callback.
+        local cut = T.E("covered", "the window at the point changed after the first click: the second click was not sent")
+        S.secondErr = cut
+        answers = nil
+        local ok3 = T.O.doubleClick(410, 120, { button = "right" }, function(...) answers = table.pack(...) end)
+        T.ok(ok3 == true and #S.clicks == 10, "true at the call, the first click made")
+        T.tick(1)
+        T.ok(#S.clicks == 10 and answers and answers[1] == false and rawequal(answers[2], cut),
+          "the second not made, and the callback hears the host's error value: " .. T.what(answers and answers[2]))
+        S.secondErr = nil
     "##);
 }

@@ -43,7 +43,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, ScreenToClient, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor,
@@ -59,21 +59,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
 };
 
-// The refusals a click for a `window` shares with the Mac's posted click: the window gone, the
-// point outside it, on its frame, or under another window.
-use super::{ActJob, MouseButton, COVERED, FRAME, GONE, OUTSIDE};
+use super::{ActJob, MouseButton};
+use crate::errors::common::WINDOW_GONE;
+// The refusals a click for a `window` shares with the Mac's posted click — the window gone, the
+// point outside it, on its frame, or under another window — and this file's own: the program of
+// higher rights (Windows refuses a message, a style change and an injected click from a process
+// of lower rights, a click without saying so), a program's main window (one nothing owns, or one
+// marked for the taskbar), the style not kept (the program set it back, or never took it), and a
+// click with the style that reached the thread after the application began to end.
+use crate::errors::input::{
+    COVERED, ENDING, FRAME, HIGHER, MAIN_WINDOW, MESSAGE_NOT_TAKEN, NOT_KEPT, NO_ANSWER_ERROR, NO_ANSWER_WITHIN, OUTSIDE,
+    RESTORE_LIST, STYLE_NOT_TAKEN,
+};
+use crate::errors::HostError;
 use crate::logging;
-
-/// The program runs elevated and this application does not: Windows refuses a message, a style
-/// change and an injected click from a process of lower rights (a click without saying so).
-pub(super) const HIGHER: &str = "the window's program runs with higher rights";
-/// The window's top-level window is one nothing owns, or one marked for the taskbar.
-pub(super) const MAIN_WINDOW: &str = "the window belongs to a program's main window, which never gets the no-activate \
-     style: only a window another window owns — a plug-in's floating window — does";
-/// The program set the style back, or never took it.
-pub(super) const NOT_KEPT: &str = "the window did not keep the no-activate style";
-/// A click with the style that reached the thread after the application began to end.
-pub(super) const ENDING: &str = "the application is ending";
 
 /// How long a program may take to answer the question asked before its window's style is
 /// changed — the same bound the accessibility calls have — and at the end, when the application
@@ -106,26 +105,69 @@ const MK_MBUTTON: usize = 0x0010;
 /// (`WM_NCHITTEST`), so a transparent window a toolkit lays over its content — JUCE's over an
 /// OpenGL editor — is taken for the window drawn there. The posted click's log line names the
 /// window it went into, which is where such a case shows.
-pub(super) fn target(window: isize, x: i32, y: i32) -> Result<HWND, String> {
+pub(super) fn target(window: isize, x: i32, y: i32) -> Result<HWND, HostError> {
     let w = window as HWND;
     // SAFETY: every handle is checked by the calls it is passed to; a stale one fails them.
     unsafe {
         if w.is_null() || IsWindow(w) == 0 {
-            return Err(GONE.into());
+            return Err(HostError::of(&WINDOW_GONE));
         }
         let mut r: RECT = std::mem::zeroed();
         if GetWindowRect(w, &mut r) == 0 {
-            return Err(GONE.into());
+            return Err(HostError::of(&WINDOW_GONE));
         }
         if !(x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
-            return Err(OUTSIDE.into());
+            return Err(HostError::of(&OUTSIDE));
         }
         let at = WindowFromPoint(POINT { x, y });
         if at.is_null() || (at != w && IsChild(w, at) == 0) {
-            return Err(COVERED.into());
+            return Err(HostError::of(&COVERED));
         }
         Ok(at)
     }
+}
+
+/// Whether input this process sends reaches a window of a process at integrity level `target`,
+/// this one being at `own` and holding UIAccess or not (the levels as
+/// `hook_watch_thread::process_level` reads them: 0x2000 medium, 0x3000 high). Windows drops input
+/// on its way into a process of higher rights (the User Interface Privilege Isolation), unless the
+/// sender holds UIAccess. A level that could not be read is taken to reach: nothing says it does not.
+pub(super) fn input_reaches(own: Option<u32>, ui_access: bool, target: Option<u32>) -> bool {
+    match (own, target) {
+        (Some(own), Some(target)) => ui_access || target <= own,
+        _ => true,
+    }
+}
+
+/// This application's integrity level and whether it holds UIAccess: read once, as neither changes
+/// while it runs.
+fn own_rights() -> (Option<u32>, bool) {
+    static OWN: std::sync::OnceLock<(Option<u32>, bool)> = std::sync::OnceLock::new();
+    // SAFETY: the pseudo handle of this process needs no closing; the token is closed by both.
+    *OWN.get_or_init(|| unsafe {
+        let me = GetCurrentProcess();
+        (super::hook_watch_thread::process_level(me), super::hook_watch_thread::process_ui_access(me))
+    })
+}
+
+/// Whether the program of `at` — the window a click through the system's input goes into — runs
+/// with higher rights than this application ([`input_reaches`]). Such a click is dropped on its way
+/// in, and `SendInput` counts it as taken all the same: neither its answer nor its last error says
+/// so. Asks the program nothing — its process's token is read, a local query — so it is cheap on the
+/// event loop. A window whose process or level cannot be read is not refused.
+pub(super) fn higher_rights(at: HWND) -> bool {
+    higher_rights_with(at, own_rights(), super::hook_watch_thread::level_of_pid)
+}
+
+/// [`higher_rights`] with this application's rights `own` (its level, and whether it holds
+/// UIAccess) and the lookup `level_of` of a process's level by its id given.
+fn higher_rights_with(at: HWND, own: (Option<u32>, bool), level_of: impl Fn(u32) -> Option<u32>) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: a plain query; it validates the handle.
+    if unsafe { GetWindowThreadProcessId(at, &mut pid) } == 0 {
+        return false;
+    }
+    !input_reaches(own.0, own.1, level_of(pid))
 }
 
 /// A window's class name, for the log.
@@ -194,11 +236,29 @@ pub(super) fn button_messages(button: MouseButton) -> (u32, u32) {
     }
 }
 
-/// What a failed post, style change or answer says, by its error code.
-pub(super) fn refused(what: &str, error: u32) -> String {
+/// What a window did not take: a posted message, or the style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Took {
+    Message,
+    Style,
+}
+
+/// What a failed post or style change says, by its error code: a program of higher rights, or the
+/// error.
+pub(super) fn refused(what: Took, error: u32) -> HostError {
+    match (error, what) {
+        (5, _) => HostError::of(&HIGHER),
+        (_, Took::Message) => HostError::with(&MESSAGE_NOT_TAKEN, format!("the window did not take the message (error {error})")),
+        (_, Took::Style) => HostError::with(&STYLE_NOT_TAKEN, format!("the window did not take the style (error {error})")),
+    }
+}
+
+/// What a failed post of a key to `hwnd` says, by its error code: as [`refused`] says it, and a
+/// handle that names no window (`ERROR_INVALID_WINDOW_HANDLE`) as the window gone.
+pub(super) fn post_refused(error: u32) -> HostError {
     match error {
-        5 => HIGHER.to_string(),
-        _ => format!("the window did not take {what} (error {error})"),
+        1400 => HostError::of(&WINDOW_GONE),
+        e => refused(Took::Message, e),
     }
 }
 
@@ -215,7 +275,7 @@ pub(super) fn in_client(p: (i32, i32), client: (i32, i32)) -> bool {
 /// the client rectangle read on the thread switched to the window's own context, where no
 /// scaling of Windows' can come between — whether `GetClientRect` scales another context's read
 /// is nothing to build on.
-fn client_place(at: HWND, x: i32, y: i32) -> Result<((i32, i32), &'static str, u32), String> {
+fn client_place(at: HWND, x: i32, y: i32) -> Result<((i32, i32), &'static str, u32), HostError> {
     // SAFETY: local calls on a handle `target` checked; the thread's context is put back.
     unsafe {
         let ctx = GetWindowDpiAwarenessContext(at);
@@ -231,7 +291,7 @@ fn client_place(at: HWND, x: i32, y: i32) -> Result<((i32, i32), &'static str, u
             SetThreadDpiAwarenessContext(old);
         }
         if !mapped || !measured {
-            return Err(GONE.into());
+            return Err(HostError::of(&WINDOW_GONE));
         }
         let words = awareness_words(
             GetAwarenessFromDpiAwarenessContext(ctx),
@@ -244,7 +304,7 @@ fn client_place(at: HWND, x: i32, y: i32) -> Result<((i32, i32), &'static str, u
         }
         let own = scaled_client((p.x, p.y), GetDpiForWindow(at), dx);
         if !in_client(own, (c.right, c.bottom)) {
-            return Err(FRAME.into());
+            return Err(HostError::of(&FRAME));
         }
         Ok((own, words, dx))
     }
@@ -255,30 +315,43 @@ fn client_place(at: HWND, x: i32, y: i32) -> Result<((i32, i32), &'static str, u
 /// `move_pointer` is false. On the event loop: every call here is local or a post, and a post
 /// never waits for the other program. `Ok` says the three messages were posted — not that the
 /// program did anything with them; one line in the log either way.
-pub(super) fn post_click(window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<(), String> {
+pub(super) fn post_click(window: isize, x: i32, y: i32, button: MouseButton, move_pointer: bool) -> Result<(), HostError> {
     let at = target(window, x, y)?;
     let ((cx, cy), mode, monitor_dpi) = client_place(at, x, y)?;
     // SAFETY: local calls; the posts go to a window `target` checked, and fail if it went since.
-    unsafe {
-        if move_pointer {
-            SetCursorPos(x, y);
-        }
+    let pointer = unsafe {
+        // Read: a pointer Windows did not put there is said in the line, with its error, and the
+        // click is posted all the same, as with `move = false`.
+        let pointer = if !move_pointer {
+            None
+        } else if SetCursorPos(x, y) != 0 {
+            Some(Ok(()))
+        } else {
+            Some(Err(GetLastError()))
+        };
         let ctrl = GetAsyncKeyState(i32::from(VK_CONTROL)) < 0;
         let shift = GetAsyncKeyState(i32::from(VK_SHIFT)) < 0;
         let lp = mouse_lparam(cx, cy);
         let (down, up) = button_messages(button);
-        for (msg, wp) in [
+        // A message refused after the press was posted is not followed by the release: Windows
+        // refuses a post for a window gone or a queue full, which a second post meets as well. What
+        // stayed posted is the error's detail (`stayed_posted`).
+        for (posted, (msg, wp)) in [
             (WM_MOUSEMOVE, mouse_wparam(None, ctrl, shift)),
             (down, mouse_wparam(Some(button), ctrl, shift)),
             (up, mouse_wparam(None, ctrl, shift)),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             if PostMessageW(at, msg, wp, lp) == 0 {
-                let why = refused("the message", GetLastError());
+                let why = refused(Took::Message, GetLastError());
                 logging::line("input", &format!("posted click for window {window}: refused at 0x{msg:04x}: {why}"));
-                return Err(why);
+                return Err(why.with_detail(stayed_posted(posted).to_string()));
             }
         }
-    }
+        pointer
+    };
     logging::line(
         "input",
         &format!(
@@ -288,10 +361,21 @@ pub(super) fn post_click(window: isize, x: i32, y: i32, button: MouseButton, mov
             at as isize,
             class_of(at),
             monitor_dpi * 100 / 96,
-            if move_pointer { "yes" } else { "no" }
+            match pointer {
+                Some(Ok(())) => "yes".to_string(),
+                Some(Err(e)) => format!("no, Windows did not put it there (error {e})"),
+                None => "no".to_string(),
+            }
         ),
     );
     Ok(())
+}
+
+/// What a posted click left posted when Windows refused its message number `refused` of its three
+/// — the move, the press, the release — for the error's `detail`: a press refused at its release
+/// stays posted without one, which the program reads as a button still down.
+fn stayed_posted(refused: usize) -> &'static str {
+    ["nothing was posted", "the move stayed posted", "the move and the press stayed posted, the press without its release"][refused]
 }
 
 // ── The no-activate style ─────────────────────────────────────────────────────────────────────
@@ -459,7 +543,7 @@ fn write_ledger() -> Result<(), String> {
 /// changed, which waits for it without a bound. A probe, not a decision about any state: a
 /// program that does not answer keeps its window as it is. One that answers and then hangs as
 /// its style is changed still holds the thread until it answers that.
-fn answers(hwnd: HWND, ms: u32) -> Result<(), String> {
+fn answers(hwnd: HWND, ms: u32) -> Result<(), HostError> {
     // SAFETY: a stale handle fails the call.
     unsafe {
         let mut result = 0usize;
@@ -467,9 +551,9 @@ fn answers(hwnd: HWND, ms: u32) -> Result<(), String> {
             return Ok(());
         }
         match GetLastError() {
-            5 => Err(HIGHER.to_string()),
-            1460 | 0 => Err(format!("the window's program did not answer within {ms} ms")),
-            e => Err(format!("the window's program did not answer (error {e})")),
+            5 => Err(HostError::of(&HIGHER)),
+            1460 | 0 => Err(HostError::with(&NO_ANSWER_WITHIN, format!("the window's program did not answer within {ms} ms"))),
+            e => Err(HostError::with(&NO_ANSWER_ERROR, format!("the window's program did not answer (error {e})"))),
         }
     }
 }
@@ -484,14 +568,14 @@ fn ex_style(hwnd: HWND) -> u32 {
 /// window holds afterwards its callers read back either way: a change Windows made can still be
 /// answered with an error, and a style that is on is held — written down and given back —
 /// whatever the answer was.
-fn set_ex_style(hwnd: HWND, style: u32) -> Result<(), String> {
+fn set_ex_style(hwnd: HWND, style: u32) -> Result<(), HostError> {
     // SAFETY: a cross-process style change, made on a thread of the host's after `answers`.
     unsafe {
         SetLastError(0);
         if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize) == 0 {
             let e = GetLastError();
             if e != 0 {
-                return Err(refused("the style", e));
+                return Err(refused(Took::Style, e));
             }
         }
     }
@@ -503,28 +587,28 @@ fn set_ex_style(hwnd: HWND, style: u32) -> Result<(), String> {
 /// the job — the style, held, and the click — for a thread of the host's. Local calls only. The
 /// job writes what refused it on the thread to the log itself, so a click handed over without a
 /// callback is accounted for too.
-pub(super) fn prepare_hold(window: isize, x: i32, y: i32, button: MouseButton, owner: usize) -> Result<ActJob, String> {
+pub(super) fn prepare_hold(window: isize, x: i32, y: i32, button: MouseButton, owner: usize) -> Result<ActJob, HostError> {
     if STOPPING.load(Ordering::SeqCst) {
-        return Err(ENDING.into());
+        return Err(HostError::of(&ENDING));
     }
     target(window, x, y)?;
     // SAFETY: local calls on a handle `target` checked.
     let (root, front) = unsafe { (GetAncestor(window as HWND, GA_ROOT), GetForegroundWindow() as isize) };
     if root.is_null() {
-        return Err(GONE.into());
+        return Err(HostError::of(&WINDOW_GONE));
     }
     // SAFETY: as above.
     let owned = unsafe { !GetWindow(root, GW_OWNER).is_null() };
     if !owned || ex_style(root) & WS_EX_APPWINDOW != 0 {
-        return Err(MAIN_WINDOW.into());
+        return Err(HostError::of(&MAIN_WINDOW));
     }
-    let who = Identity::of(root).ok_or_else(|| GONE.to_string())?;
+    let who = Identity::of(root).ok_or_else(|| HostError::of(&WINDOW_GONE))?;
     let pending = Pending::new();
     Ok(Box::new(move || {
         let _pending = pending;
         let made = hold_and_click(&who, front, owner, x, y, button);
         if let Err(why) = &made {
-            logging::line("input", &refusal_line(window, x, y, why));
+            logging::line("input", &refusal_line(window, x, y, why.message()));
         }
         made
     }))
@@ -538,30 +622,28 @@ pub(super) fn refusal_line(window: isize, x: i32, y: i32, why: &str) -> String {
 
 /// On the thread: the style given — or found already given, by this application or by the
 /// program itself — and the click made, as a real one: the pointer to the point, the button
-/// pressed and released.
-fn hold_and_click(who: &Identity, front: isize, owner: usize, x: i32, y: i32, button: MouseButton) -> Result<(), String> {
+/// pressed and released. First, on this thread, the wait every single click through the input
+/// makes where Windows would take it for a double-click's second press (held_click.rs, the
+/// maintainer's D4 of 2026-10-31) — before the window is looked at, so what is looked at is the
+/// window as it is when the click is made.
+fn hold_and_click(who: &Identity, front: isize, owner: usize, x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {
+    super::held_click::wait_here(x, y, button);
     if !who.still_there() {
-        return Err(GONE.into());
+        return Err(HostError::of(&WINDOW_GONE));
     }
     hold(who, front, owner)?;
-    let (down, up) = super::windows::button_flags(button);
-    // SAFETY: the system's input, as every click of the host's.
-    unsafe {
-        SetCursorPos(x, y);
-        super::windows::send_mouse_event(down, 0);
-        super::windows::send_mouse_event(up, 0);
-    }
-    // Its release lets go of a button pressed before it, as every click's (windows.rs, PRESSED).
-    super::windows::note_button(button, false);
+    // The system's input, as every click of the host's — its release lets go of a button pressed
+    // before it, as every click's (windows.rs, PRESSED) — and what Windows did not take, answered.
+    super::windows::click_input(x, y, button)?;
     logging::line("input", &format!("clicked window {} ('{}') at {x},{y} without activating it", who.hwnd, who.class));
     Ok(())
 }
 
 /// The style on `who`, for module `owner`'s clicks made while `front` is in front — none once the
 /// application is ending, whose last give-back may already be on its way.
-fn hold(who: &Identity, front: isize, owner: usize) -> Result<(), String> {
+fn hold(who: &Identity, front: isize, owner: usize) -> Result<(), HostError> {
     if STOPPING.load(Ordering::SeqCst) {
-        return Err(ENDING.into());
+        return Err(HostError::of(&ENDING));
     }
     let hwnd = who.hwnd as HWND;
     let known = {
@@ -594,7 +676,7 @@ fn hold(who: &Identity, front: isize, owner: usize) -> Result<(), String> {
         locked(&ADDING).push(who.clone());
         if let Err(e) = write_ledger() {
             forget_unheld(who);
-            return Err(format!("the list of windows to give their style back could not be written ({e})"));
+            return Err(HostError::with(&RESTORE_LIST, format!("the list of windows to give their style back could not be written ({e})")));
         }
     }
     let set = set_ex_style(hwnd, style | WS_EX_NOACTIVATE);
@@ -604,7 +686,7 @@ fn hold(who: &Identity, front: isize, owner: usize) -> Result<(), String> {
         if !known {
             forget_unheld(who);
         }
-        return Err(set.err().unwrap_or_else(|| NOT_KEPT.to_string()));
+        return Err(set.err().unwrap_or_else(|| HostError::of(&NOT_KEPT)));
     }
     if !known {
         // Held first, then off the list of those about to be: in one of the two throughout.
@@ -742,11 +824,11 @@ fn take_style_off(who: &Identity, ms: u32) -> Result<&'static str, String> {
     if style & WS_EX_NOACTIVATE == 0 {
         return Ok("the no-activate style was off already");
     }
-    answers(hwnd, ms)?;
+    answers(hwnd, ms).map_err(|e| e.to_string())?;
     let set = set_ex_style(hwnd, style & !WS_EX_NOACTIVATE);
     // Read back whatever the answer was, as `hold` does: a style still on stays held.
     if ex_style(hwnd) & WS_EX_NOACTIVATE != 0 {
-        return Err(set.err().unwrap_or_else(|| "the window kept the no-activate style".into()));
+        return Err(set.err().map_or_else(|| "the window kept the no-activate style".into(), |e| e.to_string()));
     }
     Ok("the no-activate style given back")
 }
@@ -762,7 +844,7 @@ pub(super) fn exit_job() -> Option<ActJob> {
         return None;
     }
     Some(Box::new(|| {
-        give_back(GiveBack::All, ENDING);
+        give_back(GiveBack::All, ENDING.message);
         Ok(())
     }))
 }
@@ -790,17 +872,89 @@ pub(super) fn left_over_job() -> Option<ActJob> {
                 }
             }
         }
-        let written = write_ledger();
-        if let Err(e) = &written {
+        // Nobody waits for its answer: what it could not write is in the log, and its error the
+        // one a click's would be.
+        write_ledger().map_err(|e| {
             logging::line("input", &format!("the list of windows to give their style back could not be written: {e}"));
-        }
-        written
+            HostError::with(&RESTORE_LIST, format!("the list of windows to give their style back could not be written ({e})"))
+        })
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Input reaches a process of the same rights or lower, and one of higher rights only from a
+    /// sender with UIAccess; a level not read is not refused. This process's own rights are read
+    /// (medium for an ordinary test run, high in an elevated shell), and its own windows' program —
+    /// itself — is never of higher rights; a handle that is no window is not refused either, as the
+    /// window check before it answers that.
+    #[test]
+    fn a_click_goes_through_the_input_only_into_a_program_of_no_higher_rights() {
+        const MEDIUM: u32 = 0x2000;
+        const MEDIUM_UI_ACCESS: u32 = 0x2010;
+        const HIGH: u32 = 0x3000;
+        const SYSTEM: u32 = 0x4000;
+        assert!(input_reaches(Some(MEDIUM), false, Some(MEDIUM)));
+        assert!(input_reaches(Some(MEDIUM), false, Some(0x1000)), "a low process");
+        assert!(!input_reaches(Some(MEDIUM), false, Some(HIGH)), "an elevated program");
+        assert!(!input_reaches(Some(MEDIUM), false, Some(MEDIUM_UI_ACCESS)), "a program with UIAccess");
+        assert!(input_reaches(Some(MEDIUM_UI_ACCESS), true, Some(HIGH)), "UIAccess reaches it");
+        assert!(input_reaches(Some(HIGH), false, Some(HIGH)), "this application elevated too");
+        assert!(!input_reaches(Some(HIGH), false, Some(SYSTEM)));
+        assert!(input_reaches(Some(MEDIUM), false, None), "a level not read");
+        assert!(input_reaches(None, false, Some(HIGH)), "our own not read");
+        let (own, _) = own_rights();
+        assert!(own.is_some_and(|l| (0x1000..=0x4000).contains(&l)), "{own:?}");
+        assert_eq!(super::super::hook_watch_thread::level_of_pid(std::process::id()), own);
+        assert!(!higher_rights(std::ptr::null_mut()));
+        // A real window, its program's level given: the desktop's window, which every session has
+        // and which nothing here draws, activates or sends anything to.
+        // SAFETY: a plain query.
+        let desktop = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        let asked = std::cell::Cell::new(0u32);
+        let level = |answer: Option<u32>| {
+            let asked = &asked;
+            move |pid: u32| {
+                asked.set(pid);
+                answer
+            }
+        };
+        assert!(higher_rights_with(desktop, (Some(MEDIUM), false), level(Some(HIGH))), "an elevated program");
+        assert_ne!(asked.get(), 0, "asked for the window's own process");
+        assert!(!higher_rights_with(desktop, (Some(MEDIUM), false), level(Some(MEDIUM))), "one of the same rights");
+        assert!(!higher_rights_with(desktop, (Some(MEDIUM_UI_ACCESS), true), level(Some(HIGH))), "UIAccess");
+        assert!(!higher_rights_with(desktop, (Some(MEDIUM), false), level(None)), "a level not read");
+        asked.set(0);
+        assert!(!higher_rights_with(std::ptr::null_mut(), (Some(MEDIUM), false), level(Some(HIGH))), "no window");
+        assert_eq!(asked.get(), 0, "no process asked for a handle that is no window");
+        let wired = crate::ocr_wiring_tests::body(include_str!("click_win.rs"), "pub(super) fn higher_rights(at: HWND) -> bool");
+        assert!(wired.contains("higher_rights_with(at, own_rights(), super::hook_watch_thread::level_of_pid)"), "{wired}");
+        // Asked after the window check, which names the window the click goes into, and only for a
+        // click through the system's input: a posted one hears error 5 from `PostMessageW`, and the
+        // no-activate one from its question (`refused`).
+        const BACKEND: &str = include_str!("windows.rs");
+        let check = crate::ocr_wiring_tests::body(BACKEND, "fn click_check(&self, window: isize, x: i32, y: i32)");
+        let at = check.find("let at = super::click_win::target(window, x, y)?;").expect("the window check");
+        let higher = check.find("if super::click_win::higher_rights(at) {").expect("the rights");
+        assert!(at < higher && check[higher..].contains("return Err(HostError::of(&crate::errors::input::HIGHER));"));
+    }
+
+    /// A posted click refused part-way says what stayed posted, in order: nothing, the move, or the
+    /// move and the press without its release.
+    #[test]
+    fn a_refused_post_says_what_stayed_posted() {
+        assert_eq!(stayed_posted(0), "nothing was posted");
+        assert_eq!(stayed_posted(1), "the move stayed posted");
+        assert_eq!(stayed_posted(2), "the move and the press stayed posted, the press without its release");
+        const SRC: &str = include_str!("click_win.rs");
+        let post = crate::ocr_wiring_tests::body(SRC, "pub(super) fn post_click(");
+        assert!(post.contains(
+            "(WM_MOUSEMOVE, mouse_wparam(None, ctrl, shift)),\n            (down, mouse_wparam(Some(button), ctrl, shift)),\n            (up, mouse_wparam(None, ctrl, shift)),"
+        ));
+        assert!(post.contains("return Err(why.with_detail(stayed_posted(posted).to_string()));"));
+    }
 
     #[test]
     fn a_point_is_scaled_into_the_windows_own_dpi() {
@@ -836,14 +990,14 @@ mod tests {
     #[test]
     fn a_refusal_on_the_thread_is_logged_and_the_end_gives_no_style() {
         assert_eq!(
-            refusal_line(2755348, 940, 310, NOT_KEPT),
+            refusal_line(2755348, 940, 310, NOT_KEPT.message),
             "click at 940,310 for window 2755348 (via = \"noactivate\") refused: the window did not keep the no-activate style"
         );
         const SRC: &str = include_str!("click_win.rs");
         let part = |from: &str, to: &str| &SRC[SRC.find(from).unwrap()..SRC.find(to).unwrap()];
         let prepare = part("pub(super) fn prepare_hold(", "pub(super) fn refusal_line(");
         let job = prepare.find("Ok(Box::new(move || {").unwrap();
-        assert!(prepare[job..].contains("logging::line(\"input\", &refusal_line(window, x, y, why));"));
+        assert!(prepare[job..].contains("logging::line(\"input\", &refusal_line(window, x, y, why.message()));"));
         let hold = part("fn hold(who: &Identity", "fn forget_unheld(");
         assert!(hold.find("STOPPING.load(").unwrap() < hold.find("answers(hwnd").unwrap());
         let exit = part("pub(super) fn exit_job(", "pub(super) fn left_over_job(");
@@ -874,8 +1028,16 @@ mod tests {
         assert_eq!(awareness_words(1, false), "system");
         assert_eq!(awareness_words(0, false), "unaware");
         assert_eq!(awareness_words(-1, false), "of an awareness Windows did not say");
-        assert_eq!(refused("the message", 5), HIGHER);
-        assert_eq!(refused("the message", 1816), "the window did not take the message (error 1816)");
+        assert_eq!(refused(Took::Message, 5), HostError::of(&HIGHER));
+        assert_eq!(refused(Took::Style, 5), HostError::of(&HIGHER));
+        let not = refused(Took::Message, 1816);
+        assert_eq!((not.reason(), not.message()), (&MESSAGE_NOT_TAKEN, "the window did not take the message (error 1816)"));
+        let not = refused(Took::Style, 1413);
+        assert_eq!((not.reason(), not.message()), (&STYLE_NOT_TAKEN, "the window did not take the style (error 1413)"));
+        // A key posted: a handle that names no window is the window gone; the rest as a click's.
+        assert_eq!(post_refused(1400), HostError::of(&WINDOW_GONE));
+        assert_eq!(post_refused(5), HostError::of(&HIGHER));
+        assert_eq!(post_refused(1816).reason(), &MESSAGE_NOT_TAKEN);
     }
 
     #[test]

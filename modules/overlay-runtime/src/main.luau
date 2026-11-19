@@ -14,6 +14,64 @@
 
 local O = {}
 
+-- Error values. What the runtime cannot do, it answers as the host does (docs/api/errors.md): an
+-- error value, read-only, whose `code` a module compares — the host's codes, or one of the eight
+-- the runtime adds (errors.luau's `codes`), all of them in O.errors. Each is made from one of the
+-- runtime's own reasons in errors.luau, and only by `fail(key, detail, …)`: each `…` of the
+-- reason's message filled in by the next argument, `detail` (or nil) more for the log. Inside the
+-- runtime a reason that is COMPARED stays a word — a pick's "due", a trip's "page closed" — and
+-- becomes an error value where it leaves for the module: a return, onDone, onGiveUp, onEnd, onBack.
+-- A sentence that is only logged and handed on (a factor that cannot be had, a click refused) is
+-- made one where it is worded, and reads the same in every log line through tostring and `..`. An
+-- error of the host's is handed on as it came, the same table, through `handOn` (below).
+local fail
+do
+  local errors = host.include("src/errors.luau")
+  local reasons = errors.reasons
+  function fail(key, detail, ...)
+    local r = reasons[key]
+    if r == nil then error(("overlay runtime: errors.luau has no reason '%s'"):format(tostring(key)), 2) end
+    local parts = { ... }
+    local i = 0
+    local message, n = string.gsub(r.message, "…", function()
+      i += 1
+      return tostring(parts[i])
+    end)
+    if n ~= select("#", ...) then
+      error(("overlay runtime: reason '%s' fills in %d part(s), and was handed %d"):format(key, n,
+        select("#", ...)), 2)
+    end
+    return host.errors.new(r.code, message, detail)
+  end
+  -- O.errors: the runtime's eight codes as constants, `O.errors.NO_MENU` is "no_menu", and every
+  -- host code beside them (`O.errors.BUSY` is `host.errors.BUSY`). A name that is neither raises,
+  -- as host.errors does for one it does not have: a misspelt constant fails where it is written.
+  local mine, names = {}, {}
+  for _, code in ipairs(errors.codes) do
+    mine[string.upper(code)] = code
+    names[#names + 1] = string.upper(code)
+  end
+  local known = table.concat(names, ", ")
+  O.errors = table.freeze(setmetatable(mine, table.freeze({
+    __index = function(_, k)
+      local v = type(k) == "string" and rawget(host.errors, k) or nil
+      if type(v) == "string" then return v end
+      error(("O.errors has no '%s'; its codes are %s and every one of host.errors's"):format(tostring(k), known), 2)
+    end,
+  })))
+end
+
+-- An error of the host's that leaves for a module as it came — returned, or handed to a hook or a
+-- callback — goes through `handOn(entries, from, err)`, which answers `err` itself, the same table.
+-- `entries` is the runtime's docs entry that hands it on, or a list of them where a helper serves
+-- several, and `from` the host's entry whose error it is. The runtime never reads either:
+-- tools/api-index.py does, and every call of this is the list of which host calls' errors each entry
+-- hands on, held both ways to overlay.md's rows. The same tool fails an error of a host call that
+-- leaves a function without it.
+local function handOn(_entries, _from, err)
+  return err
+end
+
 -- Image-match robustness. ReaHotkey matches templates exactly (variation 0); we add a
 -- per-channel colour tolerance plus a spread of scale factors, so a template still
 -- matches under minor render / colour-profile / DPI-scale differences instead of
@@ -37,33 +95,32 @@ local MATCH_SCALES = { 1.0, 0.9, 1.1, 0.8, 1.2, 1.25, 0.75, 1.5, 0.67, 2.0 }
 -- introduced (verified: no bare specificity numbers remain outside the runtime).
 O.layer = { chrome = 10, base = 20, content = 30, dialog = 40 }
 
--- How far apart the two halves of a DELIBERATE double-click are sent.
---
--- Not zero, which is the mistake worth naming. Two clicks sent back to back go out in the same
--- instant, and an application deciding whether it has seen a double-click is looking at the
--- interval between two presses — an interval of zero reads as easily as one press with a
--- stutter as it does as two. Ninety milliseconds is plainly two, and plainly inside any
--- double-click time a system would use: the Windows default is 500 ms and nothing sets it
--- below about 200.
-local DOUBLE_CLICK_GAP = 90
-
--- A double-click, on purpose.
+-- A double-click, on purpose: the host's (host.input.click's `clicks = 2`).
 --
 -- Worth having in one place because the same fact is needed from both sides. A plug-in that
 -- resets a control to its default on a double-click is offering a genuinely useful gesture —
 -- one keystroke instead of twenty steps — and reaching it means sending two clicks close
 -- enough together. The same fact is a hazard everywhere else, which `Overlay:afterIdle` exists
--- to avoid; keeping both here means neither can drift away from the other's timing.
+-- to avoid: two clicks of the host's own gesture are 80 ms apart, press to press.
+--
+-- The host makes it, as one gesture on a thread of its own, since 0.15: two clicks sent by this
+-- runtime 90 ms apart were two single clicks on a Mac — each with a click state of 1 — and VPS
+-- Avenger's resets did not take them (the third Mac test, 2026-10-25). The host's carries click
+-- states 1 and 2 there, its press held 20 ms and its second press 60 ms after the first release,
+-- as the VPS Avenger control tool's are; Windows counts its two clicks itself, as from a mouse.
 --
 -- `opts.button` is the button both clicks are made with — "left" (the default), "right" or
 -- "middle": VPS Avenger resets Pan and Random Pitch with a double-click of the RIGHT button, as
--- the avenger_control project's tool does. `cb`, when given, runs once the second click has gone
--- out, as a handler of its own (the timer's), so a module can start watching for what the
--- double-click changed from there rather than from a guess at when it is over. Anything else
--- raises at the call, naming it: a mistyped button would otherwise click with the left one.
+-- the avenger_control project's tool does. `cb`, when given, runs once, as a handler of its own,
+-- once both clicks have gone out — or the host stopped before the second — so a module can start
+-- watching for what the double-click changed from there rather than from a guess at when it is
+-- over. Anything else raises at the call, naming it: a mistyped button would otherwise click with
+-- the left one.
 --
--- Falls back to two immediate clicks with no timer, which is not a double-click and says so in
--- the log rather than silently doing something else; `cb` then runs at once, after them.
+-- It answers as host.input.click does: true once the host has the gesture, or false and its error
+-- value when it refused it at the call — which `cb` is handed too, `cb(false, err)`, on a later
+-- turn. `cb` gets the gesture's answer: `cb(true)`, or `cb(false, err)` — `covered` when the window
+-- at the point changed after the first click and the second was not sent.
 function O.doubleClick(x, y, opts, cb)
   if opts ~= nil and type(opts) ~= "table" then
     error(("O.doubleClick: opts must be a table { button = … } or nil, got %s"):format(type(opts)), 2)
@@ -76,22 +133,16 @@ function O.doubleClick(x, y, opts, cb)
   if cb ~= nil and type(cb) ~= "function" then
     error(("O.doubleClick: the callback (fourth argument) must be a function or nil, got %s"):format(type(cb)), 2)
   end
-  -- The left button as a plain click, as it always went out: nothing changes for those calls.
-  local clickOpts = (button ~= nil and button ~= "left") and { button = button } or nil
-  local function click()
-    if clickOpts then host.input.click(x, y, clickOpts) else host.input.click(x, y) end
+  local clickOpts = (button ~= nil and button ~= "left") and { clicks = 2, button = button } or { clicks = 2 }
+  -- The host calls back once, on a later tick, whichever way it went: refused at the call too.
+  local ok, err = host.input.click(x, y, clickOpts,
+    cb and function(made, e) cb(made, handOn("o-doubleclick", "host-input-click", e)) end or nil)
+  if ok == false then
+    host.log.info(("overlay: a double-click at (%s,%s) was not made — %s")
+      :format(tostring(x), tostring(y), tostring(err)))
+    return false, handOn("o-doubleclick", "host-input-click", err)
   end
-  click()
-  if host.timer then
-    host.timer.after(DOUBLE_CLICK_GAP, function()
-      click()
-      if cb then cb() end
-    end)
-  else
-    host.log.info("overlay: no timer, so a double-click went out as two immediate clicks")
-    click()
-    if cb then cb() end
-  end
+  return true
 end
 
 -- The width and height of an origin's CONTENT, which is what coordinates are measured
@@ -1131,29 +1182,29 @@ end
 -- An overlay that never calls O:scale takes none of this: every site below keeps the arithmetic
 -- it had, character for character, on its unscaled branch.
 
--- The factor in effect now, or nil and why not. Asked of the module's function at every
--- resolution and not kept here: the function knows what its answer depends on (a zoom read once
--- per epoch, a window height) and memoises accordingly. Guarded, because a raising factor must
--- cost the controls it would have placed and not the key that asked.
+-- The factor in effect now, or nil and why not, an error value (`unplaced`). Asked of the
+-- module's function at every resolution and not kept here: the function knows what its answer
+-- depends on (a zoom read once per epoch, a window height) and memoises accordingly. Guarded,
+-- because a raising factor must cost the controls it would have placed and not the key that asked.
 local function factorNow(self)
   local s = self._scale
   local o = self:origin()
-  if not o then return nil, "the overlay has no origin now" end
+  if not o then return nil, fail("no_origin") end
   local ok, k = pcall(s.fn, o)
   local why = nil
   if not ok then
-    why = "its scale function raised: " .. tostring(k)
+    why = fail("scale_raised", nil, tostring(k))
     k = nil
   elseif k == nil then
-    why = "its scale function answered nil"
+    why = fail("scale_nil")
   elseif type(k) ~= "number" or k ~= k or k <= 0 or k == math.huge then
-    why = "its scale function answered " .. tostring(k) .. ", not a factor above 0"
+    why = fail("scale_bad", nil, tostring(k))
     k = nil
   end
   -- Said when it CHANGES, never per resolution: a calibration shot resolves every control, and
   -- a Tab resolves one. The change is the event a log reader wants — Avenger zoomed, ON:EAR's
   -- window was resized, the caption stopped being readable.
-  local now = k and string.format("%.4f", k) or why
+  local now = k and string.format("%.4f", k) or tostring(why)
   if now ~= self._scaleSaid then
     self._scaleSaid = now
     if k then
@@ -1206,18 +1257,18 @@ local function placeRect(self, c, r)
 end
 
 -- A control's authored rectangle in `field` ("region", "ocrLabel"): the table, or what its
--- function answers now — nil and why when it answers none. A table is handed on as it is, exactly
--- as before functions were allowed; only a function's answer is checked, because it is the one
--- that can change between two reads.
+-- function answers now — nil and why (an error value, `unplaced`) when it answers none. A table is
+-- handed on as it is, exactly as before functions were allowed; only a function's answer is
+-- checked, because it is the one that can change between two reads.
 local function authoredRect(self, c, field)
   local r = c[field]
   if type(r) ~= "function" then return r end
   local ok, v = pcall(r, self)
-  if not ok then return nil, "its `" .. field .. "` function raised: " .. tostring(v) end
-  if v == nil then return nil, "its `" .. field .. "` function answered nil" end
+  if not ok then return nil, fail("region_raised", nil, field, tostring(v)) end
+  if v == nil then return nil, fail("region_nil", nil, field) end
   if type(v) ~= "table" or type(v[1]) ~= "number" or type(v[2]) ~= "number"
     or type(v[3]) ~= "number" or type(v[4]) ~= "number" then
-    return nil, "its `" .. field .. "` function answered " .. tostring(v) .. ", not {x1, y1, x2, y2}"
+    return nil, fail("region_bad", nil, field, tostring(v))
   end
   return v
 end
@@ -1268,10 +1319,10 @@ end
 
 -- Authored point (x, y) of this overlay on screen, for a module's own code: what an `at` would
 -- click, through the same frame and scale. `opts.rawOrigin` places it as a `rawOrigin` control.
--- nil and why when the overlay has no origin or no factor now — the ordinary Lua pair, since a
--- module reads `local x, y = o:toScreen(…)` and tests `x`.
+-- nil and an error value (`unplaced`) when the overlay has no origin or no factor now — the
+-- ordinary Lua pair, since a module reads `local x, y = o:toScreen(…)` and tests `x`.
 function Overlay:toScreen(x, y, opts)
-  if not self:origin() then return nil, "the overlay has no origin now" end
+  if not self:origin() then return nil, fail("no_origin") end
   local sx, sy, why = placePoint(self, (opts and opts.rawOrigin) and { rawOrigin = true } or nil, x, y)
   if sx == nil then return nil, why end
   return sx, sy
@@ -1292,15 +1343,15 @@ end
 --
 -- `opts.whole = true` gives the corners host.ocr.recognize and host.screen.snapshot take, which
 -- are whole numbers and not empty: cut toward zero, the pixels the overlay's own focus read takes
--- (readCorners), and nil with "empty on screen" when nothing is left. A scaled overlay places whole
--- numbers already; an unscaled one with a fractional frame does not, and a read would refuse its
--- corners at the call.
+-- (readCorners), and nil with "empty on screen" (`outside`) when nothing is left. A scaled overlay
+-- places whole numbers already; an unscaled one with a fractional frame does not, and a read would
+-- refuse its corners at the call.
 function Overlay:toScreenRect(r, opts)
-  if not self:origin() then return nil, "the overlay has no origin now" end
+  if not self:origin() then return nil, fail("no_origin") end
   local placed, why = placeRect(self, (opts and opts.rawOrigin) and { rawOrigin = true } or nil, r)
   if not placed or not (opts and opts.whole == true) then return placed, why end
   local whole = readCorners(placed)
-  if not whole then return nil, "empty on screen" end
+  if not whole then return nil, fail("empty_on_screen") end
   return whole
 end
 
@@ -1345,27 +1396,40 @@ end
 -- one the focus is not on). So is `menusSince`: only a menu opened since, not one open now — what a
 -- sentence asks after each of its hooks (speakControl), since a menu open before the hook is no news
 -- after it.
+--
+-- The reason is the runtime's sentence, for its own log lines, and its key in errors.luau third,
+-- for an answer that leaves for the module (O:stillHere, a press that waited): `fail(key)` makes
+-- the error value, whose message is the same sentence.
 local function stillHereAt(self, m, opts)
+  local key = nil
   if not (opts and opts.place == false) then
-    if not self.active then return false, "the overlay is no longer active" end
-    if self._stay ~= m.stay then return false, "the overlay left the front and came back since" end
-    if self:hwnd() ~= m.hwnd then return false, "the overlay is on another window now" end
+    if not self.active then
+      key = "no_longer_active"
+    elseif self._stay ~= m.stay then
+      key = "came_back"
+    elseif self:hwnd() ~= m.hwnd then
+      key = "other_window"
+    end
   end
-  if not opts then return true end
-  if opts.control and self.controls[m.index] ~= m.control then
-    return false, "the control is not in the overlay any more"
+  if key == nil and opts then
+    if opts.control and self.controls[m.index] ~= m.control then
+      key = "control_gone"
+    elseif opts.focus and (self.focus ~= m.at or self.controls[m.index] ~= m.control) then
+      key = "focus_moved"
+    elseif opts.keys and self._keys ~= m.keys then
+      key = "later_key"
+    elseif opts.said and self._said ~= m.said then
+      key = "later_said"
+    elseif opts.spoken and self._spoken ~= m.spoken then
+      key = "later_spoken"
+    elseif opts.menus and self:menuOpen() then
+      key = "menu_open"
+    elseif (opts.menus or opts.menusSince) and self._menuOpens ~= m.menuOpens then
+      key = "menu_since"
+    end
   end
-  if opts.focus and (self.focus ~= m.at or self.controls[m.index] ~= m.control) then
-    return false, "the focus has moved on"
-  end
-  if opts.keys and self._keys ~= m.keys then return false, "a later key reached the overlay" end
-  if opts.said and self._said ~= m.said then return false, "a later announcement was made" end
-  if opts.spoken and self._spoken ~= m.spoken then return false, "a later announcement was spoken" end
-  if opts.menus and self:menuOpen() then return false, "a menu is open over the overlay" end
-  if (opts.menus or opts.menusSince) and self._menuOpens ~= m.menuOpens then
-    return false, "a menu opened over the overlay since"
-  end
-  return true
+  if key == nil then return true end
+  return false, fail(key).message, key
 end
 
 -- Where the overlay is now, as a mark for O:stillHere: in front or not, which stay in front, the
@@ -1377,11 +1441,13 @@ end
 
 local STILL_HERE_OPTS = { focus = true, keys = true, said = true, spoken = true, menus = true, place = true }
 
--- Whether what `mark` noted still holds: true, or false and why. Always asked, unless `place =
--- false`: the overlay still active, in the same stay in front, on the same window. And with
--- `focus = true` the same focus on the same control, `keys = true` no key of the overlay's own
--- since, `said = true` no announcement begun since, `spoken = true` none said since, `menus =
--- true` no menu open over it and none opened since. A mark from another overlay, anything but a mark, or an option it does not know raises:
+-- Whether what `mark` noted still holds: true, or false and why, an error value — `not_in_front`
+-- for an overlay no longer active, `moved_on` for the rest — whose message is the sentence the
+-- runtime's own `[read]` lines say. Always asked, unless `place = false`: the overlay still
+-- active, in the same stay in front, on the same window. And with `focus = true` the same focus on
+-- the same control, `keys = true` no key of the overlay's own since, `said = true` no announcement
+-- begun since, `spoken = true` none said since, `menus = true` no menu open over it and none opened
+-- since. A mark from another overlay, anything but a mark, or an option it does not know raises:
 -- a typo in an option would otherwise check nothing, silently.
 function Overlay:stillHere(mark, opts)
   if getmetatable(mark) ~= Mark then
@@ -1404,7 +1470,9 @@ function Overlay:stillHere(mark, opts)
       end
     end
   end
-  return stillHereAt(self, mark, opts)
+  local still, _, key = stillHereAt(self, mark, opts)
+  if still then return true end
+  return false, fail(key)
 end
 
 -- The overlay's (first) tab control and its index in `controls`, or nil if none.
@@ -1437,11 +1505,18 @@ local function spokenKey(spec)
   return host.keys.describe(spec) or spec
 end
 
--- The host.keys.check reasons host.hotkey.register raises for: a spec that does not parse, a
--- combination the system keeps, a key this platform has no code for, and a modifier tap.
--- VoiceOver's layer is not one — it registers, and arrives on a Mac whose VoiceOver modifier
--- is Caps Lock — and neither is a character the layout types with the key.
-local REFUSES_HOTKEY = { parse = true, reserved = true, ["no-keycode"] = true, tap = true }
+-- The host.keys.check reasons host.hotkey.register will not hold a key for — a spec that does not
+-- parse, a combination the system keeps, a key this platform has no code of its own for (Windows'
+-- NumpadEnter has Enter's), and a modifier tap — each with what the declaration report says of
+-- it, and O:pageKey's error value (`key_<word>` in errors.luau, whose message is the same words).
+-- VoiceOver's layer is not one — it registers, and arrives on a Mac whose VoiceOver modifier is
+-- Caps Lock — and neither is a character the layout types with the key.
+local REFUSES_HOTKEY = {
+  parse = "is not a key spec",
+  reserved = "is kept by the system",
+  no_keycode = "has no key code of its own on this platform",
+  tap = "is a modifier tap, which only host.keys.capture can watch",
+}
 local hotkeyRefusals = {}
 
 -- Why the host will not hold `spec` as a hotkey, or nil when it will. Asked with the layout
@@ -1454,9 +1529,9 @@ local function hotkeyRefusal(spec)
   local known = hotkeyRefusals[key]
   if known == nil then
     known = false
-    for _, why in ipairs(host.keys.check(key, { layout = false }).reasons) do
-      if REFUSES_HOTKEY[why] then
-        known = why
+    for _, word in ipairs(host.keys.check(key, { layout = false }).reasons) do
+      if REFUSES_HOTKEY[word] then
+        known = word
         break
       end
     end
@@ -1610,19 +1685,19 @@ local function pointInOrigin(self, x, y)
 end
 
 -- The refusal names the control: one that is present and silently inert is the harder thing
--- to make sense of without seeing the screen.
+-- to make sense of without seeing the screen. Refused, it answers the error value — `outside` or
+-- `covered`, by the check that refused, its message the log line's without the overlay's name —
+-- and false otherwise, so that `if refuseOutside(…) then return end` reads as it always did.
 local function refuseOutside(self, c, x, y)
   local o = self:origin()
   if not pointInOrigin(self, x, y) then
     local b = o and o.bounds
-    host.log.info(string.format(
-      "%s: '%s' resolves to (%d,%d), outside its origin's window (%d,%d) %dx%d — not clicking",
-      tostring(self.label), tostring(c.label), x, y,
-      b and b.x or 0, b and b.y or 0, b and b.w or 0, b and b.h or 0
-    ))
+    local err = fail("outside_origin", nil, tostring(c.label), x, y, b and b.x or 0, b and b.y or 0,
+      b and b.w or 0, b and b.h or 0)
+    host.log.info(tostring(self.label) .. ": " .. err)
     host.speech.output((c.label or "Control") .. " is not where it should be",
       { interrupt = true })
-    return true
+    return err
   end
   -- INSIDE THE RECTANGLE IS NOT THE SAME AS ON TOP OF IT.
   --
@@ -1645,14 +1720,11 @@ local function refuseOutside(self, c, x, y)
   if o and o.id and host.window and host.window.ownsPoint then
     local ok, mine = pcall(host.window.ownsPoint, o.id, x, y)
     if ok and mine == false then
-      host.log.info(string.format(
-        "%s: '%s' at (%d,%d) is inside our window's frame but another window is drawn there "
-          .. "— not clicking",
-        tostring(self.label), tostring(c.label), x, y
-      ))
-      host.speech.output("something else is covering " .. (c.label or "that control"),
+      local err = fail("covered_point", nil, tostring(c.label), x, y)
+      host.log.info(tostring(self.label) .. ": " .. err)
+      host.speech.output("something else is covering " .. (c.label or "that control") .. ", or its window is gone",
         { interrupt = true })
-      return true
+      return err
     end
   end
   return false
@@ -1775,7 +1847,7 @@ local function sliderStep(self, c, dir)
     local fine, why = stillHereAt(self, mark)
     if fine then return false end
     host.log.info(string.format("[overlay] %s: '%s' not going on %s — %s",
-      tostring(self.label), tostring(c.label), after, why))
+      tostring(self.label), tostring(c.label), after, tostring(why)))
     return true
   end
   local thumb = sliderThumb(self, c)
@@ -1978,7 +2050,7 @@ local function ensureRevealed(self, c, done)
     local fine, why = stillHereAt(self, mark)
     if fine then return false end
     host.log.info(string.format("[overlay] %s: '%s' not going on %s — %s",
-      tostring(self.label), tostring(c.label), after, why))
+      tostring(self.label), tostring(c.label), after, tostring(why)))
     return true
   end
   local p = host.screen.pixel(px, py)
@@ -2160,7 +2232,10 @@ end
 -- What an OCR control's value says, from its region's reading (nil: a region with nothing of it
 -- left on screen). Text is said as read — or as the control's `value` hook says it, when it
 -- answers text of its own (hookValue: a hook that raises is logged once, and the text is said as
--- read). A region with nothing drawn in it, or nothing the recogniser read, says the control's
+-- read). The hook is handed the reading itself after the text (0.16.2): its words say which boxes
+-- the recogniser only guessed (`approx`, docs/api/ocr.md), which VPS Avenger's preset name takes
+-- for no name — PaddleOCR alone invented every one of them in the developer's Mac test of
+-- 2026-10-31. A region with nothing drawn in it, or nothing the recogniser read, says the control's
 -- `fallback` — "no text" without one — as an empty read said before the read moved off the event
 -- loop. A read that FAILED says "cannot be read now", as a region that cannot be placed does: "no
 -- text" would describe a read that was never made.
@@ -2171,7 +2246,7 @@ local function valueWords(self, c, reading)
   if reading == nil then return c.fallback or "no text" end
   if reading.status == "text" and reading.text ~= "" then
     local text = oneLine(reading.text)
-    local said = hookValue(self, c, "value", text)
+    local said = hookValue(self, c, "value", text, reading)
     if type(said) == "string" and said ~= "" then return said end
     return text
   end
@@ -2259,7 +2334,7 @@ local function speakControl(self, index, moveMouse, withHint, queued, andThen)
   local function stillThere(hook)
     local fine, why = stillHereAt(self, mark, AFTER_HOOK)
     if not fine then
-      host.log.info(string.format("[read] '%s' not spoken after its %s: %s", tostring(c.label or ""), hook, why))
+      host.log.info(string.format("[read] '%s' not spoken after its %s: %s", tostring(c.label or ""), hook, tostring(why)))
       if andThen then andThen(false, why) end
     end
     return fine
@@ -2819,7 +2894,7 @@ local function readUnnamedStop(self, c, r, ctrl)
       why = "under 2 across or down"
     end
     host.log.info(string.format("%s; its rectangle %s,%s %sx%s is %s, nothing to read", head,
-      tostring(b.x), tostring(b.y), tostring(b.w), tostring(b.h), why))
+      tostring(b.x), tostring(b.y), tostring(b.w), tostring(b.h), tostring(why)))
     return
   end
   if not self._passThroughKey then
@@ -2994,7 +3069,9 @@ local function notAnnounced(self, c)
     tostring(self.label), tostring(c.label)))
 end
 
-function Overlay:activate(index)
+-- `press`: the press of the control's hotkey that activated it, `{ count = n }` (host.hotkey.register),
+-- handed on to an `onActivate`; nil for Space, Return and a module's own call without one.
+function Overlay:activate(index, press)
   local i = index or self.focus
   local c = self.controls[i]
   if not c then return end
@@ -3138,7 +3215,9 @@ function Overlay:activate(index)
     -- — ON:EAR's "Search" read its field before clicking into it — or did the press a service on
     -- the side, which the module now asks for itself (ON:EAR's tiles learn where their grid sits).
     local was = (c.kind == "stepper" and c.text) and hookValue(self, c, "text") or nil
-    local ok, err = pcall(c.onActivate, self) -- the overlay, so a header control can reach it
+    -- The overlay, so a header control can reach it; and the hotkey's press, so a control can tell
+    -- a quick second press of its key from the first.
+    local ok, err = pcall(c.onActivate, self, press)
     if not ok then
       host.log.info(string.format("%s: '%s' failed while activating: %s",
         tostring(self.label), tostring(c.label), tostring(err)))
@@ -3175,7 +3254,7 @@ function Overlay:activate(index)
       local fine, why = false, dropped
       if not dropped then fine, why = stillHereAt(self, mark, { control = true, keys = true }) end
       if not fine then
-        host.log.info(string.format("[read] '%s': not clicking — %s", tostring(c.label), why))
+        host.log.info(string.format("[read] '%s': not clicking — %s", tostring(c.label), tostring(why)))
         return
       end
       -- The press counts here, just before its click, as a single point's does: newWindow's
@@ -3314,7 +3393,7 @@ function Overlay:activate(index)
     local fine, why = stillHereAt(self, mark)
     if not fine then
       host.log.info(string.format("[overlay] %s: '%s' not clicking after reading its pixel — %s",
-        tostring(self.label), tostring(c.label), why))
+        tostring(self.label), tostring(c.label), tostring(why)))
       return
     end
     -- And the point asked again after the read: a tooltip or a notification drawn over it
@@ -3510,27 +3589,36 @@ function Overlay:_syncControlHotkeys()
   for _, spec in ipairs(specs) do
     local candidates = claim[spec]
     -- A combination the host refuses (see hotkeyRefusal) is left out rather than asked for:
-    -- asking raises, and raising here would take the rest of the activation with it. The
-    -- declaration report has already said why. The registration is still guarded, so a refusal
-    -- this list does not know about costs one key and says so, not the activation.
+    -- the host would answer that it holds nothing, and the declaration report has already said
+    -- why. The registration is still guarded, so a refusal this list does not know about costs one
+    -- key and says so, not the activation. A claim the host makes but does not hold now — another
+    -- program or module has the combination — keeps its id, since the host tries it again, and is
+    -- listed as not taken, not held: the holds line must not name a key that does nothing.
     local refused = hotkeyRefusal(spec)
     if refused then
       skipped[#skipped + 1] = spec .. " (" .. refused .. ")"
     elseif self:_visibleClaimant(candidates) then
-      local ok, id = pcall(host.hotkey.register, spec, ownKey(self, function()
+      -- `press` is the host's count of the key's quick repeats, handed on to the control's
+      -- `onActivate` (O:activate).
+      local ok, id, err = pcall(host.hotkey.register, spec, ownKey(self, function(press)
+        -- A key a hold holds (O:holdKeys) is the hold's, over the control that claims it.
+        local h = self._hold
+        if h and h.keys[spec] then return self:_holdKey(h, h.keys[spec], nil, press) end
         -- The claimant is resolved AFTER the wait, not before: the point of resolving at press
         -- time is that the visible set can have changed, and waiting is time in which it can.
         afterModifiersReleased(function()
           local i = self:_visibleClaimant(candidates)
           if i then self:_focusForHotkey(i) end -- visible already, so its `when` is not asked again
-          self:activate(i or candidates[1])
+          self:activate(i or candidates[1], press)
         end)
       end))
-      if ok then
-        took[#took + 1] = spec
-        self.controlHotkeys[#self.controlHotkeys + 1] = id
-      else
+      if ok and id ~= nil then self.controlHotkeys[#self.controlHotkeys + 1] = id end
+      if not ok then
         skipped[#skipped + 1] = spec .. " (refused: " .. tostring(id) .. ")"
+      elseif err ~= nil then
+        skipped[#skipped + 1] = spec .. (id ~= nil and " (not held now: " or " (refused: ") .. err .. ")"
+      else
+        took[#took + 1] = spec
       end
     else
       -- Every claimant hidden: the combination is deliberately NOT taken, so it reaches the
@@ -3596,6 +3684,288 @@ function Overlay:_suspendControlHotkeys(suspend)
   end
 end
 
+-- host.keys.capture, for a key of the overlay's own: the token, or nil when the host cannot capture
+-- it now — no keyboard hook, or on a Mac no event tap (keys.md) — and has registered nothing. Logged
+-- once per overlay and code, since the key is asked again at every sync and every move of the focus
+-- that wants it, and the reason does not change between them.
+function Overlay:_captureKey(spec, fn)
+  -- A key a hold of the module's holds (O:holdKeys) goes to the hold, whichever capture of the
+  -- module the host hands it to: the earliest one of the window in front is the overlay's own when
+  -- it captured the key before the hold did.
+  local key = keyOf(spec)
+  local token, err = host.keys.capture(spec, function(...)
+    local h = self._hold
+    if h and h.keys[key] then return self:_holdKey(h, h.keys[key], ...) end
+    return fn(...)
+  end)
+  if token ~= nil then
+    -- The host keeps one capture of a key per module, the newer replacing the older (keys.md): a key
+    -- a hold holds is captured for the hold again at once, so that it stays the hold's whatever the
+    -- overlay lets go of while the hold stands. The token handed back is then a spent one, and the
+    -- hold's end takes the overlay's own again (_retakeOwnKeys).
+    local h = self._hold
+    if h and h.keys[key] then self:_holdTake(h, key) end
+    return token
+  end
+  local code = err ~= nil and err.code or "none"
+  self._captureSaid = self._captureSaid or {}
+  if not self._captureSaid[code] then
+    self._captureSaid[code] = true
+    host.log.info(string.format("[keys] '%s': %s is not captured — %s", tostring(self.label), tostring(spec),
+      tostring(err)))
+  end
+  return nil
+end
+
+-- A pair (or set) of keys that only mean something together — Left and Right, Up and Down: the
+-- tokens, or false when any of them cannot be captured now, with the ones that were let go again at
+-- once. A half would hold one key with nothing to release it by, and leave the other to the plug-in.
+function Overlay:_captureKeys(list)
+  local tokens = {}
+  for _, k in ipairs(list) do
+    local token = self:_captureKey(k[1], k[2])
+    if not token then
+      for _, t in ipairs(tokens) do host.keys.release(t) end
+      return false
+    end
+    tokens[#tokens + 1] = token
+  end
+  return tokens
+end
+
+-- ── Keys swallowed while a hold or a hand-over lasts (`swallow`, since 0.16) ──
+-- A hold (O:holdKeys) and a trip's hand-over (trip:handOver) may also take keys that do NOTHING
+-- while they last: VPS Avenger on Windows switches its oscillators on Tab, so a Tab pressed while
+-- the user turns a knob, renames a field or chooses in its browser must not reach it (the
+-- maintainer's decision of 2026-10-25). `swallow = { keys, say }`: the keys captured for as long as
+-- it lasts and handed to nobody — not the plug-in, not `onKey`, not the overlay's own claims of them
+-- (Tab moving the focus) — and `say`, the module's sentence of how it ends ("Return confirms,
+-- Escape cancels."), said once per hold or hand-over, at the first of them pressed; the log names
+-- every one. They are captured with `menu = "taken"` (host.keys.capture), so a hand-over's menu
+-- flag, which lets every other captured key of the module through to the plug-in, leaves them
+-- swallowed; a menu the system drew still gets them. Every end gives them back with the rest.
+
+-- The capture's options for a swallowed key.
+Overlay._SWALLOWED = { menu = "taken" }
+
+-- `swallow` of a hold's or a hand-over's spec, read, or nil when there is none: { keys (as given),
+-- names (the host's spelling → as given), say }. `held` is the spec's own keys by name, which a
+-- swallowed key must not be one of. Raises naming the module's line (`who`'s caller's caller).
+function Overlay._swallowOf(who, swallow, held)
+  if swallow == nil then return nil end
+  if type(swallow) ~= "table" then
+    error(("%s's `swallow` takes { keys, say }, got %s"):format(who, type(swallow)), 3)
+  end
+  for k in pairs(swallow) do
+    if k ~= "keys" and k ~= "say" then
+      error(("%s's `swallow` has no field '%s' (it has keys and say)"):format(who, tostring(k)), 3)
+    end
+  end
+  local keys = swallow.keys
+  local count = 0
+  if type(keys) == "table" then
+    for _ in pairs(keys) do count += 1 end
+  end
+  if type(keys) ~= "table" or count < 1 or count > 8 or count ~= #keys then
+    error(("%s's `swallow.keys` must be a list of 1 to 8 key specs"):format(who), 3)
+  end
+  if type(swallow.say) ~= "string" or swallow.say == "" then
+    error(("%s's `swallow.say` must be the sentence said at the first key swallowed, got %s"):format(who,
+      swallow.say == "" and "an empty string" or type(swallow.say)), 3)
+  end
+  local names = {}
+  for _, k in ipairs(keys) do
+    local name = type(k) == "string" and host.keys.normalize(k) or nil
+    if not name then error(("%s's swallowed key %s is no key spec"):format(who, tostring(k)), 3) end
+    if names[name] then error(("%s swallows one key twice: %s and %s"):format(who, names[name], k), 3) end
+    if held[name] then
+      error(("%s names %s in its keys and in `swallow`: a key is held or swallowed, not both"):format(who, k), 3)
+    end
+    names[name] = k
+  end
+  return { keys = table.clone(keys), names = names, say = swallow.say }
+end
+
+-- ── Holding keys outside a trip (O:holdKeys, since 0.13) ──
+-- A control's `onActivate` takes a few keys for the module while it does something that takes
+-- more than one key — VPS Avenger's ring holds a knob pressed and turns it with Page Up and Page
+-- Down until Return, as the avenger_control tool does (the maintainer's decision of 2026-10-24) —
+-- with the overlay in front and nothing else of it changed: the overlay's other keys work as ever.
+-- The hold's keys are its own over every other claim of the overlay's: Return then reaches
+-- `onKey` and does not activate the focused control. They come to `onKey(o, key, mods, press)`, a
+-- handler of the module's where a read may wait; `true` from it ends the hold. `onEnd(o, how,
+-- info)` is told once, whatever ends it: "ended" (onKey's `true`; `info.key`), "left" (the overlay
+-- left the front — another window, the page key's page, the module disabled — or is in front on
+-- another window it also matches, which the hold's keys, scoped to the window it began on, would
+-- never reach; `info.why`) or "replaced" (another hold began). The keys go back after it. Nothing is said: the module says
+-- what its hold is for — but for `swallow`'s sentence, said once at the first key it swallows (the
+-- section above; since 0.16). The trip's own hand-over (trip:handOver) is the same for a trip.
+function Overlay:holdKeys(spec)
+  local who = ("overlay '%s': holdKeys"):format(tostring(self.label))
+  local HOLD_FIELDS = { keys = true, onKey = true, onEnd = true, swallow = true }
+  if type(spec) ~= "table" then error(("%s takes { keys, onKey, onEnd, swallow? }, got %s"):format(who, type(spec)), 2) end
+  for k in pairs(spec) do
+    if not HOLD_FIELDS[k] then
+      error(("%s has no field '%s' (it has keys, onKey, onEnd and swallow)"):format(who, tostring(k)), 2)
+    end
+  end
+  if type(spec.onKey) ~= "function" then
+    error(("%s needs `onKey`, a function(overlay, key, mods, press), got %s"):format(who, type(spec.onKey)), 2)
+  end
+  if type(spec.onEnd) ~= "function" then
+    error(("%s needs `onEnd`, a function(overlay, how, info), got %s"):format(who, type(spec.onEnd)), 2)
+  end
+  local keys = spec.keys
+  local count = 0
+  if type(keys) == "table" then
+    for _ in pairs(keys) do count += 1 end
+  end
+  if type(keys) ~= "table" or count < 1 or count > 8 or count ~= #keys then
+    error(("%s's `keys` must be a list of 1 to 8 key specs"):format(who), 2)
+  end
+  local byKey, seen = {}, {}
+  for _, k in ipairs(keys) do
+    local name = type(k) == "string" and host.keys.normalize(k) or nil
+    if not name then error(("%s's key %s is no key spec"):format(who, tostring(k)), 2) end
+    if seen[name] then error(("%s names one key twice: %s and %s"):format(who, seen[name], k), 2) end
+    seen[name], byKey[name] = k, k
+  end
+  local sw = Overlay._swallowOf(who, spec.swallow, byKey)
+  if not self.active or self.away then
+    host.log.info(("[keys] '%s': holdKeys — the overlay is not in front; nothing held"):format(tostring(self.label)))
+    return false, fail("hold_not_in_front")
+  end
+  if self._hold then self:_holdEnd("replaced", {}) end
+  -- `tokens`: the hold's capture of each key, by its name (host.keys.normalize); `hwnd`: the window it
+  -- began on (O:hwnd), which _recheck ends it "left" off. `keys` holds the swallowed keys too, so that
+  -- they are the hold's over the overlay's own claims and come back to the overlay at its end;
+  -- `swallow` says which they are (as given), `say` and `said` its sentence.
+  local h = { keys = byKey, list = table.clone(keys), onKey = spec.onKey, onEnd = spec.onEnd, tokens = {},
+    hwnd = self:hwnd(), swallow = {}, say = sw and sw.say, said = false }
+  local all = table.clone(keys)
+  if sw then
+    for name, k in pairs(sw.names) do
+      byKey[name] = k
+      h.swallow[k] = true
+    end
+    for _, k in ipairs(sw.keys) do all[#all + 1] = k end
+  end
+  -- Pinned before the keys are taken, as in _activate.
+  host.keys.scope(true)
+  for _, k in ipairs(all) do
+    local ok, tok, err = pcall(host.keys.capture, k, self:_holdKeyFn(h, k), h.swallow[k] and Overlay._SWALLOWED or nil)
+    if not ok or tok == nil then
+      for _, held in pairs(h.tokens) do pcall(host.keys.release, held) end
+      -- The keys taken before this one replaced the overlay's own captures of them.
+      self:_retakeOwnKeys(byKey)
+      if not ok then
+        host.log.info(("[keys] '%s': holdKeys — capturing %s raised: %s; nothing held"):format(tostring(self.label),
+          k, tostring(tok)))
+        return false, fail("capture_raised", nil, k, tostring(tok))
+      end
+      host.log.info(("[keys] '%s': holdKeys — %s is not captured: %s; nothing held"):format(tostring(self.label),
+        k, tostring(err)))
+      return false, handOn("o-holdkeys", "host-keys-capture", err)
+    end
+    h.tokens[host.keys.normalize(k)] = tok
+  end
+  self._hold = h
+  host.log.info(("[keys] '%s' holds %s for its module until its onKey ends it%s"):format(tostring(self.label),
+    table.concat(keys, ", "), sw and ("; " .. table.concat(sw.keys, ", ") .. " swallowed meanwhile") or ""))
+  return true
+end
+
+-- The callback of hold `h`'s own capture of `key`: the key handed on with its modifiers and the
+-- count of its quick repeats.
+function Overlay:_holdKeyFn(h, key)
+  return function(mods, press) return self:_holdKey(h, key, mods, press) end
+end
+
+-- Key `key` of hold `h`, from its own capture or from one of the overlay's (_captureKey, the
+-- per-control hotkeys): the module's onKey, as a handler. A key of a hold that has ended is the
+-- overlay's no more and is dropped.
+function Overlay:_holdKey(h, key, mods, press)
+  if self._hold ~= h then return end
+  self._keys += 1
+  if h.swallow[key] then return self:_holdSwallowed(h, key) end
+  local ok, v = pcall(h.onKey, self, key, mods, press)
+  if not ok then
+    host.log.info(("[keys] '%s': holdKeys' onKey failed: %s — the hold ends"):format(tostring(self.label), tostring(v)))
+    if self._hold == h then self:_holdEnd("ended", { key = key, failed = tostring(v) }) end
+    return
+  end
+  if v == true and self._hold == h then self:_holdEnd("ended", { key = key }) end
+end
+
+-- Key `key` of hold `h`'s `swallow`: nothing done with it; the hold's sentence said at the first.
+function Overlay:_holdSwallowed(h, key)
+  local first = not h.said
+  h.said = true
+  host.log.info(("[keys] '%s': %s swallowed by its hold — it does nothing%s"):format(tostring(self.label), key,
+    first and (": said \"" .. h.say .. "\"") or ", said once already"))
+  if first then host.speech.output(h.say, { interrupt = true }) end
+end
+
+-- Hold `self._hold` ends `how` (see holdKeys): onEnd told, once, then its keys released, and the
+-- overlay's own captures of them taken again while it is still in front — not when it ends with the
+-- front ("left" from _deactivate), whose _deactivate lets every key go next.
+function Overlay:_holdEnd(how, info)
+  local h = self._hold
+  if not h then return end
+  self._hold = nil
+  host.log.info(("[keys] '%s': its hold of %s ends (%s)"):format(tostring(self.label), table.concat(h.list, ", "), how))
+  local ok, err = pcall(h.onEnd, self, how, info or {})
+  if not ok then
+    host.log.info(("[keys] '%s': holdKeys' onEnd failed: %s"):format(tostring(self.label), tostring(err)))
+  end
+  for _, tok in pairs(h.tokens) do pcall(host.keys.release, tok) end
+  if self.active then self:_retakeOwnKeys(h.keys) end
+end
+
+-- Hold `h`'s capture of its key `name` made again, over the overlay's capture of it just made
+-- (_captureKey). Where the host cannot make it, the overlay's stands, which hands the key to the
+-- hold as well.
+function Overlay:_holdTake(h, name)
+  local spec = h.keys[name]
+  local ok, tok = pcall(host.keys.capture, spec, self:_holdKeyFn(h, spec), h.swallow[spec] and Overlay._SWALLOWED or nil)
+  if ok and tok ~= nil then h.tokens[name] = tok end
+end
+
+-- The overlay's own captures of the keys `held` names (a hold's `keys`, by name) taken again, once
+-- the hold's are let go: the host keeps one capture of a key per module (keys.md), so each capture
+-- the overlay had made of them, before the hold or while it stood, went with the hold's. The per-focus
+-- keys are asked again for the control focused now (_syncNativeKeys); the ones held for as long as
+-- the overlay is in front are taken all again where one was held, since their tokens are not kept by
+-- key — not while a text field has the keyboard or the overlay holds its place over its menu, when it
+-- holds none of them. A control's hotkey is no capture, and nothing is to be done for it.
+function Overlay:_retakeOwnKeys(held)
+  if not self.active or keysOff(self) then return end
+  local function has(spec) return held[keyOf(spec)] ~= nil end
+  for _, f in ipairs({ { "_spaceToken", "Space" }, { "_returnToken", "Return" } }) do
+    if self[f[1]] and has(f[2]) then
+      host.keys.release(self[f[1]])
+      self[f[1]] = false
+    end
+  end
+  for _, f in ipairs({ { "_arrowTokens", "Left", "Right" }, { "_verticalTokens", "Up", "Down" } }) do
+    local toks = self[f[1]]
+    if toks and (has(f[2]) or has(f[3])) then
+      for _, t in ipairs(toks) do host.keys.release(t) end
+      self[f[1]] = false
+    end
+  end
+  if self.capturedKeys and #self.capturedKeys > 0 then
+    for _, e in ipairs(self.capturedSpecs or {}) do
+      if has(e.spec) then
+        self:_suspendCapturedKeys(true)
+        self:_suspendCapturedKeys(false)
+        break
+      end
+    end
+  end
+  self:_syncNativeKeys()
+end
+
 -- `suspended`: the per-control hotkeys start given up, and applyMenuState takes them back — an
 -- overlay whose hold over its own menu's window ended with the plug-in having the keyboard again
 -- (see the Menus section, "holding its place"), so that the hand-back is the one transition that
@@ -3625,14 +3995,15 @@ function Overlay:_registerHotkeys(suspended)
             tostring(self.label), tostring(tab.label), tostring(tab.hotkey), refused))
         elseif tab.hotkey then
           local n = tn
-          local ok, id = pcall(host.hotkey.register, tab.hotkey, ownKey(self, function()
+          local ok, id, err = pcall(host.hotkey.register, tab.hotkey, ownKey(self, function()
             afterModifiersReleased(function() self:gotoTab(n) end)
           end))
-          if ok then
-            self.registered[#self.registered + 1] = id
-          else
-            host.log.info(string.format("[keys] '%s': tab '%s' hotkey %s is not registered: %s",
-              tostring(self.label), tostring(tab.label), tostring(tab.hotkey), tostring(id)))
+          -- Kept when the host holds it later (`id, err`): the claim stands and is tried again.
+          if ok and id ~= nil then self.registered[#self.registered + 1] = id end
+          if not ok or err ~= nil then
+            host.log.info(string.format("[keys] '%s': tab '%s' hotkey %s is not %s: %s",
+              tostring(self.label), tostring(tab.label), tostring(tab.hotkey),
+              (ok and id ~= nil) and "held now" or "registered", tostring(ok and err or id)))
           end
         end
       end
@@ -3645,9 +4016,11 @@ function Overlay:_registerHotkeys(suspended)
   -- (e.g. KK chrome and its Preferences dialog both capturing Tab) isn't dropped when
   -- this one deactivates. See host.keys.capture/release.
   local function cap(spec, fn)
-    self.capturedKeys[#self.capturedKeys + 1] = host.keys.capture(spec, fn)
+    local token = self:_captureKey(spec, fn)
+    if token then self.capturedKeys[#self.capturedKeys + 1] = token end
     -- Kept alongside the token so the whole set can be handed back and taken again without
-    -- rebuilding the overlay's registration (see _suspendCapturedKeys).
+    -- rebuilding the overlay's registration (see _suspendCapturedKeys) — a key the host could not
+    -- capture now included, which is asked again there.
     self.capturedSpecs[#self.capturedSpecs + 1] = { spec = spec, fn = fn }
   end
   -- Calibration keys, only while calibration is on (see the Calibration section). Captured,
@@ -3793,7 +4166,8 @@ function Overlay:_suspendCapturedKeys(on)
     local specs = self.capturedSpecs or {}
     self.capturedKeys = {}
     for _, e in ipairs(specs) do
-      self.capturedKeys[#self.capturedKeys + 1] = host.keys.capture(e.spec, e.fn)
+      local token = self:_captureKey(e.spec, e.fn)
+      if token then self.capturedKeys[#self.capturedKeys + 1] = token end
     end
   end
 end
@@ -3873,14 +4247,15 @@ function Overlay:_syncNativeKeys()
     or (c.kind == "ocr" and c.readOnly)
   local wantSpace = not inert and c.kind ~= "ocredit" and not c.editable
   local wantReturn = not inert
+  -- A key the host cannot capture now stays false, and is asked again at the next sync (_captureKey).
   if wantSpace and not self._spaceToken then
-    self._spaceToken = host.keys.capture("Space", ownKey(self, function() self:activate() end))
+    self._spaceToken = self:_captureKey("Space", ownKey(self, function() self:activate() end)) or false
   elseif not wantSpace and self._spaceToken then
     host.keys.release(self._spaceToken)
     self._spaceToken = false
   end
   if wantReturn and not self._returnToken then
-    self._returnToken = host.keys.capture("Return", ownKey(self, function() self:activate() end))
+    self._returnToken = self:_captureKey("Return", ownKey(self, function() self:activate() end)) or false
   elseif not wantReturn and self._returnToken then
     host.keys.release(self._returnToken)
     self._returnToken = false
@@ -3896,14 +4271,14 @@ function Overlay:_syncNativeKeys()
     -- The same two keys mean different things to the two controls that want them, so which
     -- one is focused decides what they do.
     local isTab = c.kind == "tabcontrol"
-    self._arrowTokens = {
-      host.keys.capture("Left", ownKey(self, function()
+    self._arrowTokens = self:_captureKeys({
+      { "Left", ownKey(self, function()
         if isTab then self:switchTab(-1) else self:adjust(-1) end
-      end)),
-      host.keys.capture("Right", ownKey(self, function()
+      end) },
+      { "Right", ownKey(self, function()
         if isTab then self:switchTab(1) else self:adjust(1) end
-      end)),
-    }
+      end) },
+    })
   elseif not wantArrows and self._arrowTokens then
     for _, t in ipairs(self._arrowTokens) do host.keys.release(t) end
     self._arrowTokens = false
@@ -3913,10 +4288,10 @@ function Overlay:_syncNativeKeys()
   -- the focused control does not itself need.
   local wantVertical = c ~= nil and c.kind == "tabcontrol" and c.verticalStep ~= nil
   if wantVertical and not self._verticalTokens then
-    self._verticalTokens = {
-      host.keys.capture("Up", ownKey(self, function() self:stepTabVertical(-1) end)),
-      host.keys.capture("Down", ownKey(self, function() self:stepTabVertical(1) end)),
-    }
+    self._verticalTokens = self:_captureKeys({
+      { "Up", ownKey(self, function() self:stepTabVertical(-1) end) },
+      { "Down", ownKey(self, function() self:stepTabVertical(1) end) },
+    })
   elseif not wantVertical and self._verticalTokens then
     for _, t in ipairs(self._verticalTokens) do host.keys.release(t) end
     self._verticalTokens = false
@@ -4348,6 +4723,8 @@ function Overlay:_activate()
   end
   pages.arrived(self, false)
   announceArrival(self)
+  -- Back after a dialog of its own (O:afterDialog), through an ordinary activation.
+  if self._dialog then self:_dialogLook() end
 end
 
 -- A RESUMED focus on a control that has hidden itself since: moved to the visible control that
@@ -4474,6 +4851,9 @@ function Overlay:_deactivate()
   host.log.info(string.format("[deactivate] '%s' — in front now: '%s' (%s)%s; %s",
     tostring(self.label), tostring(a and a.title or "nothing"),
     tostring(a and a.app and a.app.exe or "?"), f, whyText(why)))
+  -- A hold of keys ends with the front (O:holdKeys): its onEnd is told, then the keys go with the
+  -- overlay's own.
+  if self._hold then self:_holdEnd("left", { why = whyText(why) }) end
   -- Its keys go FIRST, while the scope still pins them to the window it is leaving: unpinned
   -- first, they would take a key pressed in the window that came forward — the hook runs on a
   -- thread of its own — and the key would then be dropped, its capture released.
@@ -4685,9 +5065,19 @@ function Overlay:_recheck()
     if ((o and o.id) or false) ~= self._hotkeyOriginId then
       self:_syncControlHotkeys()
     end
+    -- A hold of keys (O:holdKeys) belongs to the window it began on: on another, its keys — scoped
+    -- to the first — never come, and what the module holds there (a knob's button) is the first
+    -- window's. It ends "left", as with the front.
+    local h = self._hold
+    if h and (o and o.id) ~= h.hwnd then
+      self:_holdEnd("left", { why = ("the overlay is in front on another window (%s), not on the one its hold "
+        .. "began on (%s)"):format(tostring(o and o.id), tostring(h.hwnd)) })
+    end
   end
   -- A trip of its page may have arrived with this look (see "An overlay's page").
   if self.active then pages.rechecked(self) end
+  -- A wait for a dialog of the overlay's own (O:afterDialog) may have seen it come, or go.
+  if self._dialog then self:_dialogLook() end
 end
 
 -- ── Declaration checks ───────────────────────────────────────────────────────
@@ -4908,18 +5298,12 @@ local function report(self, opts)
   -- at activation it is only left out of the holds line. The informational reasons (a character
   -- the layout types with the key, VoiceOver's layer on a Mac) are not findings: the first costs
   -- a character and still works, and the second is a setting the module may never meet.
-  local REFUSAL_WORDS = {
-    parse = "is not a key spec",
-    reserved = "is kept by the system",
-    ["no-keycode"] = "has no key code on this platform",
-    tap = "is a modifier tap, which only host.keys.capture can watch",
-  }
   for _, spec in ipairs(order) do
-    local why = hotkeyRefusal(spec)
-    if why then
+    local word = hotkeyRefusal(spec)
+    if word then
       local c = self.controls[claim[spec][1]]
       bad("control '%s': hotkey %s %s — it will not be registered", tostring(c.label or ""), spec,
-        REFUSAL_WORDS[why] or why)
+        REFUSES_HOTKEY[word])
     end
   end
   for _, spec in ipairs(order) do
@@ -5051,6 +5435,21 @@ local function recheckOnNextTurn(self)
   end)
 end
 
+-- The click a module told the host of for the focus round now running — `host.window.recheck`'s
+-- `entered`, which the host hands that round's onFocus callbacks as `info.entered` — or nil. Set
+-- only while an overlay of this VM rechecks in that round, so that no other evaluation (a key, a
+-- poll, a later round) takes it: it is what lets an empty focus chain begin a stay after the
+-- module's own click into the panel, and nothing else does (see "the stay"). One table, as the
+-- file's locals are counted.
+local round = { entered = nil }
+
+-- An overlay's recheck in a focus round, with the round's click in reach while it runs.
+function round.recheck(self, info)
+  round.entered = type(info) == "table" and type(info.entered) == "table" and info.entered or nil
+  self:_recheck()
+  round.entered = nil
+end
+
 function Overlay:_join(slot, specificity, pollMs)
   report(self, { slot = slot, specificity = specificity })
   -- A page's checks, before anything is registered: its key against this overlay's hotkeys, and
@@ -5126,7 +5525,7 @@ function Overlay:_join(slot, specificity, pollMs)
   -- Foreground changes AND focus changes (the latter catches focus moving into
   -- an embedded plugin without a foreground change).
   host.window.onTrigger({}, { on = "activate" }, function() self:_recheck() end)
-  host.window.onFocus(function() self:_recheck() end)
+  host.window.onFocus(function(info) round.recheck(self, info) end)
   recheckOnNextTurn(self)
 end
 
@@ -5428,7 +5827,7 @@ freshenProbes = function(self, noSync)
   if why then
     if self._probesFailed ~= why then
       self._probesFailed = why
-      host.log.info(("[probe] '%s': %d probe(s) not read — %s"):format(tostring(self.label), #due, why))
+      host.log.info(("[probe] '%s': %d probe(s) not read — %s"):format(tostring(self.label), #due, tostring(why)))
     end
     for _, d in ipairs(due) do d.p.tried = d.key .. "#" .. tostring(epoch) end
     return
@@ -5651,6 +6050,26 @@ function O.hosts(...)
   return out
 end
 
+-- A DAW entry's own fields, beside its matcher keys (docs/daw-hosts.md, "The entry"): what the
+-- runtime reads of it, and what daw-hosts' focus key does. host.window.test raises for a key a
+-- matcher does not have, so an entry is tested by its matcher alone, `entryMatcher`.
+local ENTRY_FIELDS = { "chrome", "pluginOrigin", "swallowsFirstClick", "focusTarget", "focusKey", "daw" }
+-- Per entry, its matcher: the entry without those fields. Made once; weak keys, as an entry lives
+-- as long as the binding that lists it.
+local matcherOfEntry = setmetatable({}, { __mode = "k" })
+
+local function entryMatcher(entry)
+  local m = matcherOfEntry[entry]
+  if m == nil then
+    m = {}
+    for k, v in pairs(entry) do
+      if not table.find(ENTRY_FIELDS, k) then m[k] = v end
+    end
+    matcherOfEntry[entry] = m
+  end
+  return m
+end
+
 -- One resolved origin per (spec, epoch), shared by every overlay bound to that spec.
 -- See the note in attachEmbedded for why this is not per overlay. Weak keys: an entry
 -- lives exactly as long as the spec it answers for.
@@ -5860,8 +6279,13 @@ end
 -- An EMPTY chain with the same window in front is no observation of anywhere else: it keeps the
 -- stay, and the panel the stay began with stands for the DAW's, its verdict kept, as the control
 -- a module's function last found in the stay stands for the function's, which is not asked then.
--- It never begins one, which would bring an overlay up on a reading nobody took, and it finds no
--- control a function had not found in the stay before. On a Mac that is what the system
+-- It begins one in a single case: in the focus round a module's own click into the DAW's panel of
+-- that window asked for (`host.window.recheck { entered = … }`, the point inside the panel) —
+-- daw-hosts' focus key, after which Logic reports nothing at all (the second Mac test of VPS
+-- Avenger, 2026-10-24: the key clicked into Avenger and nothing came up until the window was
+-- dragged; the maintainer's decision of that day). Then `identify` is asked, as at any stay's
+-- start. Any other empty chain begins none, which would bring an overlay up on a reading nobody
+-- took, and it finds no control a function had not found in the stay before. On a Mac that is what the system
 -- answers while a view that publishes nothing has the keyboard — after a click into a plug-in's
 -- own drawn view, the user's or a module's, in Logic every time (the first Mac test of VPS
 -- Avenger's page, 2026-10-14, where each such click took the overlay down and ended a pending
@@ -6079,7 +6503,7 @@ function Overlay:attachEmbedded(spec, opts)
     end
     host.log.info(string.format(
       "[%s] embedded binding is inactive on %s: %s",
-      self.label or "overlay", host.os.current, why
+      self.label or "overlay", host.os.current, tostring(why)
     ))
     return self
   end
@@ -6409,7 +6833,7 @@ function Overlay:attachEmbedded(spec, opts)
     if panels and stay.win ~= nil and not inStayWindow(active) then endStay() end
     local entry = nil
     for _, h in ipairs(hosts) do
-      if host.window.test(h, active) then
+      if host.window.test(entryMatcher(h), active) then
         entry = h
         break
       end
@@ -6457,18 +6881,38 @@ function Overlay:attachEmbedded(spec, opts)
     -- nothing too: an origin function that reads the window's surfaces would answer its fallback
     -- then, and the memo above would keep that for the window's life at that size.
     local unread = focusChain[1] == nil
+    local clicked = nil
     if unread then
       if not inStayWindow(active) then
-        endStay()
-        return nil, because("where the keyboard is in '%s' cannot be read (an empty focus chain), and no "
-          .. "stay is in progress there", active.title)
+        -- A module's own click into this window's panel, told of for this round: the one empty
+        -- chain that begins a stay (the stay, above).
+        local e = round.entered
+        if e and e.window == active.id and type(e.x) == "number" and type(e.y) == "number" then
+          local p = hostPanelOf(entry, active)
+          local b = p and p.bounds
+          if b and e.x >= b.x and e.x < b.x + b.w and e.y >= b.y and e.y < b.y + b.h then clicked = p end
+        end
+        if not clicked then
+          endStay()
+          return nil, because("where the keyboard is in '%s' cannot be read (an empty focus chain), and no "
+            .. "stay is in progress there", active.title)
+        end
       end
     elseif not chainKnown(active, focusChain) then
       endStay()
       return nil, because("the focus chain ends in another window than '%s'", active.title)
     end
     local panel
-    if unread then
+    if clicked then
+      panel = clicked
+      panel.stay = stayIn(active, panel)
+      -- And its line, once per stay, for the next Mac log. "the stay goes on there" is not said in
+      -- this one: the stay is this reading's.
+      stay.unreadSaid = stay.n
+      host.log.info(string.format("[overlay] '%s': %s's click into '%s' at %s,%s begins a stay — %s reports "
+        .. "no focus after it", tostring(self.label or "overlay"), tostring(round.entered.module or "a module"),
+        tostring(active.title), tostring(round.entered.x), tostring(round.entered.y), tostring(entry.daw or "the DAW")))
+    elseif unread then
       -- Only for a binding whose entry gives a panel here: one that has none never began a stay.
       panel = originFnOf(entry) and stayPanel(active) or nil
       if not panel then
@@ -6582,6 +7026,8 @@ function Overlay:attachEmbedded(spec, opts)
   -- in the same epoch resolves again and asks it, rather than finding "no control" kept.
   --
   -- The control, or nil and why it is none (pluginControl), the why kept with it for the epoch.
+  -- A focus round that carries a module's own click is asked afresh whatever the epoch keeps: an
+  -- answer made before it in the same epoch, a key's say, did not have the click to go on.
   local function origin(opts)
     local e = host.epoch and host.epoch() or -1
     local memo = originMemo[spec]
@@ -6589,7 +7035,7 @@ function Overlay:attachEmbedded(spec, opts)
       memo = { epoch = -1, value = nil }
       originMemo[spec] = memo
     end
-    if not (opts and opts.fresh) and e == memo.epoch then return memo.value, memo.why end
+    if not (opts and opts.fresh) and round.entered == nil and e == memo.epoch then return memo.value, memo.why end
     deferred = false
     local c, why = pluginControl()
     if deferred then return c, why end
@@ -6646,7 +7092,7 @@ function Overlay:attachEmbedded(spec, opts)
     local entry = held.entry
     if not entry then
       for _, h in ipairs(hosts) do
-        if host.window.test(h, win) then
+        if host.window.test(entryMatcher(h), win) then
           entry = h
           break
         end
@@ -6662,8 +7108,47 @@ function Overlay:attachEmbedded(spec, opts)
     if c then entryOfControl[c] = entry end
     return c
   end
+  -- The DAW's panel in window `win` for the page key with the overlay not in front (see "An
+  -- overlay's page", the page from the window in front): `win` a plug-in window of this binding's
+  -- hosts whose entry gives a panel there, and `identify` saying the panel shows this plug-in. A stay
+  -- begins in that panel, as at any stay's start, and `identify` is asked as it is then — in the
+  -- page key's handler, where a read may wait. Where the keyboard is is not asked: in Logic it reads
+  -- as nowhere while a plug-in's own drawn view has it. Not for a binding without `identify` (any
+  -- plug-in window of the DAW would do) or with a `control` function (whose control is the one the
+  -- keyboard is in). The panel and the entry, or nil.
+  local function panelOf(win)
+    if not (identify and win and win.client) or type(own) == "function" then return nil end
+    local entry = nil
+    for _, h in ipairs(hosts) do
+      if host.window.test(entryMatcher(h), win) then
+        entry = h
+        break
+      end
+    end
+    local panel = entry and hostPanelOf(entry, win) or nil
+    if not panel then return nil end
+    panel.stay = stayIn(win, panel)
+    local ok
+    if cacheId then
+      ok = panelIdentity(panel, win)
+    else
+      ok = askedEveryTime(panel)
+    end
+    if ok ~= true or not presentIn(panel) then return nil end
+    entryOfControl[panel] = entry
+    return panel, entry
+  end
+  -- The entry of this binding's hosts that takes window `win`, or nil: whether `win` is one of its
+  -- plug-in windows at all (the window of a press given back after a dialog, _menuRefocus).
+  local function hostOf(win)
+    if not win then return nil end
+    for _, h in ipairs(hosts) do
+      if host.window.test(entryMatcher(h), win) then return h end
+    end
+    return nil
+  end
   self.contexts[#self.contexts + 1] = { match = matched, origin = origin, present = presentIn,
-    heldOrigin = heldOrigin }
+    heldOrigin = heldOrigin, panelOf = panelOf, hostOf = hostOf }
   ensureTrigger(self, opts)
 end
 
@@ -6797,6 +7282,12 @@ O.menuTests.nativePopup = {
 -- Cost: one window list of one process per question while it is comparing (local and cheap on
 -- both platforms — see host.window.windowsOf), nothing at all otherwise. A menu painted inside
 -- the plug-in's own window is invisible to it: the window list does not change.
+--
+-- A SUBMENU (see "Choosing an item", Submenus): before the item that opens one is clicked, its
+-- `chained` hook takes the window list again — the menu's window is in it now — and from then on
+-- the largest window that is not in that list is the submenu, answered as a menu is; while there
+-- is none, the menu's own window, as it stands, while it is listed; and with both gone, false, and
+-- it stops comparing. One window list, as on every tick.
 do
   -- The process of the overlay's plug-in right now, or nil when it cannot be told.
   local function processOf(o)
@@ -6818,6 +7309,21 @@ do
 
   local watching = setmetatable({}, { __mode = "k" })
 
+  -- Window `win` as the test answers it.
+  local function asMenu(win)
+    -- `window`: the same window as a host.window id, which host.window.ownsPoint takes. On
+    -- Windows the window manager's id IS the HWND every host.window call names; on macOS
+    -- windowsOf lists the window server's CGWindowID, a different numbering, so there is
+    -- none to give — `id` is asked about there, with ownsPoint's `listed` option.
+    return {
+      kind = "window",
+      id = win.id,
+      window = (host.os.current == "windows") and win.id or nil,
+      layer = win.layer, class = win.class,
+      x = win.x, y = win.y, w = win.w, h = win.h,
+    }
+  end
+
   O.menuTests.newWindow = {
     name = "newWindow",
     cheap = true,
@@ -6832,6 +7338,16 @@ do
     forget = function(o)
       watching[o] = nil
     end,
+    -- The item about to be clicked opens a submenu (see above): a fresh list, the menu's window
+    -- in it.
+    chained = function(o, press, menu, done)
+      local w = watching[o]
+      if not w then return done(false, "it is not comparing") end
+      w.before, w.parent, w.seen, w.chain = windowsOf(w.pid), menu.id, false, true
+      host.log.info(("[menu] '%s': newWindow: follows the submenu of '%s' — a window that appears from "
+        .. "now on, its menu the window %s"):format(tostring(o.label), tostring(press.label), tostring(menu.id)))
+      done(true)
+    end,
     test = function(o, answer)
       local w = watching[o]
       if not w then return answer(false) end
@@ -6840,9 +7356,10 @@ do
       -- can draw a popup's shadow as windows of their own, strips a few pixels wide around it
       -- (JUCE does on Windows) — and of two the same size, the one the list names first, which
       -- on both platforms is the one in front.
-      local menu = nil
+      local menu, parent = nil, nil
       for _, win in ipairs(host.window.windowsOf(w.pid)) do
         local id = win.id
+        if w.chain and id == w.parent then parent = win end
         if not w.before[id] then
           if not w.said[id] then
             w.said[id] = true
@@ -6858,22 +7375,16 @@ do
       end
       if menu then
         w.seen = true
-        -- `window`: the same window as a host.window id, which host.window.ownsPoint takes. On
-        -- Windows the window manager's id IS the HWND every host.window call names; on macOS
-        -- windowsOf lists the window server's CGWindowID, a different numbering, so there is
-        -- none to give — `id` is asked about there, with ownsPoint's `listed` option.
-        return answer({
-          kind = "window",
-          id = menu.id,
-          window = (host.os.current == "windows") and menu.id or nil,
-          layer = menu.layer, class = menu.class,
-          x = menu.x, y = menu.y, w = menu.w, h = menu.h,
-        })
+        return answer(asMenu(menu))
       end
-      if w.seen then
+      -- Following a submenu: the menu it opens from, while it is there.
+      if parent then return answer(asMenu(parent)) end
+      if w.seen or w.chain then
         -- Every window that appeared has gone: the menu this press opened has closed, and this
         -- test has nothing more to say until the next press.
-        host.log.info(("[menu] '%s': newWindow: the window that appeared has gone"):format(tostring(o.label)))
+        host.log.info(("[menu] '%s': newWindow: %s"):format(tostring(o.label), not w.chain
+          and "the window that appeared has gone" or (w.seen and "the menu and its submenu have gone"
+            or "the menu has gone, and no submenu was seen")))
         watching[o] = nil
       end
       answer(false)
@@ -7003,12 +7514,27 @@ end
 --   * STILL THERE while, of the lines whose fill changed at the opening, those that no longer read
 --     as at the sighting are fewer than a popup — under the smallest popup's height of rows or
 --     under its width of columns — AND DRAWN_STILL of them still read as they did. A highlighted
---     row passes both: one band of rows, fewer than the smallest popup's (a menu of two rows may
---     not pass the second). A popup that goes fails one: every line it covered changes back —
---     a popup's worth of them, however much else of the span reads as it did, such as a tab the
---     same right click selected under the rectangle, which outlasts the popup; and where the popup
---     differed from what lies under it in fewer lines than that, most of its own lines. The same
---     rectangle is answered, so a click the menu did not take is clicked again;
+--     row passes the first: one band of rows, fewer than the smallest popup's. A popup that goes
+--     fails one: every line it covered changes back — a popup's worth of them, however much else
+--     of the span reads as it did, such as a tab the same right click selected under the
+--     rectangle, which outlasts the popup; and where the popup differed from what lies under it in
+--     fewer lines than that, most of its own lines. The same rectangle is answered, so a click the
+--     menu did not take is clicked again;
+--   * and STILL THERE, where the second fails, when the rows that no longer read as at the sighting
+--     are ONE BAND — no row whose fill changed at the opening reads as it did between the first and
+--     the last of them — shorter than the smallest popup's height, AND most of the lines that no
+--     longer read as at the sighting, rows and columns, do not read as in the picture before the
+--     press either (highlightBand). A highlighted row of a popup of few rows: the developer's Mac
+--     test of 2026-10-31, where two Tabs that went through to VPS Avenger's MENU highlighted one of
+--     its four rows — 19 rows and 29 columns changed in a popup of 92 x 78, "63 of its 111 lines as
+--     they were", 57 % — and the popup, which the strip's reads still photographed afterwards, was
+--     said to have gone; every later press then began with it on screen, and its "before" picture
+--     held it. A popup that goes gives back what lay under it, which a highlight does not; and one
+--     that goes over the plug-in redrawn in another colour changes every row whose fill it changed
+--     at the opening, which span more than the smallest popup's height — unless those were one band
+--     shorter than that, the one case taken wrongly. Anything else is gone, as before: a false
+--     "still there" keeps every key of the overlay with the plug-in, with no bound, where a false
+--     "gone" costs one more press;
 --   * GONE otherwise: `false`, and the test stops comparing until the next press, as newWindow
 --     does — the plug-in redrawn under the popup is not a new one.
 -- No timer decides any of it: readings are counted, and the one bound is the time the tests are
@@ -7023,6 +7549,31 @@ end
 -- plug-in there is a popup to it too, which the item's check then refuses as covered (the host's
 -- hit test names that window). Without Screen Recording on a Mac every picture is the wallpaper,
 -- which never changes: the log says nothing has changed.
+--
+-- A SUBMENU (see "Choosing an item", Submenus). Before the item that opens one is clicked, the
+-- `chained` hook — in the pass that placed the item, where nothing waits — asks the module's
+-- `region` again, with the press's `parent`, the menu's rectangle: the rectangle the submenu is
+-- drawn in, which should leave the menu out. Two profiles are taken of it then, with callbacks: of
+-- that rectangle, and of the menu's own rectangle as the test answered it; once both are in, the
+-- test follows the two, and the item is clicked. From then on, each tick:
+--   * the submenu's rectangle is compared as a press's is — SEEN when a filled change reads alike
+--     twice, still there and gone by the same rules — and its rectangle answered while it is seen;
+--   * the menu itself is still there by its ROWS ONLY: gone once the rows whose fill changed since
+--     the profile before the item's click come to the smallest popup's height in pixels AND fewer
+--     than DRAWN_STILL of its rows read as they did. Not by its columns: the pointer on the item
+--     highlights its row, which moves the mean of every column of the menu — one band of a popup's
+--     rows, at the contrast of a highlight, past DRAWN_MEAN — and would read the menu as gone. One
+--     band of rows is fewer than the smallest popup's height; a menu that closes changes nearly all
+--     of them. Its rectangle is answered while no submenu is seen and it is still there — after a
+--     submenu that came and went too, which is a submenu closed with its menu left open;
+--   * both gone: `false`, and it stops comparing until the next press.
+-- No submenu seen within MENU_LOOK_MS of the item's click: the submenu is not looked for any more,
+-- logged, and the menu is followed alone until it goes — its word is the menu's, which a module
+-- closes with a key while it counts open. A reading that cannot be taken keeps the word.
+-- Cost of following: two captures with callbacks before the item's click (on a Mac 36 to 91 ms
+-- off the event loop; about 16.7 ms each on Windows' standard path), then two captures a tick
+-- while it compares, and in Luau at most 1024 comparisons for the submenu and 256 for the menu's
+-- rows; one capture a tick once the submenu is no longer looked for.
 do
   local DRAWN_MEAN, DRAWN_CHANNEL, DRAWN_EXTREME = 6, 10, 40
   local DRAWN_ALIKE, DRAWN_STILL = 0.9, 0.7
@@ -7126,6 +7677,64 @@ do
 
   local function rectWords(r) return ("%dx%d at %d,%d"):format(r.w, r.h, r.x, r.y) end
 
+  -- Whether the lines of seen popup `s` that no longer read as at its sighting, in reading `p` of
+  -- arm `w`, are a highlighted row's (see above): `rowsNow` and `colsNow`, the lines of s.fillRows
+  -- and s.fillCols whose fill changed since, in the order of those lists. True when the rows are one
+  -- band — no line of s.fillRows between the first and the last of them reads as at the sighting —
+  -- from its first row to its last, each standing for its step, shorter than the smallest popup's
+  -- height, and more than half of all of them do not read as in w.base, the picture before the
+  -- press. Otherwise false and why, in words for the "has gone" line. A band is counted in
+  -- s.fillRows, not on the screen: rows whose fill did not change at the opening are not compared,
+  -- and a popup's are many — in the developer's pictures of 2026-10-31 VPS Avenger's MENU popup at
+  -- 80 % changed the fill of 48 of the 97 rows of its region and 61 of its 152 columns, in runs of 1
+  -- to 14 rows, so one row of it highlighted is several runs on the screen and one band here. Costs
+  -- at most 512 comparisons of a line's six numbers, asked only where the rule above says gone.
+  local function highlightBand(w, s, p, rowsNow, colsNow)
+    if #rowsNow == 0 then return false, "no row among them" end
+    local first, last = rowsNow[1], rowsNow[#rowsNow]
+    local now = {}
+    for _, i in ipairs(rowsNow) do now[i] = true end
+    local bands, inBand = 0, false
+    for _, i in ipairs(s.fillRows) do
+      if now[i] and not inBand then bands += 1 end
+      inBand = now[i] == true
+    end
+    if bands > 1 then
+      return false, ("the rows not as they were in %d bands, with rows as they were between them"):format(bands)
+    end
+    local tall = last - first + w.rowStep
+    if tall >= w.minH then
+      return false, ("the rows not as they were span %d pixels, not under a popup's height"):format(tall)
+    end
+    local before, n = 0, #rowsNow + #colsNow
+    for _, i in ipairs(rowsNow) do
+      if lineDiffers(p.rows, w.base.rows, i) < 2 then before += 1 end
+    end
+    for _, i in ipairs(colsNow) do
+      if lineDiffers(p.columns, w.base.columns, i) < 2 then before += 1 end
+    end
+    if before * 2 >= n then
+      return false, ("the rows not as they were one band, but %d of the %d lines not as they were read as before "
+        .. "the press"):format(before, n)
+    end
+    return true, ("one band of %d rows at %d-%d, under a popup's height (%g), %d of the %d lines not as they were "
+      .. "read as before the press"):format(#rowsNow * w.rowStep, p.y + first - 1, p.y + last + w.rowStep - 2,
+      w.minH, before, n)
+  end
+
+  -- The answer for a popup `s` seen, in reading `p`: its rectangle, and `print` — how the lines
+  -- whose fill changed at the opening read now, their means rounded — so that an item's click can
+  -- tell a popup drawn exactly as at the click (the plug-in has stopped drawing while it acts on it)
+  -- from one drawn again and still open (the click not taken; see _pickFollow).
+  local function answerOf(s, p)
+    local out = table.create(#s.fillRows + #s.fillCols + 1)
+    for _, i in ipairs(s.fillRows) do out[#out + 1] = tostring(math.floor(p.rows.mean[i] + 0.5)) end
+    out[#out + 1] = "|"
+    for _, i in ipairs(s.fillCols) do out[#out + 1] = tostring(math.floor(p.columns.mean[i] + 0.5)) end
+    local r = s.rect
+    return { x = r.x, y = r.y, w = r.w, h = r.h, print = table.concat(out, ",") }
+  end
+
   function O.menuTests.drawn(spec)
     if type(spec) ~= "table" or type(spec.region) ~= "function" then
       error("O.menuTests.drawn takes { name?, region = function(o, press) -> { x1, y1, x2, y2 }?, minW?, minH? }", 2)
@@ -7142,32 +7751,48 @@ do
       host.log.info(("[menu] '%s': %s: " .. fmt):format(tostring(o.label), name, ...))
     end
 
-    -- The rectangle and the picture before the click, in the press's handler; nil and why.
-    local function before(o, press)
+    -- The rectangle the module names for `press` and the smallest popup there; nil and why.
+    -- `what` names the press in the reason.
+    local function regionOf(o, press, what)
       local ok, r, min = pcall(spec.region, o, press)
       if not ok then return nil, "its region function raised: " .. tostring(r) end
       if type(r) ~= "table" or type(r[1]) ~= "number" or type(r[2]) ~= "number" or type(r[3]) ~= "number"
         or type(r[4]) ~= "number" then
-        return nil, "no rectangle for '" .. tostring(press.label) .. "'"
+        return nil, "no rectangle for " .. what
       end
       local rect = { math.floor(r[1]), math.floor(r[2]), math.ceil(r[3]), math.ceil(r[4]) }
       if rect[3] - rect[1] < 2 or rect[4] - rect[2] < 2 then
-        return nil, ("an empty rectangle for '%s'"):format(tostring(press.label))
+        return nil, "an empty rectangle for " .. what
       end
-      local took, p, why = pcall(host.screen.profile, { region = rect, axes = "both" })
-      if not took then return nil, "the picture before the press cannot be taken here: " .. tostring(p) end
-      if not p then return nil, "the picture before the press could not be taken: " .. tostring(why) end
       local mw, mh = spec.minW or 12, spec.minH or 12
       if type(min) == "table" then
         mw = tonumber(min.w or min[1]) or mw
         mh = tonumber(min.h or min[2]) or mh
       end
+      return rect, mw, mh
+    end
+
+    -- What a rectangle is compared by, from profile `p` of it taken before the click: a press's arm,
+    -- or a submenu's (`chained`).
+    local function armOf(rect, p, mw, mh)
       local cols, colStep = linesOf(p.w)
       local rows, rowStep = linesOf(p.h)
       return { region = rect, base = p, minW = mw, minH = mh, cols = cols, rows = rows, colStep = colStep,
-        rowStep = rowStep }
+        rowStep = rowStep, readings = 0, quiet = 0, said = 0 }
     end
 
+    -- The rectangle and the picture before the click, in the press's handler; nil and why.
+    local function before(o, press)
+      local rect, mw, mh = regionOf(o, press, "'" .. tostring(press.label) .. "'")
+      if not rect then return nil, mw end
+      local took, p, why = pcall(host.screen.profile, { region = rect, axes = "both" })
+      if not took then return nil, "the picture before the press cannot be taken here: " .. tostring(p) end
+      if not p then return nil, "the picture before the press could not be taken: " .. tostring(why) end
+      return armOf(rect, p, mw, mh)
+    end
+
+    -- Reading `p` of arm `w`: the popup's rectangle while it is seen, false while none is, or
+    -- "gone" once the one seen has gone — the caller stops comparing it then.
     local function judge(o, w, p)
       w.readings += 1
       local n = w.readings
@@ -7177,21 +7802,49 @@ do
         -- most lines read as they did (see above).
         local s = w.seen
         local cols, rows, lines, same = 0, 0, 0, 0
+        local colsNow, rowsNow = {}, {}
         for _, i in ipairs(s.fillCols) do
           lines += 1
-          if lineDiffers(p.columns, s.profile.columns, i) == 2 then cols += w.colStep else same += 1 end
+          if lineDiffers(p.columns, s.profile.columns, i) == 2 then
+            cols += w.colStep
+            colsNow[#colsNow + 1] = i
+          else
+            same += 1
+          end
         end
         for _, i in ipairs(s.fillRows) do
           lines += 1
-          if lineDiffers(p.rows, s.profile.rows, i) == 2 then rows += w.rowStep else same += 1 end
+          if lineDiffers(p.rows, s.profile.rows, i) == 2 then
+            rows += w.rowStep
+            rowsNow[#rowsNow + 1] = i
+          else
+            same += 1
+          end
         end
         local share = lines > 0 and same / lines or 0
-        if (cols < w.minW or rows < w.minH) and share >= DRAWN_STILL then return s.rect end
-        log(o, "the popup %s has gone at reading %d (%d columns and %d rows not as they were, a popup at "
-          .. "least %gx%g; %d of its %d lines as they were) — not comparing until the next press",
-          rectWords(s.rect), n, cols, rows, w.minW, w.minH, same, lines)
-        armed[o] = nil
-        return false
+        if (cols < w.minW or rows < w.minH) and share >= DRAWN_STILL then return answerOf(s, p) end
+        -- A highlighted row of a popup of few rows (see above): asked only where rows are under a
+        -- popup's height, since a band shorter than one has fewer.
+        local why = nil
+        if rows < w.minH then
+          local band, words = highlightBand(w, s, p, rowsNow, colsNow)
+          if band then
+            -- Said once per sighting: the popup is followed on every tick while it stays so.
+            if not s.bandSaid then
+              s.bandSaid = true
+              log(o, "the %s %s is still there at reading %d though %d of its %d lines are not as they were — %s: "
+                .. "a row highlighted, not its close", w.sub and "submenu" or "popup", rectWords(s.rect), n,
+                lines - same, lines, words)
+            end
+            return answerOf(s, p)
+          end
+          why = words
+        end
+        log(o, "the %s %s has gone at reading %d (%d columns and %d rows not as they were, a popup at "
+          .. "least %gx%g; %d of its %d lines as they were)%s — %s", w.sub and "submenu" or "popup",
+          rectWords(s.rect), n, cols, rows, w.minW, w.minH, same, lines, why and (", " .. why) or "",
+          w.sub and "its menu is followed" or "not comparing until the next press")
+        return "gone"
       end
       local ch = changeOf(w.base, p, w.cols, w.rows)
       if not ch then
@@ -7224,12 +7877,90 @@ do
       local c = w.candidate
       if c and near(c.rect, r) and alikeShare(c.profile, p, w.cols, w.rows) >= DRAWN_ALIKE then
         w.seen = { rect = r, profile = p, fillCols = ch.fillCols, fillRows = ch.fillRows }
-        log(o, "a popup %s, alike at readings %d and %d", rectWords(r), c.n, n)
-        return r
+        log(o, "a %s %s, alike at readings %d and %d", w.sub and "submenu" or "popup", rectWords(r), c.n, n)
+        return answerOf(w.seen, p)
       end
       if not (c and near(c.rect, r)) then note("not alike yet") end
       w.candidate = { rect = r, profile = p, n = n }
       return false
+    end
+
+    -- Whether the menu a submenu opens from is still there, by its rows (see above), in reading `p`
+    -- of it; and the pixels of its rows that changed, the rows that read as they did, of how many.
+    local function parentStill(par, p)
+      local changed, same, lines = 0, 0, 0
+      for _, i in ipairs(par.rows) do
+        lines += 1
+        if lineDiffers(p.rows, par.base.rows, i) == 2 then changed += par.rowStep else same += 1 end
+      end
+      local share = lines > 0 and same / lines or 0
+      return not (changed >= par.minH and share < DRAWN_STILL), changed, same, lines
+    end
+
+    -- A tick's question while a submenu is followed: chain arm `c` (made by `chained`), both its
+    -- readings with callbacks, decided once both are in.
+    local function chainTest(o, c, answer)
+      local ch, par = c.child, c.parent
+      if not (ch.seen or ch.gone or ch.given) and host.now() >= ch.untilMs then
+        ch.given = true
+        log(o, "no submenu of '%s' within %d ms — its menu is followed alone", c.label, MENU_LOOK_MS)
+      end
+      local looking = not (ch.gone or ch.given)
+      local function unread(why)
+        if not c.saidUnread then
+          c.saidUnread = true
+          log(o, "a reading of the submenu of '%s' could not be taken: %s", c.label, tostring(why))
+        end
+        -- Not read: the word stands as it was.
+        answer(c.last or false)
+      end
+      local got, out, failed = {}, looking and 2 or 1, false
+      local function settle()
+        local v = nil
+        if looking then
+          local r = judge(o, ch, got.child)
+          if r == "gone" then ch.gone = true elseif r then v = r end
+        end
+        if not v then
+          local still, changed, same, lines = parentStill(par, got.parent)
+          if still then
+            v = par.rect
+          else
+            log(o, "%s (%d pixels of its rows not as they were; %d of its %d rows as they were) — not comparing "
+              .. "until the next press", ch.seen and "the submenu and its menu have gone"
+              or ("the menu of '" .. c.label .. "' has gone before a submenu was seen"), changed, same, lines)
+            armed[o] = nil
+            v = false
+          end
+        end
+        c.last = v
+        answer(v)
+      end
+      local function one(which, region, base)
+        local asked, err = pcall(host.screen.profile, { region = region, axes = "both", key = c.key .. " " .. which },
+          function(p, why)
+            if failed then return end
+            -- A reading for a press that is over: nothing of it counts.
+            if armed[o] ~= c then
+              failed = true
+              return answer(false)
+            end
+            if not (p and comparable(p, base)) then
+              failed = true
+              return unread(p and "a picture of another size" or why)
+            end
+            got[which] = p
+            out -= 1
+            if out == 0 then settle() end
+          end)
+        if not asked then
+          failed = true
+          unread(err)
+        end
+      end
+      if looking then one("child", ch.region, ch.base) end
+      local pr = par.rect
+      if not failed then one("parent", { pr.x, pr.y, pr.x + pr.w, pr.y + pr.h }, par.base) end
     end
 
     return {
@@ -7258,9 +7989,52 @@ do
       forget = function(o)
         armed[o] = nil
       end,
+      -- The item about to be clicked opens a submenu (see above): the submenu's rectangle and the
+      -- menu's, pictured with callbacks; `done(true)` once both are in and the test follows them.
+      chained = function(o, press, menu, done)
+        local w = armed[o]
+        if not (w and w.seen and not w.chain) then return done(false, "it has not seen the menu the item is in") end
+        local rect, mw, mh = regionOf(o, press, "the submenu of '" .. tostring(press.label) .. "'")
+        if not rect then return done(false, mw) end
+        local pr = { math.floor(menu.x), math.floor(menu.y), math.ceil(menu.x + menu.w), math.ceil(menu.y + menu.h) }
+        local got, out, failed = {}, 2, false
+        -- Not ready to follow: the test's `done(false, why)`, once. Not the runtime's `fail`: a test's
+        -- answer to the runtime is a word of its own, not an error value.
+        local function cannot(why)
+          if failed then return end
+          failed = true
+          done(false, why)
+        end
+        local function one(which, region)
+          local what = which == "child" and "submenu's rectangle" or "menu"
+          local asked, err = pcall(host.screen.profile, { region = region, axes = "both", key = w.key .. " " .. which },
+            function(p, why)
+              if failed then return end
+              if armed[o] ~= w then return cannot("its press is over") end
+              if not p then return cannot(("the picture of the %s could not be taken: %s"):format(what, tostring(why))) end
+              got[which] = p
+              out -= 1
+              if out > 0 then return end
+              local child = armOf(rect, got.child, mw, mh)
+              child.sub, child.label = true, "the submenu of '" .. w.label .. "'"
+              child.untilMs = host.now() + MENU_LOOK_MS
+              local prows, prowStep = linesOf(got.parent.h)
+              armed[o] = { chain = true, from = w, label = w.label, key = w.key, child = child,
+                parent = { rect = { x = pr[1], y = pr[2], w = pr[3] - pr[1], h = pr[4] - pr[2] }, base = got.parent,
+                  rows = prows, rowStep = prowStep, minH = w.minH } }
+              log(o, "follows the submenu of '%s': looked for in %d,%d-%d,%d, its menu at %d,%d %dx%d", w.label,
+                rect[1], rect[2], rect[3], rect[4], pr[1], pr[2], pr[3] - pr[1], pr[4] - pr[2])
+              done(true)
+            end)
+          if not asked then cannot(("the picture of the %s cannot be asked: %s"):format(what, tostring(err))) end
+        end
+        one("child", rect)
+        if not failed then one("parent", pr) end
+      end,
       test = function(o, answer)
         local w = armed[o]
         if not w then return answer(false) end
+        if w.chain then return chainTest(o, w, answer) end
         if not w.seen and host.now() >= w.untilMs then
           log(o, "no popup of '%s' within %d ms — not comparing until the next press", w.label, MENU_LOOK_MS)
           armed[o] = nil
@@ -7276,10 +8050,17 @@ do
         end
         local asked, err = pcall(host.screen.profile, { region = w.region, axes = "both", key = w.key },
           function(p, why)
-            -- A reading for a press that is over: nothing of it counts.
-            if armed[o] ~= w then return answer(false) end
+            -- A reading for a press that is over: nothing of it counts. One asked before the arm
+            -- became a submenu's (`chained`) keeps the word, the menu it follows.
+            local now = armed[o]
+            if now ~= w then return answer(now ~= nil and now.from == w and w.seen and w.seen.rect or false) end
             if not (p and comparable(p, w.base)) then return unread(p and "a picture of another size" or why) end
-            answer(judge(o, w, p))
+            local v = judge(o, w, p)
+            if v == "gone" then
+              armed[o] = nil
+              v = false
+            end
+            answer(v)
           end)
         if not asked then unread(err) end
       end,
@@ -7295,7 +8076,7 @@ local MENU_TESTS_HELP = "name the menu tests instead: O.menuTests.nativePopup (a
   .. "function(o, answer) of the module's own — see docs/api/overlay.md, 'Menus'"
 
 -- `menus` as the runtime keeps it: one record per test, `{ name, cheap, test, before?, pressed?,
--- forget? }` plus its word and its outstanding question (see resetMenuTest), fresh per overlay.
+-- forget?, chained? }` plus its word and its outstanding question (see resetMenuTest), fresh per overlay.
 -- Raises for anything that is not a list of tests, naming the overlay — at bind time, where the
 -- mistake is, rather than as a menu that silently keeps the keys.
 local function menuTestsOf(self, list)
@@ -7313,7 +8094,7 @@ local function menuTestsOf(self, list)
     if type(t) == "function" then
       out[i] = { name = "test " .. i, cheap = false, test = t }
     elseif type(t) == "table" and type(t.test) == "function" then
-      for _, hook in ipairs({ "before", "pressed", "forget" }) do
+      for _, hook in ipairs({ "before", "pressed", "forget", "chained" }) do
         if t[hook] ~= nil and type(t[hook]) ~= "function" then
           error(("overlay '%s': menu test %d's `%s` must be a function(o), got %s")
             :format(who, i, hook, type(t[hook])), 0)
@@ -7326,6 +8107,7 @@ local function menuTestsOf(self, list)
         before = t.before,
         pressed = t.pressed,
         forget = t.forget,
+        chained = t.chained,
       }
     else
       error(("overlay '%s': menu test %d is a %s, not a function(o, answer) or a table with "
@@ -7345,9 +8127,10 @@ end
 -- A test's state for one stay in front: its word (`saw`, and the misses since it last saw),
 -- the question it has not answered yet (`asking`, a token; a later answer to an earlier
 -- question does not match it), how many ticks that has been outstanding, and the tick it was
--- last asked on.
+-- last asked on — and `seenId`, the `id` its last sighting answered (newWindow's: the window
+-- server's, as host.window.windowsOf lists it), which O:afterDialog never takes for a dialog.
 local function resetMenuTest(t)
-  t.saw, t.misses, t.asking, t.waited, t.lastAsked = false, 0, nil, 0, nil
+  t.saw, t.misses, t.asking, t.waited, t.lastAsked, t.seenId = false, 0, nil, 0, nil, nil
 end
 
 -- Is overlay `o` holding its place over its own menu's window (see "holding its place")? It
@@ -7500,6 +8283,7 @@ function Overlay:_menuAnswer(t, seen, value, late)
   local st = self._menu
   if seen then
     t.saw, t.misses = true, 0
+    t.seenId = type(value) == "table" and value.id or nil
     st.seenThisTick = true
     -- Counted, so that holding its place can ask whether a test sees a menu NOW rather than read
     -- the word, which stays "open" for a miss after the menu has gone (see _menuHold).
@@ -7512,7 +8296,7 @@ function Overlay:_menuAnswer(t, seen, value, late)
   -- One missed read is not a close: the test's next answer decides.
   t.misses += 1
   if t.misses < 2 then return end
-  t.saw, t.misses = false, 0
+  t.saw, t.misses, t.seenId = false, 0, nil
   if not st.open then return end
   for _, u in ipairs(st.tests) do
     if u.saw then return end
@@ -7772,8 +8556,9 @@ end
 -- that looks before the press (`before`: drawn's picture of where the popup will be) waits for its
 -- read here too: an overlay that is no longer where the press was made when they come — no longer
 -- active, in front again after leaving, or on another window — does not act, and this answers
--- false and "inactive" (logged); nor does a press whose point `x, y`, when given, is no longer its
--- own after the wait (refuseOutside says so), false and "refused". Anything else answers true.
+-- false and why, stillHereAt's reason as an error value (logged); nor does a press whose point
+-- `x, y`, when given, is no longer its own after the wait, false and refuseOutside's error value
+-- (it says so). Anything else answers true.
 --
 -- The pictures come FIRST, and the press counts only once they have passed: a press that does not
 -- act ends no pick, sets no test running, takes no newWindow list, arms no drawn test, asks for no
@@ -7793,23 +8578,24 @@ function Overlay:_menuOpening(c, x, y)
     local mark = markAt(self, self.focus)
     if calibrating then shots = self:_menuShots(c) end
     if looks then looked = menuHook(self, "before", press) end
-    local fine, why = stillHereAt(self, mark)
+    local fine, why, key = stillHereAt(self, mark)
     if not fine then
       if shots then shots.drop() end
       if calibrating then
         host.log.info(("[calibrate] '%s' '%s': not acting after the menu shot — %s")
-          :format(tostring(self.label), tostring(c and c.label or "control"), why))
+          :format(tostring(self.label), tostring(c and c.label or "control"), tostring(why)))
       else
         host.log.info(("[menu] '%s' '%s': not acting after the picture before the press — %s")
-          :format(tostring(self.label), tostring(c and c.label or "control"), why))
+          :format(tostring(self.label), tostring(c and c.label or "control"), tostring(why)))
       end
-      return false, "inactive"
+      return false, fail(key)
     end
     -- The picture was waited for: the point is asked again, as after any read, since something
     -- drawn over it meanwhile would take the click.
-    if (shots or looks) and x and refuseOutside(self, c, x, y) then
+    local refused = (shots or looks) and x and refuseOutside(self, c, x, y)
+    if refused then
       if shots then shots.drop() end
-      return false, "refused"
+      return false, refused
     end
   end
   -- A new press: an item the last one was waiting to choose is not this press's menu.
@@ -7864,10 +8650,17 @@ function Overlay:_menuLeave()
   st.open = false
   for _, t in ipairs(st.tests) do resetMenuTest(t) end
   st.escape, st.pressed, st.since, st.seenThisTick = nil, nil, nil, false
+  local press = st.press
   st.press, st.hold = nil, nil
   st.lookUntil = 0
   menuHook(self, "forget")
-  if self._pick then self:_pickEnd("left") end
+  if self._pick then
+    -- An item clicked is chosen now, and an onDone that asks O:afterDialog is still about the press:
+    -- the window it was made in is the overlay's own (afterDialogWindow).
+    self._leavingPress = press
+    self:_pickEnd("left")
+    self._leavingPress = nil
+  end
 end
 
 -- ── Choosing an item ─────────────────────────────────────────────────────────
@@ -7939,6 +8732,38 @@ end
 --   * the menu is still there after the last click on the item — said: it did not take it.
 -- A second press of the same control while its item is still waiting for its menu is not a new
 -- press: the opener is not clicked again (see ownKey), and the log says so.
+--
+-- SUBMENUS (O:chooseMenuItem's `submenu = { menuItem }`): the item is a menu's item that opens
+-- another popup — Avenger's Copy Sample to and its twelve slots — and the choice is made in that.
+--   * Placed as any item (step 2 and 3), it is not clicked at once: the test that placed it is told
+--     first, through its `chained(o, press, menu, done)` hook, with the item's point and the menu as
+--     `press.parent`, so that it can follow a popup that opens from the menu (newWindow takes the
+--     window list again, drawn pictures the submenu's rectangle and the menu); the item is clicked
+--     once `done(true)` comes, after the checks of a click made after a wait. While it is awaited
+--     the test's answers count for nothing; `done(false, why)`, and a hook that raises or yields,
+--     place nothing — the item is not clicked, "unplaced". A test with no hook goes on at once.
+--   * The item is clicked ONCE. It counts as taken when the test that placed it answers a NEW popup
+--     — a rectangle not inside the menu's own, give or take two pixels — and then the submenu's
+--     item is placed in that popup by `submenu.menuItem`, at the opener's factor, and chosen as
+--     any item is (step 4 and 5, `retries` its own). The menu itself still answered is waited
+--     through, and never clicked again: a toolkit that ignored the click opens a submenu on its
+--     item's hover as well (JUCE does), and a second click while the submenu is drawing could
+--     close and open it under a reading.
+--   * The bound starts again at the item's click: no submenu within MENU_LOOK_MS of it, or the
+--     menu closed first, is "no submenu" — said, logged, and told to onDone; a new popup seen that
+--     the submenu's item could not be chosen in (its menuItem answered `false` for every one, or
+--     the item fell outside) is "unfit submenu". The test still getting ready at the bound, before
+--     the item's click, is "unfollowed".
+--   * A toolkit puts a submenu where it fits, as it puts a menu: JUCE beside its item, its top at
+--     the item's for an item in the upper half of its parent area and its BOTTOM at the item's in
+--     the lower half (calculateWindowPos, read in its source), pushed inside at the edges, which
+--     opens a submenu upward from an item low in the plug-in. So a submenu's item is placed
+--     from the submenu's own corner, as a table `menuItem` is — not from the item that opened it.
+--   * The menu answered alone after the submenu's item was clicked — the submenu closed and its
+--     menu left open — is "untaken": a toolkit closes the whole of a menu and its submenus on a
+--     choice (JUCE's dismissMenu walks up to the first menu), so a menu left means the click chose
+--     nothing.
+-- Not for a hotspot's `menuItem`: the method only.
 local PICK_LOG = "[menu item] '%s': '%s' "
 
 -- The rectangle a menu test's answer gives, or nil.
@@ -7946,6 +8771,45 @@ local function menuRectOf(v)
   if type(v) == "table" and type(v.x) == "number" and type(v.y) == "number"
     and type(v.w) == "number" and type(v.h) == "number" and v.w > 0 and v.h > 0 then
     return v
+  end
+  return nil
+end
+
+-- The windows of the plug-in's process around an item's click, as fields of one table (the file's
+-- locals are counted). The process of the plug-in an item is chosen for, or nil: its control's, or
+-- the window in front's.
+local pickWin = {}
+function pickWin.pid(o)
+  local ok, c = pcall(o.origin, o)
+  local pid = ok and c and c.app and c.app.pid or nil
+  if pid then return pid end
+  local a = host.window.active()
+  return a and a.app and a.app.pid or nil
+end
+
+-- The ids of the titled windows of process `pid` listed now, or nil when they cannot be listed.
+function pickWin.listed(pid)
+  if not pid then return nil end
+  local ok, list = pcall(host.window.list, { pids = { pid } })
+  if not (ok and type(list) == "table") then return nil end
+  local ids = {}
+  for _, w in ipairs(list) do ids[w.id] = true end
+  return ids
+end
+
+-- A window of the plug-in's process over the point of item click `k` that was not listed at the
+-- click, as words, or nil: a dialog the item opened, which covers the point — the item taken
+-- (_pickFollow). One listing, asked only before a click would be made again.
+function pickWin.over(k)
+  if not (k.pid and k.listed) then return nil end
+  local ok, list = pcall(host.window.list, { pids = { k.pid } })
+  if not (ok and type(list) == "table") then return nil end
+  for _, w in ipairs(list) do
+    local b = w.bounds
+    if not k.listed[w.id] and b and k.x >= b.x and k.x < b.x + b.w and k.y >= b.y and k.y < b.y + b.h then
+      return ("a new window of the plug-in's process, '%s' (id %s), is over the item's point"):format(
+        tostring(w.title), tostring(w.id))
+    end
   end
   return nil
 end
@@ -7958,8 +8822,16 @@ local function sameMenu(m, was)
   return m.x == was.x and m.y == was.y and m.w == was.w and m.h == was.h
 end
 
+-- Whether answer `m` is menu `was` still, the one a submenu's item was clicked in (see Submenus):
+-- the same menu, or a rectangle inside it, each edge within two pixels — never a new popup.
+local function inMenu(m, was)
+  if sameMenu(m, was) then return true end
+  if m.id ~= nil and was.id ~= nil and m.id ~= was.id then return false end
+  return m.x >= was.x - 2 and m.y >= was.y - 2 and m.x + m.w <= was.x + was.w + 2 and m.y + m.h <= was.y + was.h + 2
+end
+
 -- Control `c`'s opener has just been clicked: its item is chosen when a test sees the menu.
--- `onDone(overlay, chosen, why)` is O:chooseMenuItem's, `retries` its count (default
+-- `onDone(overlay, chosen, err)` is O:chooseMenuItem's, `retries` its count (default
 -- MENU_ITEM_RETRIES). The factor the opener was placed with is kept for the item (step 2).
 function Overlay:_armPick(c, onDone, retries)
   local k = nil
@@ -7972,9 +8844,12 @@ function Overlay:_armPick(c, onDone, retries)
     k = k,
     retries = retries or MENU_ITEM_RETRIES,
     shoot = self._pressShot == true,
+    sub = c.submenu, -- { menuItem }: the item opens a submenu, and the choice is made in it (Submenus)
     noWhere = nil, -- the test that saw the menu without saying where it is
     outside = nil, -- where the item fell, outside the menu that was seen
     other = nil,   -- a window the `menuItem` function said is not its menu
+    chaining = nil, -- the test that placed a submenu's item is preparing to follow it (Submenus)
+    parent = nil,  -- once a submenu's item is clicked: { x, y, menu, by, tick, seen }
     clicked = nil, -- once the item is clicked: { x, y, menu, tick, clicks, by (the test record that placed it) }
     keyPending = nil, -- one of the overlay's own keys is running (see ownKey)
   }
@@ -7993,154 +8868,189 @@ function Overlay:_pickRepeat(c)
   return true
 end
 
--- Calls the pick's `onDone`, guarded: a module's hook must not take the menu tick with it.
-function Overlay:_pickDone(p, chosen, why)
+-- Calls the pick's `onDone`, guarded: a module's hook must not take the menu tick with it. `err` is
+-- the error value of a pick that chose nothing, nil for one that chose.
+function Overlay:_pickDone(p, chosen, err)
   if not p.onDone then return end
-  local ok, err = pcall(p.onDone, self, chosen, why)
+  local ok, raised = pcall(p.onDone, self, chosen, err)
   if not ok then
     host.log.info((PICK_LOG .. "onDone failed: %s"):format(tostring(self.label),
-      tostring(p.c.label), tostring(err)))
+      tostring(p.c.label), tostring(raised)))
   end
 end
 
--- The pick is over. `why` is one of:
+-- The pick is over. `word` is one of:
 --   press / key / left / moved — the user or the world moved on first: logged only;
 --   due / closed — no answer placed the item in time, or the menu closed: said, in the words of
---                  what was seen;
---   unplaced / covered — the item could not be placed, or something is drawn over it: said;
---   refused — refuseOutside has said it already: logged only;
---   untaken — the menu was still there after the last click on the item: said.
+--                  what was seen; after a submenu's item was clicked and before its submenu was
+--                  chosen in, its submenu did not open or could not be chosen in (Submenus); at
+--                  the bound while the test that placed a submenu's item gets ready to follow it,
+--                  that it could not be followed;
+--   unplaced / covered — the item could not be placed (`detail` says why), or something is drawn
+--                  over it (`detail` is the error value of _pickCovered): said;
+--   refused — refuseOutside has said it already, and `detail` is its error value: logged only;
+--   untaken — the menu was still there after the last click on the item, or a submenu's menu
+--             alone after a click in the submenu (`detail` says so): said.
 -- Once the item has been clicked, every other ending — the menu closed, another window in its
 -- place ("taken"), the overlay left the front or moved on — is the item CHOSEN: onDone(true).
-function Overlay:_pickEnd(why, detail)
+-- A pick that chose nothing hands onDone its error value (errors.luau), whose message is what the
+-- log line says after "not chosen — ".
+function Overlay:_pickEnd(word, detail)
   local p = self._pick
   if not p then return end
   self._pick = nil
   local label = tostring(p.c.label or "That control")
   local k = p.clicked
-  if k and why ~= "untaken" and why ~= "covered" and why ~= "refused" then
+  -- A click still pending at the bound — the popup drawn as at the click all that time, and nothing
+  -- of the plug-in's come over it (_pickFollow) — was not taken.
+  if word == "due" and k and k.pending then word = "untaken" end
+  local function notChosen(err, said, logged)
+    host.log.info((PICK_LOG .. "%s"):format(tostring(self.label), tostring(p.c.label), logged or ("not chosen — " .. err)))
+    if said then host.speech.output(said, { interrupt = true }) end
+    self:_pickDone(p, false, err)
+  end
+  -- A submenu's item clicked, and nothing chosen in its submenu by the bound or the menu's close: a
+  -- new popup seen that the submenu's item could not be chosen in — its menuItem took none of them,
+  -- or the item fell outside — is `unfit_submenu`; no new popup at all is `no_submenu`.
+  if p.parent and not k and (word == "due" or word == "closed") then
+    if p.other then
+      return notChosen(fail("unfit_submenu", nil, p.other),
+        label .. ": no submenu it can be chosen in was seen, nothing was chosen in it")
+    elseif p.outside then
+      return notChosen(fail("unfit_submenu_outside", nil, p.outside),
+        label .. " is not where it should be in its submenu, nothing was chosen in it")
+    end
+    return notChosen(word == "due" and fail("no_submenu", nil, MENU_LOOK_MS) or fail("no_submenu_closed"),
+      label .. ": its submenu did not open, nothing was chosen in it")
+  end
+  -- The item placed, and its test still getting ready to follow its submenu (`chained`): nothing
+  -- was clicked in the menu that was seen. At the bound it could not be followed (`not_ready`); a
+  -- menu that closed meanwhile closed before anything was chosen, as any menu that closes first.
+  if p.chaining and word == "due" then
+    return notChosen(fail("unfollowed"), label .. ": its submenu cannot be followed now, nothing was chosen")
+  end
+  if p.chaining and word == "closed" then
+    return notChosen(fail("unfollowed_closed"), label .. ": the menu closed before anything was chosen")
+  end
+  if k and word ~= "untaken" and word ~= "covered" and word ~= "refused" then
     local how
-    if why == "closed" then
+    if word == "closed" then
       how = "the menu has closed"
-    elseif why == "taken" then
+    elseif word == "taken" then
       how = tostring(detail)
-    elseif why == "due" then
+    elseif word == "due" then
       how = "the menu was not seen again after it"
     else
       how = ({ left = "the overlay left the front after it", moved = "the overlay is on another "
         .. "window after it", key = "the overlay's own keys are back, no menu open",
-        press = "another press came after it" })[why] or tostring(why)
+        press = "another press came after it" })[word] or tostring(word)
     end
     host.log.info((PICK_LOG .. "chosen — clicked %d time(s) at (%d,%d); %s"):format(
       tostring(self.label), tostring(p.c.label), k.clicks, k.x, k.y, how))
     self:_pickDone(p, true, nil)
     return
   end
-  local said, logged
-  if why == "press" then
-    logged = "not chosen — another press came first"
-  elseif why == "key" then
-    logged = "not chosen — one of the overlay's own keys came first, with no menu open"
-  elseif why == "left" then
-    logged = "not chosen — the overlay left the front first"
-  elseif why == "moved" then
-    logged = "not chosen — the overlay is on another window now"
-  elseif why == "due" or why == "closed" then
+  if word == "press" then
+    return notChosen(fail("moved_press"))
+  elseif word == "key" then
+    return notChosen(fail("moved_key"))
+  elseif word == "left" then
+    return notChosen(fail("moved_left"))
+  elseif word == "moved" then
+    return notChosen(fail("other_window"))
+  elseif word == "due" or word == "closed" then
+    -- `no_menu` at the bound, `closed` at the menu's close, each in the words of what was seen.
+    local due = word == "due"
     if p.outside then
-      said = label .. " is not where it should be"
-      logged = "not chosen — the item, at " .. p.outside .. ", is outside the menu that was seen"
+      return notChosen(fail(due and "pick_outside" or "pick_outside_closed", nil, p.outside),
+        label .. " is not where it should be")
     elseif p.other then
-      said = label .. ": no menu it can be chosen in was seen, nothing was chosen"
-      logged = "not chosen — its menuItem function took no window seen for its menu (the last at "
-        .. p.other .. ")"
+      return notChosen(fail(due and "pick_other" or "pick_other_closed", nil, p.other),
+        label .. ": no menu it can be chosen in was seen, nothing was chosen")
     elseif p.noWhere then
-      said = label .. ": the menu does not say where it is, nothing was chosen"
-      logged = "not chosen — test '" .. p.noWhere .. "' sees a menu but does not say where it is, "
-        .. "and no test that does saw it"
-    elseif why == "closed" then
-      said = label .. ": the menu closed before anything was chosen"
-      logged = "not chosen — the menu closed before a test placed the item"
-    else
-      said = label .. ": no menu was seen, nothing was chosen"
-      logged = ("not chosen — no menu test saw a menu within %d ms of the press"):format(MENU_LOOK_MS)
+      return notChosen(fail(due and "pick_nowhere" or "pick_nowhere_closed", nil, p.noWhere),
+        label .. ": the menu does not say where it is, nothing was chosen")
+    elseif not due then
+      return notChosen(fail("pick_closed"), label .. ": the menu closed before anything was chosen")
     end
-  elseif why == "unplaced" then
-    said = label .. " is not available now"
-    logged = "not chosen — the item cannot be placed now: " .. tostring(detail)
-  elseif why == "covered" then
-    said = "something else is covering " .. label
-    logged = "not chosen — " .. tostring(detail)
-  elseif why == "untaken" then
-    said = label .. ": the menu did not take the choice"
-    logged = ("not chosen — the menu was still there after %d click(s) on the item at (%d,%d)")
-      :format(k and k.clicks or 0, k and k.x or 0, k and k.y or 0)
-  else
-    logged = "not chosen — " .. tostring(detail or why)
+    return notChosen(fail("pick_no_menu", nil, MENU_LOOK_MS), label .. ": no menu was seen, nothing was chosen")
+  elseif word == "unplaced" then
+    return notChosen(fail("item_unplaced", nil, tostring(detail)), label .. " is not available now")
+  elseif word == "covered" then
+    return notChosen(detail, "something else is covering " .. label .. ", or its window is gone")
+  elseif word == "untaken" then
+    local clicks, x, y = k and k.clicks or 0, k and k.x or 0, k and k.y or 0
+    return notChosen(detail and fail("untaken_submenu", nil, clicks, x, y) or fail("untaken", nil, clicks, x, y),
+      label .. ": the menu did not take the choice")
   end
-  host.log.info((PICK_LOG .. "%s"):format(tostring(self.label), tostring(p.c.label), logged))
-  if said then host.speech.output(said, { interrupt = true }) end
-  self:_pickDone(p, false, why)
+  -- "refused": refuseOutside's own check refused the point, said it and logged where; `detail` is
+  -- its error value, `outside` or `covered`.
+  return notChosen(detail, nil, "not chosen — refused, and said")
+end
+
+-- An item of the press's menu was clicked: a window that comes to the front after it, and is held, is
+-- that item's — a dialog — and not the menu (_menuHold, _menuRefocus, _dialogLook). The window in
+-- front at the click is noted (`itemClickedIn`): where the menu is a window of its own, the item is
+-- clicked in it, maybe in the very round that sees it come and begins the hold over it — that
+-- window is the menu still, never the item's dialog.
+function Overlay:_menuItemClicked()
+  local st = self._menu
+  if st and st.press then
+    st.press.itemClicked = true
+    local a = host.window.active()
+    st.press.itemClickedIn = a and a.id
+    -- And the windows a menu test answers as the menu at the click (newWindow's, in the window
+    -- server's numbering): the menu still, whether in front or not, never the item's dialog that
+    -- O:afterDialog may see only in that list (_dialogListedSince). A window a test answers after
+    -- the click is the item's, as the hold takes one (`dialog`, _menuHold).
+    local ids = {}
+    for _, t in ipairs(st.tests) do
+      if t.saw and t.seenId ~= nil then ids[t.seenId] = true end
+    end
+    st.press.menuIds = ids
+  end
 end
 
 -- What is drawn at (x, y) over menu `m`, for control `c`: nil and how it was asked when it is the
--- menu (or nothing can say), the reason when another window is, or "refused" when the overlay's
--- own check refused the point and said so (step 3).
+-- menu (or nothing can say); "covered" and the error value when another window is; or "refused"
+-- and refuseOutside's error value when the overlay's own check refused the point and said so
+-- (step 3).
 function Overlay:_pickCovered(c, m, x, y)
   if m.window ~= nil then
     local ok, mine = pcall(host.window.ownsPoint, m.window, x, y)
-    if ok and mine == false then
-      return ("(%d,%d) is inside the menu's window id %s, but another window is drawn there")
-        :format(x, y, tostring(m.window))
-    end
+    if ok and mine == false then return "covered", fail("item_covered", nil, x, y, tostring(m.window)) end
     return nil, "its window id " .. tostring(m.window) .. " is asked what is drawn there"
   end
   if m.kind == "window" and m.id ~= nil then
     local ok, mine = pcall(host.window.ownsPoint, m.id, x, y, { listed = true })
-    if ok and mine == false then
-      return ("(%d,%d) is inside the menu's window %s of the window list, but another window is "
-        .. "drawn there"):format(x, y, tostring(m.id))
-    end
+    if ok and mine == false then return "covered", fail("item_covered_listed", nil, x, y, tostring(m.id)) end
     return nil, "its window " .. tostring(m.id) .. " of the window list is asked what is drawn there"
   end
   -- Drawn inside the plug-in: the check any click of this overlay gets.
-  if refuseOutside(self, c, x, y) then return "refused" end
+  local refused = refuseOutside(self, c, x, y)
+  if refused then return "refused", refused end
   return nil, "drawn inside the plug-in, checked like any click of the overlay"
 end
 
--- Test `t` sees a menu and answered `value`: the item is chosen in it, if the answer says where
--- it is and the item lies inside; once the item is clicked, the answer says whether the menu took
--- it (step 5) — the answer of the test that placed the item, and only that one: two tests can see
--- the same popup (newWindow its window, drawn the area it covers) and answer rectangles a little
--- apart, which would read as another window in its place, the choice taken a tick early and the
--- clicks again for a click the popup ignored lost.
-function Overlay:_pickSeen(t, value, late)
+-- Item `item` of control `c` (its `menuItem`, or a submenu's) placed in menu `m`, which test `t`
+-- answered: x, y, the offset it came to and how what is drawn there was asked — or nil when it is
+-- not to be clicked on this answer: the pick has ended (moved, unplaced, covered, refused), or the
+-- answer is not its menu, or the item fell outside it, which a later answer may change (step 2, 3).
+function Overlay:_pickPlace(t, m, item)
   local p = self._pick
   local c = p.c
-  local m = menuRectOf(value)
-  if p.clicked then
-    -- The test itself, not its name: two tests on a list may share one (two `drawn` without a name).
-    if p.clicked.by ~= t then return end
-    return self:_pickFollow(t, m, late)
+  if not self.active or self:hwnd() ~= p.pinned then
+    self:_pickEnd("moved")
+    return nil
   end
-  -- The menu item shot is being taken, and the item is clicked once it is in (_pickShot).
-  if p.shooting then return end
-  if not m then
-    -- nativePopup and the accessibility tests say only "a menu is open": nowhere to place an
-    -- item. Another test on the list may say where; this one's word is noted once.
-    if p.noWhere == nil then
-      p.noWhere = t.name
-      host.log.info((PICK_LOG .. "— test '%s' sees a menu but does not say where it is; waiting for "
-        .. "one that does"):format(tostring(self.label), tostring(c.label), t.name))
-    end
-    return
-  end
-  if not self.active or self:hwnd() ~= p.pinned then return self:_pickEnd("moved") end
   local where = ("%d,%d %dx%d"):format(m.x, m.y, m.w, m.h)
-  local item = c.menuItem
   local x, y
   if type(item) == "function" then
     local ok, v, vwhy = pcall(item, self, m, p.k)
-    if not ok then return self:_pickEnd("unplaced", "its menuItem function raised: " .. tostring(v)) end
+    if not ok then
+      self:_pickEnd("unplaced", "its menuItem function raised: " .. tostring(v))
+      return nil
+    end
     if v == false then
       -- Not this window: something else that appeared (a tooltip). The next answer is looked at.
       if p.other ~= where then
@@ -8149,10 +9059,11 @@ function Overlay:_pickSeen(t, value, late)
           .. "says is not its menu%s; waiting for the next answer"):format(tostring(self.label),
           tostring(c.label), t.name, where, vwhy ~= nil and (" (" .. tostring(vwhy) .. ")") or ""))
       end
-      return
+      return nil
     end
     if type(v) ~= "table" or type(v[1]) ~= "number" or type(v[2]) ~= "number" then
-      return self:_pickEnd("unplaced", "its menuItem answered " .. tostring(v) .. ", not {dx, dy}")
+      self:_pickEnd("unplaced", "its menuItem answered " .. tostring(v) .. ", not {dx, dy}")
+      return nil
     end
     -- Screen pixels from the menu's corner: not scaled again. Rounded once in a scaled overlay,
     -- the plain sum in one without, as every point there is.
@@ -8164,7 +9075,10 @@ function Overlay:_pickSeen(t, value, late)
     end
   elseif scaledFor(self, c) then
     -- An authored distance, at the factor the opener was placed with.
-    if not p.k then return self:_pickEnd("unplaced", "no factor was known at the press") end
+    if not p.k then
+      self:_pickEnd("unplaced", "no factor was known at the press")
+      return nil
+    end
     x, y = math.floor(m.x + p.k * item[1] + 0.5), math.floor(m.y + p.k * item[2] + 0.5)
   else
     x, y = m.x + item[1], m.y + item[2]
@@ -8179,35 +9093,87 @@ function Overlay:_pickSeen(t, value, late)
         .. "outside it; not clicking"):format(tostring(self.label), tostring(c.label), t.name, where,
         tostring(item[1]), tostring(item[2]), at))
     end
-    return
+    return nil
   end
   local covered, checked = self:_pickCovered(c, m, x, y)
-  if covered == "refused" then return self:_pickEnd("refused", "refused, and said") end
-  if covered then return self:_pickEnd("covered", covered) end
+  if covered then
+    self:_pickEnd(covered, checked)
+    return nil
+  end
+  return x, y, item, checked
+end
+
+-- Test `t` sees a menu and answered `value`: the item is chosen in it, if the answer says where
+-- it is and the item lies inside; once the item is clicked, the answer says whether the menu took
+-- it (step 5) — the answer of the test that placed the item, and only that one: two tests can see
+-- the same popup (newWindow its window, drawn the area it covers) and answer rectangles a little
+-- apart, which would read as another window in its place, the choice taken a tick early and the
+-- clicks again for a click the popup ignored lost. A submenu's item clicked, the answers go to
+-- _pickSub until a new popup is seen (Submenus).
+function Overlay:_pickSeen(t, value, late)
+  local p = self._pick
+  local c = p.c
+  local m = menuRectOf(value)
+  if p.clicked then
+    -- The test itself, not its name: two tests on a list may share one (two `drawn` without a name).
+    if p.clicked.by ~= t then return end
+    return self:_pickFollow(t, m, late)
+  end
+  -- The menu item shot is being taken, or the test is preparing to follow a submenu, and the item
+  -- is clicked once that is in (_pickShot, _pickChain).
+  if p.shooting or p.chaining then return end
+  if p.parent then return self:_pickSub(t, m, late) end
+  if not m then
+    -- nativePopup and the accessibility tests say only "a menu is open": nowhere to place an
+    -- item. Another test on the list may say where; this one's word is noted once.
+    if p.noWhere == nil then
+      p.noWhere = t.name
+      host.log.info((PICK_LOG .. "— test '%s' sees a menu but does not say where it is; waiting for "
+        .. "one that does"):format(tostring(self.label), tostring(c.label), t.name))
+    end
+    return
+  end
+  local x, y, item, checked = self:_pickPlace(t, m, c.menuItem)
+  if not x then return end
+  local where = ("%d,%d %dx%d"):format(m.x, m.y, m.w, m.h)
   -- `between`: clicked between two ticks, in the item shot's answer or a test's callback (`late`:
   -- drawn's reading) — the next tick is then the click's own, as a pass's tick is for a click made
   -- in it, so the menu has a whole tick to take it before a test's answer can count against it
   -- (_pickFollow): a reading asked right after the click is of the popup the plug-in has not
   -- closed yet, and clicking again there would click the plug-in under it once it has.
   local function choose(how, between)
+    if p.sub then return self:_pickChain(t, m, x, y, item, how, between) end
     host.log.info((PICK_LOG .. "— test '%s' sees the menu at %s%s (%s); choosing item (%s,%s) at "
       .. "(%d,%d)"):format(tostring(self.label), tostring(c.label), t.name, where,
       m.kind == "window" and (" (window id " .. tostring(m.id) .. ")") or "", how,
       tostring(item[1]), tostring(item[2]), x, y))
+    -- The plug-in's windows before the click, so that a dialog the item opens, however soon, is a
+    -- window that came after it (pickWin.over). Not for a click that is not followed.
+    local pid = p.retries > 0 and pickWin.pid(self) or nil
+    local listed = pickWin.listed(pid)
     host.input.click(x, y)
+    self:_menuItemClicked()
     if p.retries <= 0 then
       -- Not followed (`retries = 0`): chosen at its click.
       self._pick = nil
       self:_pickDone(p, true, nil)
       return
     end
-    p.clicked = { x = x, y = y, menu = m, tick = menuTick + (between and 1 or 0), clicks = 1, by = t }
+    p.clicked = { x = x, y = y, menu = m, tick = menuTick + (between and 1 or 0), clicks = 1, by = t,
+      pid = pid, listed = listed }
   end
   if not p.shoot then return choose(checked, late) end
-  -- In a calibrating run, the menu with a crosshair on the item, before the click takes it away:
-  -- its picture is asked off the event loop, and the item is clicked once it is in — if the pick
-  -- still waits for it, the overlay is still on its window and nothing covers the item, the checks
-  -- a click made again after a tick gets (_pickFollow).
+  self:_pickShoot(t, m, x, y, choose)
+end
+
+-- In a calibrating run, the menu with a crosshair on the item, before the click takes it away: its
+-- picture is asked off the event loop, and `choose(how, true)` runs once it is in — if the pick
+-- still waits for it, the overlay is still on its window and nothing covers the item, the checks a
+-- click made again after a tick gets (_pickFollow). `suffix`: the picture's name, "-menu-item" or a
+-- submenu's "-submenu-item".
+function Overlay:_pickShoot(t, m, x, y, choose, suffix)
+  local p = self._pick
+  local c = p.c
   p.shooting = true
   self:_pickShot(c, m, x, y, function(write)
     -- Written on a later pass, the click made or not: a PNG keeps the module waiting for hundreds
@@ -8218,34 +9184,168 @@ function Overlay:_pickSeen(t, value, late)
     p.shooting = nil
     if not self.active or self:hwnd() ~= p.pinned then return self:_pickEnd("moved") end
     local again, how = self:_pickCovered(c, m, x, y)
-    if again == "refused" then return self:_pickEnd("refused", "refused, and said") end
-    if again then return self:_pickEnd("covered", again) end
+    if again then return self:_pickEnd(again, how) end
     choose(how, true)
-  end)
+  end, suffix)
+end
+
+-- The item at (x, y) of menu `m`, which test `t` placed, opens a submenu (Submenus): the test is
+-- told first through its `chained` hook, and the item clicked once its `done(true)` has come.
+-- `how` is how what is drawn at the item was asked, `between` whether this runs between two ticks.
+function Overlay:_pickChain(t, m, x, y, item, how, between)
+  local p = self._pick
+  local c = p.c
+  p.chaining = true
+  local where = ("%d,%d %dx%d"):format(m.x, m.y, m.w, m.h)
+  local press = { label = c.label, x = x, y = y, button = "left", parent = { x = m.x, y = m.y, w = m.w, h = m.h } }
+  host.log.info((PICK_LOG .. "— test '%s' sees the menu at %s%s; item (%s,%s) at (%d,%d) opens a submenu — %s")
+    :format(tostring(self.label), tostring(c.label), t.name, where,
+      m.kind == "window" and (" (window id " .. tostring(m.id) .. ")") or "", tostring(item[1]), tostring(item[2]), x, y,
+      t.chained and "the test is told first" or "the test has no `chained`: its next answer that is not this menu is the submenu"))
+  local inHook, early, said = true, nil, false
+  local function done(ok, why)
+    if said then
+      host.log.info((PICK_LOG .. "— test '%s' answered `chained` twice; the second answer is ignored")
+        :format(tostring(self.label), tostring(c.label), t.name))
+      return
+    end
+    said = true
+    -- Inside the hook: taken up once it has returned, outside its coroutine.
+    if inHook then
+      early = { ok = ok, why = why }
+      return
+    end
+    -- From a callback: the menu tick's work, a little later (asMenuTick), as a test's answer is.
+    asMenuTick(self._pickChained, self, p, t, m, x, y, item, how, between, ok, why, true)
+  end
+  if t.chained then
+    -- Guarded, and in a coroutine of its own: a hook that raises or waits fails alone.
+    local ran, err = pcall(ownPass, t.chained, self, press, m, done)
+    if not ran and not said then
+      said = true
+      early = { ok = false, why = tostring(err) }
+    end
+  else
+    said = true
+    early = { ok = true }
+  end
+  inHook = false
+  if early then return self:_pickChained(p, t, m, x, y, item, how, between, early.ok, early.why, false) end
+end
+
+-- `chained`'s answer for pick `p`: the item clicked, once, or the pick over (Submenus). `late`: the
+-- answer came from a callback, after a wait — the overlay and what is drawn at the item asked again.
+function Overlay:_pickChained(p, t, m, x, y, item, how, between, ok, why, late)
+  -- The pick ended meanwhile (the user moved on, another press): nothing more.
+  if self._pick ~= p then
+    host.log.info((PICK_LOG .. "— test '%s' is ready to follow the submenu, and the choice is over; "
+      .. "nothing clicked"):format(tostring(self.label), tostring(p.c.label), t.name))
+    return
+  end
+  p.chaining = nil
+  if ok ~= true then
+    return self:_pickEnd("unplaced", ("test '%s' cannot follow its submenu: %s"):format(t.name, tostring(why)))
+  end
+  if late then
+    if not self.active or self:hwnd() ~= p.pinned then return self:_pickEnd("moved") end
+    local again, how2 = self:_pickCovered(p.c, m, x, y)
+    if again then return self:_pickEnd(again, how2) end
+    how = how2
+  end
+  host.log.info((PICK_LOG .. "— clicking item (%s,%s) at (%d,%d) once (%s); its submenu is chosen in "
+    .. "once test '%s' sees a new popup, for up to %d ms"):format(tostring(self.label), tostring(p.c.label),
+    tostring(item[1]), tostring(item[2]), x, y, how, t.name, MENU_LOOK_MS))
+  host.input.click(x, y)
+  self:_menuItemClicked()
+  -- Stage 2: the item clicked, its submenu awaited. Its own placing starts afresh.
+  p.parent = { x = x, y = y, menu = m, by = t, tick = menuTick + ((between or late) and 1 or 0) }
+  p.untilMs = host.now() + MENU_LOOK_MS
+  p.outside, p.other, p.noWhere = nil, nil, nil
+end
+
+-- An answer while a submenu's item waits for its submenu (Submenus): only the answers of the test
+-- that placed the item; its menu still there is waited through, and anything else is the submenu,
+-- its item placed and clicked in it.
+function Overlay:_pickSub(t, m, late)
+  local p = self._pick
+  local par = p.parent
+  if par.by ~= t or not m then return end
+  if inMenu(m, par.menu) then return end
+  local c = p.c
+  local where = ("%d,%d %dx%d"):format(m.x, m.y, m.w, m.h)
+  if par.seen ~= where then
+    par.seen = where
+    host.log.info((PICK_LOG .. "— test '%s' sees a new popup at %s%s after the item's click: the item is "
+      .. "taken, and its submenu is chosen in"):format(tostring(self.label), tostring(c.label), t.name, where,
+      m.kind == "window" and (" (window id " .. tostring(m.id) .. ")") or ""))
+  end
+  local x, y, item, checked = self:_pickPlace(t, m, p.sub.menuItem)
+  if not x then return end
+  local function choose(how, between)
+    host.log.info((PICK_LOG .. "— choosing the submenu's item (%s,%s) at (%d,%d) (%s)"):format(tostring(self.label),
+      tostring(c.label), tostring(item[1]), tostring(item[2]), x, y, how))
+    host.input.click(x, y)
+    self:_menuItemClicked()
+    if p.retries <= 0 then
+      self._pick = nil
+      self:_pickDone(p, true, nil)
+      return
+    end
+    p.clicked = { x = x, y = y, menu = m, tick = menuTick + (between and 1 or 0), clicks = 1, by = t }
+  end
+  if not p.shoot then return choose(checked, late) end
+  self:_pickShoot(t, m, x, y, choose, "-submenu-item")
 end
 
 -- An answer after the item's click, `m` its rectangle or nil (step 5). The same menu, on a
 -- question asked on a tick after the last click, is a click the menu did not take: clicked again,
 -- after the same checks, while the pick has retries left, and "untaken" after that. Another window
--- in its place is the item taken. An answer that does not say where says nothing either way.
+-- in its place is the item taken. An answer that does not say where says nothing either way. After
+-- a submenu's item, its menu answered alone on such a tick is the click untaken (Submenus).
 -- `late`: the answer came from a callback, so a click made again on it is between two ticks.
 function Overlay:_pickFollow(t, m, late)
   local p = self._pick
   local k = p.clicked
   if not m then return end
+  -- Asked on the click's own tick or before it: the menu cannot have had the click yet.
+  local after = (t.lastAsked or -1) > k.tick
+  if p.parent and inMenu(m, p.parent.menu) then
+    if not after then return end
+    return self:_pickEnd("untaken", "the submenu has closed and its parent menu is still there")
+  end
   if not sameMenu(m, k.menu) then
     return self:_pickEnd("taken", ("test '%s' sees another window in its place, at %d,%d %dx%d")
       :format(t.name, m.x, m.y, m.w, m.h))
   end
-  -- Asked on the click's own tick or before it: the menu cannot have had the click yet.
-  if (t.lastAsked or -1) <= k.tick then return end
+  if not after then return end
+  -- A popup drawn exactly as at the click — or a reading of it that could not be taken — is the click
+  -- still pending: the plug-in has stopped drawing while it acts on it (VPS Avenger opening Logic's
+  -- file panel, the second Mac test of 2026-10-24, where the item was clicked four times). Waited for,
+  -- up to the bound the tick holds a pick to (MENU_LOOK_MS), and not taken if it is still so then;
+  -- only a popup drawn again and still open is a click the menu did not take, clicked again. A test
+  -- whose answer carries no `print` (newWindow) is followed by its rectangle, as before.
+  if k.menu.print ~= nil and (m.print == nil or m.print == k.menu.print) then
+    if not k.pending then
+      k.pending = true
+      host.log.info((PICK_LOG .. "— test '%s' sees the menu drawn as at the item's click: the click is "
+        .. "waited for, not made again"):format(tostring(self.label), tostring(p.c.label), t.name))
+    end
+    return
+  end
+  -- And a window of the plug-in's process that came over the item's point since the click: the item
+  -- was taken, whatever is still drawn under it.
+  local over = pickWin.over(k)
+  if over then return self:_pickEnd("taken", over) end
   if k.clicks > p.retries then return self:_pickEnd("untaken") end
   if not self.active or self:hwnd() ~= p.pinned then return self:_pickEnd("moved") end
-  local covered = self:_pickCovered(p.c, m, k.x, k.y)
-  if covered == "refused" then return self:_pickEnd("refused", "refused, and said") end
-  if covered then return self:_pickEnd("covered", covered) end
+  local covered, err = self:_pickCovered(p.c, m, k.x, k.y)
+  if covered then return self:_pickEnd(covered, err) end
   k.clicks += 1
   k.tick = menuTick + (late and 1 or 0)
+  -- This click's picture is the one a frozen popup keeps from here on, and nothing of it is pending
+  -- yet: compared with the first click's, a popup that froze after a click made again would read as
+  -- drawn again, and be clicked once more for every reading.
+  k.menu, k.pending = m, nil
   host.log.info((PICK_LOG .. "— test '%s' still sees the menu at %d,%d %dx%d a tick after the "
     .. "item's click, which it did not take: clicking (%d,%d) again, %d of %d"):format(
     tostring(self.label), tostring(p.c.label), t.name, m.x, m.y, m.w, m.h, k.x, k.y, k.clicks,
@@ -8256,10 +9356,13 @@ end
 -- Opens a menu and chooses an item in it, for a module's own code — a stepper whose step is a
 -- choice from the plug-in's list (Avenger's zoom). `spec` is what a hotspot with `menuItem` takes:
 -- `label`, `at` (a table or a function of the overlay), `fromRight`, `rawOrigin`, `button`,
--- `menuItem`, `retries`, and `onDone(overlay, chosen, why)`. Returns whether the opener was
--- clicked. A spec that cannot work — no `at`, a `menuItem` that is neither {dx, dy} nor a
--- function, a `button` the click does not know, a `retries` that is not a whole number from 0 —
--- raises here, at the call, rather than after the menu has opened.
+-- `menuItem`, `retries`, and `onDone(overlay, chosen, err)`; and `submenu = { menuItem }`, an
+-- item that opens a submenu, chosen in it (Submenus), which a hotspot does not take. Returns true
+-- when the opener was clicked, or false and the error value onDone is handed too. A spec that
+-- cannot work — no `at`, a `menuItem` that is neither {dx, dy} nor a function, a `submenu` whose
+-- `menuItem` is neither, a `button` the click does not know, a `retries` that is not a whole
+-- number from 0 — raises here, at the call, rather than after the menu has opened; and so does an
+-- overlay with no menu tests, which can never see the menu: its declaration decides, not the moment.
 function Overlay:chooseMenuItem(spec)
   local who = tostring(self.label)
   if type(spec) ~= "table" or (type(spec.at) ~= "table" and type(spec.at) ~= "function")
@@ -8273,6 +9376,16 @@ function Overlay:chooseMenuItem(spec)
     error(("overlay '%s': chooseMenuItem's `menuItem` must be {dx, dy} or a function(overlay, menu, "
       .. "factor), got %s"):format(who, type(mi)), 2)
   end
+  local sub = spec.submenu
+  if sub ~= nil then
+    local smi = type(sub) == "table" and sub.menuItem or nil
+    if type(smi) ~= "function" and not (type(smi) == "table" and type(smi[1]) == "number"
+      and type(smi[2]) == "number") then
+      error(("overlay '%s': chooseMenuItem's `submenu` must be { menuItem = {dx, dy} or a function(overlay, "
+        .. "menu, factor) }, got %s"):format(who, type(sub) == "table" and ("a menuItem that is a " .. type(smi))
+        or type(sub)), 2)
+    end
+  end
   local b = spec.button
   if b ~= nil and b ~= "left" and b ~= "right" and b ~= "middle" then
     error(("overlay '%s': chooseMenuItem's `button` must be \"left\", \"right\" or \"middle\", got %s")
@@ -8283,20 +9396,19 @@ function Overlay:chooseMenuItem(spec)
     error(("overlay '%s': chooseMenuItem's `retries` must be a whole number from 0, got %s")
       :format(who, tostring(r)), 2)
   end
+  if not self._menu then
+    error(("overlay '%s': chooseMenuItem needs menu tests to see the menu with — `menus` on its binding")
+      :format(who), 2)
+  end
   local label = spec.label or "Menu item"
-  local function fail(why)
-    if spec.onDone then pcall(spec.onDone, self, false, why) end
-    return false
+  -- Not opened: onDone hears it as a later end would, and the call answers it.
+  local function notOpened(err)
+    if spec.onDone then pcall(spec.onDone, self, false, err) end
+    return false, err
   end
   if not self.active then
     host.log.info((PICK_LOG .. "not opened — the overlay is not in front"):format(who, label))
-    return fail("inactive")
-  end
-  if not self._menu then
-    host.log.info((PICK_LOG .. "not opened — the overlay lists no menu tests to see the menu with")
-      :format(who, label))
-    host.speech.output(label .. " is not available now", { interrupt = true })
-    return fail("no tests")
+    return notOpened(fail("pick_not_in_front"))
   end
   -- One control per label, kept: the menu shots count a control's openings by the control, and
   -- a fresh table per call would be photographed at every one.
@@ -8306,19 +9418,21 @@ function Overlay:chooseMenuItem(spec)
     c = { kind = "pick", label = label }
     self._pickControls[label] = c
   end
-  if self:_pickRepeat(c) then return fail("busy") end
-  c.at, c.fromRight, c.rawOrigin, c.button, c.menuItem =
-    spec.at, spec.fromRight, spec.rawOrigin, spec.button, spec.menuItem
+  if self:_pickRepeat(c) then return notOpened(fail("pick_busy")) end
+  c.at, c.fromRight, c.rawOrigin, c.button, c.menuItem, c.submenu =
+    spec.at, spec.fromRight, spec.rawOrigin, spec.button, spec.menuItem, sub
   local px, py, why = hotspotPoint(self, c)
   if not px then
-    unplaced(self, c, why or "its `at` answered nil")
-    return fail("unplaced")
+    why = why or "its `at` answered nil"
+    unplaced(self, c, why)
+    return notOpened(fail("opener_unplaced", nil, label, tostring(why)))
   end
-  if refuseOutside(self, c, px, py) then return fail("refused") end
+  local refused = refuseOutside(self, c, px, py)
+  if refused then return notOpened(refused) end
   -- Placed and checked: now it is a press (step 1). A calibrating run's picture before it is
   -- waited for, and the overlay must still be where it was, the point still its own.
   local opened, notWhy = self:_menuOpening(c, px, py)
-  if not opened then return fail(notWhy) end
+  if not opened then return notOpened(notWhy) end
   host.log.info((PICK_LOG .. "opening its menu, clicking (%d,%d)%s"):format(who,
     label, px, py, c.button and (" with the " .. tostring(c.button) .. " button") or ""))
   if c.button ~= nil then
@@ -8461,6 +9575,10 @@ function Overlay:_menuHold()
         -- that ends takes the press with it). Only it can have the step after the hold (see
         -- _menuRefocus) — not a dialog the menu leads to, which the hold moves on to below.
         p.menuWindow, p.menuFront = a.id, a
+        -- Held first after an item of the menu was clicked: the item's window, a dialog, not the
+        -- menu (the window given back after it, _menuRefocus) — unless the item was clicked in this
+        -- very window, in the round just asked: the menu's own.
+        p.dialog = p.itemClicked == true and p.itemClickedIn ~= a.id
         -- Nor is it the dialog a trip of its page waits for (trip:afterDialog).
         pages.menuHeld(self, a.id)
       end
@@ -8514,25 +9632,54 @@ function Overlay:_menuRefocus()
   local read, f = pcall(host.window.foreground)
   -- Once per press, brought back or not: the hold ends here either way, and the press with it.
   p.refocused = true
-  if not (read and type(f) == "table" and f.id == p.menuWindow and f.pid == p.pid
-    and f.shown == false) then
+  local hidden = read and type(f) == "table" and f.id == p.menuWindow and f.pid == p.pid and f.shown == false
+  -- THE WINDOW OF THE PRESS AFTER A DIALOG (since 0.13). The window that appeared after the press —
+  -- a dialog an item of its menu opened, held first after that item's click (`p.dialog`), Logic's
+  -- "Load Preset..." from VPS Avenger's drawn MENU; never a menu's own window — has gone, and in that same change the
+  -- keyboard went to another shown window of the same process that is no plug-in window of the
+  -- binding: the DAW's main window, where Logic leaves it when its file panel closes (the second
+  -- Mac test of VPS Avenger, 2026-10-24: "the window that appeared has gone", then nothing brought
+  -- back, and the overlay went down until the focus key). The window of the press is brought back
+  -- as for a hidden menu window, and only while it is listed with its class, title and size.
+  local main = nil
+  if not hidden and p.dialog and read and type(f) == "table" and f.pid == p.pid and f.shown ~= false
+    and f.id ~= p.window and f.id ~= p.menuWindow and p.base and p.base.hostOf then
+    local a = host.window.active()
+    if a and a.id == f.id and not p.base.hostOf(a) then main = a end
+  end
+  if not (hidden or main) then
     host.log.info(("[menu] '%s': no test sees the menu any more; the keyboard goes to %s, and the "
       .. "menu's window %s is id=%s of pid %s — nothing is brought back"):format(
       tostring(self.label), keyboardName(read, f), frontName(p.menuFront), tostring(p.menuWindow),
       tostring(p.pid)))
     return false
   end
-  local why = ("[menu] '%s': no test sees the menu any more, but its window %s still gets the "
+  local why = hidden and ("[menu] '%s': no test sees the menu any more, but its window %s still gets the "
     .. "keyboard and is not shown"):format(tostring(self.label), frontName(p.menuFront))
+    or ("[menu] '%s': the window that appeared after '%s' was pressed, %s, has gone, and the keyboard is "
+      .. "in %s of the same application, which is no plug-in window"):format(tostring(self.label),
+      tostring(p.control), frontName(p.menuFront), frontName(main))
   -- Windows reuses a window's handle once the window is gone: the window of the press must still
   -- be listed for its process, with its class, before it is brought forward. A menu item can close
   -- it or unload the plug-in. host.window.list lists titled windows only, so an untitled window of
-  -- the press is never brought back.
+  -- the press is never brought back. After a dialog its title and size must be the press's too, and
+  -- the dialog must be listed no more: one only behind another window is not gone.
   local listed, list = pcall(host.window.list, { pids = { p.pid } })
   local there = false
   if listed and type(list) == "table" then
     for _, w in ipairs(list) do
-      if w.id == p.window and w.class == p.front.class then
+      if main and w.id == p.menuWindow then
+        host.log.info(("%s — but the window that appeared is still listed, so nothing is brought back"):format(tostring(why)))
+        return false
+      end
+    end
+    for _, w in ipairs(list) do
+      local same = w.id == p.window and w.class == p.front.class
+      if same and main then
+        local fb, wb = p.front.bounds, w.bounds
+        same = w.title == p.front.title and fb ~= nil and wb ~= nil and fb.w == wb.w and fb.h == wb.h
+      end
+      if same then
         there = true
         break
       end
@@ -8545,13 +9692,13 @@ function Overlay:_menuRefocus()
   end
   if not there then
     host.log.info(("%s — the window of the press, %s, is not listed for its process with its "
-      .. "class (gone, untitled, or its id now another window's), so nothing is brought back")
-      :format(why, frontName(p.front)))
+      .. "%s (gone, untitled, or its id now another window's), so nothing is brought back")
+      :format(why, frontName(p.front), main and "class, title and size" or "class"))
     return false
   end
   local ok, answer = pcall(host.window.focus, p.window)
   local accepted = ok and answer == true
-  host.log.info(("%s — bringing back %s, where '%s' was pressed: %s"):format(why,
+  host.log.info(("%s — bringing back %s, where '%s' was pressed: %s"):format(tostring(why),
     frontName(p.front), tostring(p.control),
     accepted and "accepted" or (ok and "declined" or ("declined (" .. tostring(answer) .. ")"))))
   return accepted
@@ -8591,6 +9738,218 @@ function Overlay:_menuHoldEnds()
   self:_menuKeysBack()
   -- A trip of its page waiting for this menu to close may have arrived (trip:afterMenu).
   pages.rechecked(self)
+end
+
+-- ── After a dialog, outside a trip (O:afterDialog, since 0.14) ──
+-- "The dialog that comes next, then the plug-in again, then fn" for a press of the overlay's own,
+-- as trip:afterDialog is for a trip of its page: VPS Avenger's ring chooses Load preset in its
+-- MENU, the user loads a preset in the DAW's file panel, and the ring says the name loaded once the
+-- plug-in is back (the second Mac test, 2026-10-24, finding 18). The call notes the overlay's own
+-- window (afterDialogWindow), not merely the one in front: a choice's onDone can come while the
+-- overlay holds its place over the dialog that covered the item ("taken"), or as it leaves the
+-- front for it ("left"), when the window in front is the dialog. From the call on, a window of that
+-- window's application, other than it, that is in front or comes to the front is the dialog — the
+-- overlay holding its place over it, or leaving the front for it — unless it is the window the
+-- overlay held its place over for its press's menu before an item of it was clicked, or the one the
+-- item was clicked in. Once seen, nothing bounds the wait: the user's time in a file dialog is
+-- theirs. fn(o, true) once the overlay is in front again on its window, holding its place over
+-- nothing; fn(o, false) when no dialog came within MENU_LOOK_MS, a bound on looking. Dropped, and
+-- logged, when the overlay comes to the front on another window after the dialog, and when another
+-- call begins a wait. Looked at at the call, by every recheck of the overlay and at its activation
+-- (_dialogLook); fn runs on the module's next turn, as a handler, and the overlay is asked again
+-- there.
+--
+-- A DIALOG THAT NEVER COMES TO THE FRONT (since 0.16.1). In the developer's Mac test of 2026-10-31
+-- Logic's "Load Preset..." panel was on screen — newWindow listed it, a window of Logic's own at
+-- level 8, 1214 x 726 — while Logic did not answer accessibility ("skipping pid …: it did not answer
+-- a moment ago"), and host.window.active() went on naming the plug-in's window, the one it had last
+-- read. Nothing was seen in front, and after the Escape Logic's arrange window, the first window of
+-- the process to come forward, was taken for the dialog 7058 ms into the wait, just inside its
+-- bound: a user who stays nine seconds in the panel would have had fn(o, false) with it still up.
+-- So the call takes the window server's list of the process's windows too (host.window.windowsOf,
+-- one system-wide list, no message to the application, which answers while the application does
+-- not), and while nothing has been seen in front, a window of the process that list did not hold
+-- at the call is the dialog — the largest, if several: not the window noted, not the press's menu
+-- (a window a menu test answers as the menu before an item of it was clicked, or answered so at
+-- that click; the window held over for it before an item was clicked; the one an item was clicked
+-- in), not one at a menu's level or above (101: an NSMenu's; every window is at 0 on Windows), and
+-- none while the overlay holds its place over a menu's window. A dialog seen only so is over once
+-- the overlay is in front on its window AND that list no longer holds it: active() can name the
+-- plug-in's window with the panel still over it. No timer decides any of it; the bound stays the
+-- bound on looking.
+
+-- The overlay's own window and its application's pid, for O:afterDialog, or nil: not in front. As
+-- the overlay leaves the front in a choice's onDone (_menuLeave), the window its press was made in;
+-- in front, the window in front — unless that is another window of the press's application, the
+-- press's menu or a window that came after it, over which it holds its place, or nothing (a Mac's
+-- moment between a popup and its owner), when it is the press's window again.
+local function afterDialogWindow(self)
+  if self.away then return nil end
+  local p = self._leavingPress
+  if p then return p.front, p.pid end
+  if not self.active then return nil end
+  local a = host.window.active()
+  p = self._menu and self._menu.press
+  if p and (a == nil or (a.id ~= p.window and a.app and a.app.pid == p.pid)) then return p.front, p.pid end
+  return a, a and a.app and a.app.pid
+end
+
+function Overlay:afterDialog(fn)
+  if type(fn) ~= "function" then
+    error(("overlay '%s': afterDialog takes a function(overlay, seen), got %s"):format(tostring(self.label),
+      type(fn)), 2)
+  end
+  local a, pid = afterDialogWindow(self)
+  if not (a and pid) then
+    host.log.info(("[menu] '%s': afterDialog — the overlay is not in front; nothing waits"):format(
+      tostring(self.label)))
+    return false, fail("dialog_not_in_front")
+  end
+  if self._dialog then
+    host.log.info(("[menu] '%s': the wait for a dialog since %d ms ago is dropped — another begins"):format(
+      tostring(self.label), host.now() - self._dialog.since))
+  end
+  -- `listed`: the windows the window server lists for the process at the call, which no later
+  -- listing takes for the dialog; nil when they could not be listed, and then only the window in
+  -- front is looked at.
+  local d = { fn = fn, window = a.id, pid = pid, front = a, seen = false, since = host.now(),
+    listed = self:_dialogListing(pid) }
+  self._dialog = d
+  host.log.info(("[menu] '%s': waits for the dialog that comes next — a window of pid %s other than %s — "
+    .. "for up to %d ms"):format(tostring(self.label), tostring(pid), frontName(a), MENU_LOOK_MS))
+  -- A dialog in front already — the one the overlay holds its place over, or leaves the front for — is
+  -- seen now: no recheck may come before it closes.
+  self:_dialogLook()
+  host.timer.after(MENU_LOOK_MS, function()
+    if self._dialog ~= d or d.seen then return end
+    self._dialog = nil
+    host.log.info(("[menu] '%s': no dialog came within %d ms"):format(tostring(self.label), MENU_LOOK_MS))
+    local ok, err = pcall(fn, self, false)
+    if not ok then
+      host.log.info(("[menu] '%s': afterDialog's fn failed: %s"):format(tostring(self.label), tostring(err)))
+    end
+  end)
+  return true
+end
+
+-- The windows the window server lists for process `pid` now (host.window.windowsOf), keyed by
+-- id, or nil when they cannot be listed — for O:afterDialog's dialog that never comes to the front
+-- (see above). One system-wide list, no message to the application: an EnumWindows on Windows, a
+-- CGWindowListCopyWindowInfo on a Mac.
+function Overlay:_dialogListing(pid)
+  local ok, list = pcall(host.window.windowsOf, pid)
+  if not (ok and type(list) == "table") then return nil end
+  local ids = {}
+  for _, w in ipairs(list) do ids[w.id] = w end
+  return ids
+end
+
+-- The dialog of wait `d` as the window server lists it while none is seen in front (see above): the
+-- largest window of its process not listed at the call — not the window noted, not the press's menu,
+-- not one at a menu's level or above, and none while the overlay holds its place over a menu's
+-- window — or nil. The press's menu: before an item of it was clicked, any window a menu test
+-- answers as the menu now; after, the ones a test answered so at the click (`menuIds`,
+-- _menuItemClicked) — a window newWindow sees after the click is the item's, Logic's panel among
+-- them in the developer's Mac test — and, as for a window in front, the one held over for it before
+-- the click and the one in front at the click.
+function Overlay:_dialogListedSince(d)
+  local st = self._menu
+  if not d.listed or (st and st.hold) then return nil end
+  local now = self:_dialogListing(d.pid)
+  if not now then return nil end
+  local p = st and st.press
+  local menus = p and p.itemClicked and p.menuIds or {}
+  if p and not p.itemClicked then
+    for _, t in ipairs(st.tests) do
+      if t.saw and t.seenId ~= nil then menus[t.seenId] = true end
+    end
+  end
+  local best = nil
+  for id, w in pairs(now) do
+    local area = (tonumber(w.w) or 0) * (tonumber(w.h) or 0)
+    if not d.listed[id] and id ~= d.window and not menus[id]
+      and not (p and ((not p.dialog and p.menuWindow == id) or p.itemClickedIn == id))
+      and (tonumber(w.layer) or 0) < 101
+      and (best == nil or area > best.area or (area == best.area and id < best.w.id)) then
+      best = { w = w, area = area }
+    end
+  end
+  return best and best.w or nil
+end
+
+-- Whether the dialog of wait `d`, seen only in the window server's list, is listed still. A list
+-- that cannot be taken holds nothing back.
+function Overlay:_dialogStillListed(d)
+  if d.listedId == nil then return false end
+  local now = self:_dialogListing(d.pid)
+  return now ~= nil and now[d.listedId] ~= nil
+end
+
+-- The wait of O:afterDialog looked at, at the call, at a recheck of the overlay and at its
+-- activation: a dialog seen — in front, or while none is, in the window server's list — or the
+-- overlay in front again on the window of the call after it, and a dialog seen only in that list
+-- gone from it: fn then on the next turn, where it is asked again; or in front on another window,
+-- which drops the wait. Costs one host.window.active(), memoised per epoch, while a wait stands, and
+-- one host.window.windowsOf while nothing is seen, or while the overlay is back on its window after
+-- a dialog seen only so; nothing otherwise.
+function Overlay:_dialogLook()
+  local d = self._dialog
+  if not d or d.telling then return end
+  local a = host.window.active()
+  if not d.seen then
+    if a and a.id ~= d.window and a.app and a.app.pid == d.pid then
+      -- The press's menu, a window of its own held before an item of it was clicked or the one its
+      -- item was clicked in, is no dialog.
+      local p = self._menu and self._menu.press
+      if not (p and ((not p.dialog and p.menuWindow == a.id) or p.itemClickedIn == a.id)) then
+        d.seen = true
+        host.log.info(("[menu] '%s': a dialog came forward — %s, window id %s of pid %s, %d ms after the wait "
+          .. "began"):format(tostring(self.label), frontName(a), tostring(a.id), tostring(d.pid), host.now() - d.since))
+        return
+      end
+    end
+    local w = self:_dialogListedSince(d)
+    if not w then return end
+    d.seen, d.listedId = true, w.id
+    host.log.info(("[menu] '%s': a dialog is on screen, not in front — window id %s of pid %s, %sx%s at %s,%s, "
+      .. "level %s, listed by the window server since the wait began, with %s in front, %d ms after the wait "
+      .. "began"):format(tostring(self.label), tostring(w.id), tostring(d.pid), tostring(w.w), tostring(w.h),
+      tostring(w.x), tostring(w.y), tostring(w.layer), a and frontName(a) or "nothing", host.now() - d.since))
+    return
+  end
+  if not self.active or self.away or (self._menu and self._menu.hold) or not a then return end
+  if a.id ~= d.window then
+    self._dialog = nil
+    host.log.info(("[menu] '%s': in front on %s after the dialog, not on %s — the wait for it is dropped")
+      :format(tostring(self.label), frontName(a), frontName(d.front)))
+    return
+  end
+  -- A dialog seen only in the window server's list: over when that list no longer holds it.
+  if self:_dialogStillListed(d) then
+    if not d.saidListed then
+      d.saidListed = true
+      host.log.info(("[menu] '%s': in front on %s, with the dialog, window id %s, still listed — waits for it to go")
+        :format(tostring(self.label), frontName(a), tostring(d.listedId)))
+    end
+    return
+  end
+  d.telling = true
+  host.timer.after(0, function()
+    if self._dialog ~= d then return end
+    local now = host.window.active()
+    if not (self.active and not self.away and not (self._menu and self._menu.hold) and now and now.id == d.window)
+      or self:_dialogStillListed(d) then
+      d.telling = false
+      return
+    end
+    self._dialog = nil
+    host.log.info(("[menu] '%s': %s is in front again after the dialog, %d ms after the wait began"):format(
+      tostring(self.label), frontName(d.front), host.now() - d.since))
+    local ok, err = pcall(d.fn, self, true)
+    if not ok then
+      host.log.info(("[menu] '%s': afterDialog's fn failed: %s"):format(tostring(self.label), tostring(err)))
+    end
+  end)
 end
 
 -- ── An overlay's page ────────────────────────────────────────────────────────
@@ -8787,11 +10146,34 @@ function pg.wordsAfter(v)
   return ""
 end
 
-function pg.notShownWords(why)
-  if why == "declined by the system" then
-    return "The page did not come to the front; if it does not come by itself, the page key brings it."
+-- Whether a show that answered `false, err` left the page hidden: declined (`refused`) and not shown
+-- now. The host hides a declined page again where it would be over the rectangle to avoid (gui.md),
+-- and a hidden window is no candidate for the front: no late grant brings it, only the page key.
+function pg.hiddenAfter(P, err)
+  return err ~= nil and err.code == host.errors.REFUSED and not pg.shownNow(P)
+end
+
+-- What is said for a show that did not come to the front, `err` page:show's error value: declined
+-- and `hidden` (pg.hiddenAfter), the page key named as the one way it comes; declined and still
+-- shown, that it may come by itself as well. `key` is the page key as this platform says it
+-- (spokenKey), `back` a page asked back after a trip. In the third Windows session (2026-11-01) the
+-- sentence said a page hidden again might "come by itself", and named no key.
+function pg.notShownWords(err, hidden, key, back)
+  if err ~= nil and err.code == host.errors.REFUSED then
+    local missed = back and "The page did not come back" or "The page did not come to the front"
+    if hidden then return ("%s; %s brings it."):format(missed, key) end
+    return ("%s; if it does not come by itself, %s brings it."):format(missed, key)
   end
-  return "The page did not come to the front: " .. tostring(why) .. "."
+  return "The page did not come to the front: " .. tostring(err) .. "."
+end
+
+-- A hook's words (pg.wordsAfter's " <words>", or "") and then the runtime's `sentence`: the result
+-- first, which is what the user waited for, closed by a full stop unless it ends in one.
+function pg.wordsFirst(words, sentence)
+  if words == "" then return sentence end
+  local said = string.sub(words, 2)
+  if not string.find(said, "[%.!?]$") then said = said .. "." end
+  return said .. " " .. sentence
 end
 
 function pages.why(o)
@@ -8858,10 +10240,12 @@ end
 -- menu state applied, and with `announce` its arrival. The hooks are settled on the next turn, and
 -- every overlay of the group is looked at again then, so that the ordinary match decides for one
 -- that was in front through a held context. `keepAsked`: a show the system declined, still waiting
--- for a late grant (showBack).
+-- for a late grant (showBack) — never one the host hid again, which no grant can bring.
 function pg.endAway(P, announce, why, keepAsked)
   if not P.away then return end
   P.away, P.stage, P.held = false, nil, nil
+  -- The page key's hold, where the page was opened from the window in front (pg.fromWindow).
+  pg.keyHoldOut(P)
   P.returnSeq = (P.returnSeq or 0) + 1
   if not keepAsked then P.asked = nil end
   local group = pg.groupOf(P)
@@ -9074,12 +10458,12 @@ function pg.arrivable(t)
   return t.live and (t.stage == "forward" or (t.stage == "waiting" and pg.waitMet(t)))
 end
 
--- A trip hook, as a handler: one that raises gives the trip up.
+-- A trip hook, as a handler: one that raises gives the trip up, its raise the detail of the error.
 function pg.runHook(P, t, name, fn, ...)
   local ok, err = pcall(fn, ...)
   if not ok then
     pg.plog(P, "%s failed: %s", name, tostring(err))
-    if P.trip == t and t.live then pg.giveUp(P, t, "failed") end
+    if P.trip == t and t.live then pg.giveUp(P, t, "failed", false, fail("hook_failed", tostring(err), name)) end
   end
 end
 
@@ -9098,7 +10482,7 @@ function pg.primeClick(P, o)
     return
   end
   if host.window.ownsPoint(o:hwnd(), x, y) == false then
-    pg.plog(P, "the prime at %d,%d is covered by another window — not clicked", x, y)
+    pg.plog(P, "the prime at %d,%d is covered by another window, or the window is gone — not clicked", x, y)
     return
   end
   host.input.click(x, y)
@@ -9136,7 +10520,9 @@ function pg.arrive(P, t)
   local o = (f and f.id == P.held.window.id) and pg.heldActive(P) or nil
   if not o then
     t.stage = was
-    if was == "forward" and host.now() >= t.deadline then pg.giveUp(P, t, "not in front") end
+    if was == "forward" and host.now() >= t.deadline then
+      pg.giveUp(P, t, "not in front", false, fail("not_come", nil, TRIP_LOOK_MS))
+    end
     return
   end
   t._overlay = o
@@ -9154,7 +10540,7 @@ function pg.arrive(P, t)
     local okP, err = pcall(pg.primeClick, P, o)
     if not okP then
       pg.plog(P, "the prime failed: %s", tostring(err))
-      return pg.giveUp(P, t, "failed")
+      return pg.giveUp(P, t, "failed", false, fail("hook_failed", tostring(err), "the prime"))
     end
     pg.runHook(P, t, "act", t.spec.act, o, t)
   elseif wait.kind == "handover" then
@@ -9213,16 +10599,19 @@ function pg.outrankedSoon(P, t)
 end
 
 -- The page brought back after a trip: beside W's bounds now, the keyboard asked for. Answered as the
--- page key's show is, but in the runtime's sentence and the module's words (`words`, " …" or "")
--- when it does not come; with W in front then, away ends, the keys back and nothing announced — the
--- sentence said what happened — and the place stays asked for a late grant.
+-- page key's show is, but with the module's words (`words`, " …" or "") first and the runtime's
+-- sentence after them when it does not come, and what was said logged; with W in front then, away
+-- ends, the keys back and nothing announced — the sentence said what happened — and the place stays
+-- asked for a late grant, unless the host hid the page again (pg.hiddenAfter).
 function pg.showBack(P, words)
   local place = P.held
   if not place then return end
   P.asked = place
   local ok, why = P.page:show({ focus = true, avoid = pg.boundsNow(place.window) })
   if ok then
-    P.covers = why == "over the rectangle to avoid" and place.window.id or false
+    -- In front with an error beside it: over the rectangle to avoid, there being no room beside it
+    -- (a partial answer, gui.md).
+    P.covers = why ~= nil and place.window.id or false
     pg.plog(P, "the page back: shown%s", why and (", " .. why) or "")
     -- In front already — a page that never left it — has no event to come.
     if pg.pageHasKeyboard(P) then
@@ -9231,33 +10620,35 @@ function pg.showBack(P, words)
     end
     return
   end
-  pg.plog(P, "the page back: not shown — %s", tostring(why))
-  pg.say(pg.notShownWords(why) .. words, true)
+  local hidden = pg.hiddenAfter(P, why)
+  local said = pg.wordsFirst(words, pg.notShownWords(why, hidden, spokenKey(P.key.spec), true))
+  pg.plog(P, "the page back: not shown — %s%s; said: '%s'", tostring(why), hidden and ", hidden again" or "", said)
+  pg.say(said, true)
   local f = pg.frontNow()
   if f and f.id == place.window.id then
-    pg.endAway(P, false, "the page did not come back, and the plug-in's window is in front", true)
+    pg.endAway(P, false, "the page did not come back, and the plug-in's window is in front", not hidden)
   end
 end
 
--- The rest of a give-up (§4.5): the module's `onGiveUp` posts the error, and the page comes back
--- with it unless the page was closed or the window in front is another application's — except at
--- the key, which always brings it. Otherwise the runtime's sentence and the module's words, behind
+-- The rest of a give-up (§4.5): the module's `onGiveUp(o, err)` posts the error, and the page comes
+-- back with it unless the page was closed or the window in front is another application's — except
+-- at the key, which always brings it. Otherwise the runtime's sentence and the module's words, behind
 -- the screen reader.
 function pg.giveUpRest(P, t)
   if P.trip ~= t then return end
   P.trip = nil
   if P.away then P.stage = "page" end
-  local why = t.why
+  local word = t.why
   -- A hand-over's `onEnd` first, once: its keys went back at the give-up itself.
   pg.handOverTell(P, t, t.overlay)
-  local _, v = pg.hookCall(P, "onGiveUp", t.spec.onGiveUp, P.owner, why)
+  local _, v = pg.hookCall(P, "onGiveUp", t.spec.onGiveUp, P.owner, t.err)
   local words = pg.wordsAfter(v)
-  if why == "page closed" or not pg.shownNow(P) then
+  if word == "page closed" or not pg.shownNow(P) then
     pg.say(t.label .. ": the page was closed; nothing more was done." .. words, false)
     pg.awayByFront(P, "the page was closed")
     return
   end
-  if why ~= "key" and not pg.backRule(P) then
+  if word ~= "key" and not pg.backRule(P) then
     pg.plog(P, "trip '%s': the page is not brought back — %s", t.label, pg.frontLine())
     pg.say(t.label .. ": another window came to the front; nothing more was done." .. words, false)
     pg.awayByFront(P, "another window is in front")
@@ -9266,33 +10657,50 @@ function pg.giveUpRest(P, t)
   pg.showBack(P, words)
 end
 
+-- What a give-up's word is to the module: the reason of errors.luau its error value is made from,
+-- when the place that gave it up has no more to say (pg.giveUp's `err`).
+pg.GIVE_UP = {
+  ["another application"] = "another_application",
+  key = "page_key",
+  ["page closed"] = "page_closed",
+  gone = "window_gone",
+  ["not in front"] = "no_keyboard",
+  outranked = "outranked",
+}
+
 -- A trip ends without its work done. At once: no longer live, the held contexts out. The rest on the
 -- module's next turn — or now, in the page key's handler (`now`). A trip whose work was done (`back`)
--- runs its back step instead; one ending already is left to its end.
-function pg.giveUp(P, t, why, now)
+-- runs its back step instead; one ending already is left to its end. `word` decides what follows,
+-- and the error value the module is handed — onGiveUp's, and a hand-over's onEnd's — is `err` where
+-- the caller made one that says more (the window gone, the hook that raised), otherwise the word's.
+function pg.giveUp(P, t, word, now, err)
   if P.trip ~= t then return end
   if t.stage == "back" then
     if now then return pg.backStep(P, t) end
     return
   end
+  if err == nil then
+    local key = pg.GIVE_UP[word]
+    err = key and fail(key) or fail("hook_failed", nil, "a hook")
+  end
   if t.stage == "ending" then
     if now then
-      t.why = why
+      t.why, t.err = word, err
       return pg.giveUpRest(P, t)
     end
     return
   end
-  if why == "key" then
+  if word == "key" then
     pg.plog(P, "trip '%s' given up at the key after %d ms in %s", t.label, host.now() - t.started, tostring(t.stage))
   else
-    pg.plog(P, "trip '%s' given up — %s, after %d ms in %s", t.label, why, host.now() - t.started, tostring(t.stage))
+    pg.plog(P, "trip '%s' given up — %s, after %d ms in %s", t.label, word, host.now() - t.started, tostring(t.stage))
   end
-  -- A hand-over's keys back at once, whatever ended it: "key" is "page key" to its `onEnd`, which
-  -- cannot take it for an end key.
-  pg.handOverRelease(P, t, why == "key" and "page key" or why)
+  t.err = err
+  -- A hand-over's keys back at once, whatever ended it: "key" is "page key" in its line.
+  pg.handOverRelease(P, t, word == "key" and "page key" or word)
   t.live = false
   t.stage = "ending"
-  t.why = why
+  t.why = word
   t.wait = nil
   pg.tripOut(P)
   if now then return pg.giveUpRest(P, t) end
@@ -9397,8 +10805,9 @@ function pg.tripControl(o, label)
 end
 
 -- "The menu my next click opens, then fn": a press of a control with `opensMenu` on trip.overlay —
--- the tests on every tick, newWindow's list — so called BEFORE the click. true, or false and
--- "inactive" or "refused" (a calibrating run's picture), and then nothing is to be clicked.
+-- the tests on every tick, newWindow's list — so called BEFORE the click. true, or false and an
+-- error value — the overlay not in front, or not where the press was once a calibrating run's
+-- picture was in (_menuOpening) — and then nothing is to be clicked.
 -- fn(o, trip, true) once a test of the group has seen a menu, then seen it closed, and the trip is
 -- on W again; fn(o, trip, false) when none saw a menu within MENU_LOOK_MS. Once seen, nothing bounds
 -- the wait: the user's time in a menu is theirs.
@@ -9411,7 +10820,7 @@ function Trip:afterMenu(fn)
   end
   if not o.active then
     pg.plog(P, "trip '%s': afterMenu — '%s' is not in front", self.label, tostring(o.label))
-    return false, "inactive"
+    return false, fail("menu_overlay_away", nil, tostring(o.label))
   end
   local ok, why = o:_menuOpening(pg.tripControl(o, self.label))
   if not ok then
@@ -9521,7 +10930,7 @@ function pg.tripEvent(P, t, a, class)
   local gone = pg.goneWhy(P)
   if gone then
     pg.plog(P, "trip '%s': the plug-in's window id %s is gone — %s", t.label, tostring(P.held.window.id), gone)
-    return pg.giveUp(P, t, "gone")
+    return pg.giveUp(P, t, "gone", false, fail("window_gone", gone))
   end
   if class == "W" then
     if pg.arrivable(t) then pg.outrankedSoon(P, t) end
@@ -9629,6 +11038,10 @@ end
 --   browse   the same with Return alone: Escape and every other key are the plug-in's
 --   keys     the keys `keys` names, captured for the module's `onKey`, and no flag
 --
+-- and, of every kind, the keys `swallow` names (since 0.16): captured with `menu = "taken"`, so the
+-- flag leaves them swallowed, handed to nobody, and its sentence said once at the first of them
+-- (see "Keys swallowed while a hold or a hand-over lasts", above O:holdKeys).
+--
 -- WHY TWO CAPTURES AND A FLAG. While a module's menu flag counts for the window in front, the host
 -- lets every captured key through to it, and records it, with every unmodified Return and Escape,
 -- for host.keys.passedThrough; and a flag counts only while its module holds a capture, for the
@@ -9662,7 +11075,7 @@ pg.HAND_OVER = {
   browse = { keys = { "Return" }, flag = true },
   keys = { flag = false },
 }
-pg.HAND_OVER_FIELDS = { kind = true, keys = true, onKey = true, ends = true, onEnd = true }
+pg.HAND_OVER_FIELDS = { kind = true, keys = true, onKey = true, ends = true, onEnd = true, swallow = true }
 
 -- `pg.handing`: the VM's hand-over that holds the module's keys, or nil — one per VM, since the
 -- flag, the scope and the record are the module's.
@@ -9739,7 +11152,8 @@ end
 -- page not shown — a disable and an enable bring the captures back in every window, with no flag —
 -- ends the trip, "page closed".
 function pg.handOverKey(P, t, w, key)
-  return function(mods)
+  -- `press`: the host's count of the key's quick repeats, handed on to `onKey`.
+  return function(mods, press)
     if w.released or P.trip ~= t or not t.live then
       local tok = w.tokenOf[key]
       if tok then pcall(host.keys.release, tok) end
@@ -9760,10 +11174,10 @@ function pg.handOverKey(P, t, w, key)
         pg.plog(P, "trip '%s': %s pressed while the hand-over's end is looked at — not handed to the module", t.label, key)
       else
         w.passed[#w.passed + 1] = key
-        local ok, v = pcall(w.onKey, t.overlay, t, key, mods)
+        local ok, v = pcall(w.onKey, t.overlay, t, key, mods, press)
         if not ok then
           pg.plog(P, "onKey failed: %s", tostring(v))
-          if P.trip == t and t.live then pg.giveUp(P, t, "failed") end
+          if P.trip == t and t.live then pg.giveUp(P, t, "failed", false, fail("hook_failed", tostring(v), "onKey")) end
         elseif v == true and not (w.released or w.seen) and P.trip == t and t.live then
           pg.handOverSeen(P, t, w, key, "ended it, the module's onKey says")
         end
@@ -9781,11 +11195,44 @@ function pg.handOverKey(P, t, w, key)
   end
 end
 
+-- The callback of hand-over `w`'s capture of swallowed key `key`, a handler of the module's: the key
+-- did nothing, and reached neither the plug-in nor the module; the hand-over's sentence is said at
+-- the first with the plug-in's window in front. A capture of a hand-over that has ended is
+-- released, and one that comes with the page not shown ends the trip, as an end key's does.
+function pg.handOverSwallowed(P, t, w, key)
+  return function()
+    if w.released or P.trip ~= t or not t.live then
+      local tok = w.tokenOf[key]
+      if tok then pcall(host.keys.release, tok) end
+      pg.plog(P, "trip '%s': %s came to a capture of a hand-over that has ended — released", tostring(t.label), key)
+      return
+    end
+    if not pg.shownNow(P) then
+      pg.plog(P, "trip '%s': %s was taken by the hand-over's capture with the page not shown — the module was "
+        .. "disabled and enabled again; the trip ends", t.label, key)
+      return pg.giveUp(P, t, "page closed", true)
+    end
+    local f = pg.frontNow()
+    if not (f ~= nil and f.id == P.held.window.id) then
+      pg.plog(P, "trip '%s': %s swallowed with %s in front — it does nothing; nothing said", t.label, key, pg.frontLine())
+      return
+    end
+    local first = not w.swallowSaid
+    w.swallowSaid = true
+    pg.plog(P, "trip '%s': %s swallowed — it does nothing and never reaches the plug-in%s", t.label, key,
+      first and (": said \"" .. w.swallow.say .. "\"") or ", said once already")
+    if first then pg.say(w.swallow.say, true) end
+  end
+end
+
 -- Over: the keys back, then `onEnd(o, trip, "ended", info)` in this handler, the trip acting. One
 -- that raises gives the trip up, "failed", and is not told again.
 function pg.handOverOver(P, t, w, o)
   pg.handOverRelease(P, t, "ended")
-  if not pg.handOverTell(P, t, o) and P.trip == t and t.live then pg.giveUp(P, t, "failed") end
+  local told, raised = pg.handOverTell(P, t, o)
+  if not told and P.trip == t and t.live then
+    pg.giveUp(P, t, "failed", false, fail("hook_failed", tostring(raised), "onEnd"))
+  end
 end
 
 -- The trip has arrived after the event (pg.arrive: acting now). Without `ends` it is over; with
@@ -9815,7 +11262,7 @@ function pg.handOverArrived(P, t, w, o)
   if not ok then
     w.asking = nil
     pg.plog(P, "ends failed: %s", tostring(err))
-    if P.trip == t and t.live then pg.giveUp(P, t, "failed") end
+    if P.trip == t and t.live then pg.giveUp(P, t, "failed", false, fail("hook_failed", tostring(err), "ends")) end
   end
 end
 
@@ -9823,7 +11270,8 @@ end
 -- the trip is no longer live), from `done`, at its own end; in the arbiter's call or a trigger
 -- alike: the captures released, the flag what the VM's overlays not away say (false while away),
 -- the scope as _deactivate leaves it — every window, unless an overlay of the VM's not away is in
--- front, whose pin stands — and what the record still holds dropped.
+-- front, whose pin stands — and what the record still holds dropped. `how` is the line's word: the
+-- give-up's ("page key" for the key), "done" or "ended".
 function pg.handOverRelease(P, t, how)
   local w = rawget(t, "_handOver")
   if not w or w.released then return end
@@ -9847,23 +11295,30 @@ function pg.handOverRelease(P, t, how)
       after = "; went through after the end: " .. table.concat(names, ", ")
     end
   end
-  pg.plog(P, "trip '%s': the hand-over ends — %s, after %d ms; %s released%s, the scope %s%s", t.label, w.how,
-    w.endedAt - w.started, table.concat(w.keys, ", "), w.flag and (", the menu flag " .. tostring(flag)) or "",
-    pinned and "left to the overlay in front" or "every window", after)
+  pg.plog(P, "trip '%s': the hand-over ends — %s, after %d ms; %s released%s%s, the scope %s%s", t.label, w.how,
+    w.endedAt - w.started, table.concat(w.keys, ", "),
+    w.swallow and (" with " .. table.concat(w.swallow.keys, ", ") .. ", swallowed") or "",
+    w.flag and (", the menu flag " .. tostring(flag)) or "", pinned and "left to the overlay in front" or "every window",
+    after)
 end
 
--- `onEnd(o, trip, how, info)` once in the VM's life, after the release: `told` is set before the
--- call, so a second path finds it told. One that raises is logged, and answers false.
+-- `onEnd(o, trip, how, info, err)` once in the VM's life, after the release: `how` is "ended" (its
+-- own end), "done" (the module's trip:done) or "given_up", the trip's give-up's error value fifth —
+-- the one onGiveUp is handed: read from the trip when onEnd is called, just before onGiveUp, so a
+-- later give-up that came first to the end (the page key's, before the turn after the first) is
+-- the one both hear. `told` is set before the call, so a second path finds it told. One that
+-- raises is logged, and answers false and its raise.
 function pg.handOverTell(P, t, o)
   local w = rawget(t, "_handOver")
   if not (w and w.released) or w.told then return true end
   w.told = true
-  local ok, err = pcall(w.onEnd, o, t, w.how, pg.handOverInfo(w, true))
+  local how = (w.how == "ended" or w.how == "done") and w.how or "given_up"
+  local ok, err = pcall(w.onEnd, o, t, how, pg.handOverInfo(w, true), how == "given_up" and rawget(t, "err") or nil)
   if not ok then pg.plog(P, "onEnd failed: %s", tostring(err)) end
-  return ok
+  return ok, err
 end
 
--- trip:handOver(spec) -> true | false, why. See the sub-section's head, and docs/api/overlay.md.
+-- trip:handOver(spec) -> true | false, err. See the sub-section's head, and docs/api/overlay.md.
 -- Raises at the module's line for a spec it cannot hold, and where a wait could not start
 -- (pg.mayWait). In this order, then: the record from before dropped, the scope pinned to W, the
 -- keys captured, the flag set, the tick started.
@@ -9871,11 +11326,11 @@ function Trip:handOver(spec)
   local P = rawget(self, "_P")
   local who = ("trip '%s': handOver"):format(tostring(self.label))
   if type(spec) ~= "table" then
-    error(("%s takes { kind, keys?, onKey?, ends?, onEnd }, got %s"):format(who, type(spec)), 2)
+    error(("%s takes { kind, keys?, onKey?, ends?, onEnd, swallow? }, got %s"):format(who, type(spec)), 2)
   end
   for k in pairs(spec) do
     if not pg.HAND_OVER_FIELDS[k] then
-      error(("%s has no field '%s' (it has kind, keys, onKey, ends and onEnd)"):format(who, tostring(k)), 2)
+      error(("%s has no field '%s' (it has kind, keys, onKey, ends, onEnd and swallow)"):format(who, tostring(k)), 2)
     end
   end
   local kind = pg.HAND_OVER[spec.kind]
@@ -9914,14 +11369,17 @@ function Trip:handOver(spec)
     if seen[name] then error(("%s names one key twice: %s and %s"):format(who, seen[name], k), 2) end
     seen[name], names[i] = k, name
   end
+  local sw = Overlay._swallowOf(who, spec.swallow, seen)
   pg.mayWait(self, "handOver", spec.onEnd)
   local busy = pg.handing
   if busy then
     pg.plog(P, "trip '%s': handOver — trip '%s' of this module holds the module's keys; nothing handed over",
       self.label, tostring(busy.t.label))
-    return false, "busy"
+    return false, fail("keys_held", nil, tostring(busy.t.label))
   end
-  if not self:inFront() then return false, "not in front" end
+  -- inFront has given the trip up: the give-up's own error value, the one onGiveUp hears for the
+  -- same moment — `moved_on` for another application's window in front, `not_in_front` otherwise.
+  if not self:inFront() then return false, rawget(self, "err") or fail("no_keyboard") end
   local W = P.held.window
   -- What the record holds from before is no end of this one: a Return that reached a menu earlier.
   local okB, before = pcall(host.keys.passedThrough)
@@ -9935,20 +11393,30 @@ function Trip:handOver(spec)
   host.keys.scope(true)
   local w = { kind = "handover", type = spec.kind, P = P, t = self, keys = table.clone(keys), endKeys = {},
     flag = kind.flag, tokens = {}, tokenOf = {}, passed = {}, seen = false, started = host.now(),
-    ends = spec.ends, onKey = spec.onKey, onEnd = spec.onEnd }
+    ends = spec.ends, onKey = spec.onKey, onEnd = spec.onEnd, swallow = sw, swallowSaid = false }
   for _, name in ipairs(names) do w.endKeys[name] = true end
-  for _, k in ipairs(keys) do
-    local ok, tok = pcall(host.keys.capture, k, pg.handOverKey(P, self, w, k))
-    if not ok then
+  -- The hand-over's own keys, then the swallowed ones, each with its callback.
+  local all = {}
+  for _, k in ipairs(keys) do all[#all + 1] = { k, pg.handOverKey(P, self, w, k) } end
+  for _, k in ipairs(sw and sw.keys or {}) do
+    all[#all + 1] = { k, pg.handOverSwallowed(P, self, w, k), Overlay._SWALLOWED }
+  end
+  for _, each in ipairs(all) do
+    local k = each[1]
+    -- A capture the host cannot make answers nil and why, having registered nothing (keys.md): that
+    -- error is handOver's. One that raises — a spec normalize read and capture did not — is the
+    -- host's failure, answered as one.
+    local ok, tok, err = pcall(host.keys.capture, k, each[2], each[3])
+    if not ok or tok == nil then
       for _, held in ipairs(w.tokens) do pcall(host.keys.release, held) end
-      -- On a Mac a capture that raised stays registered with its token lost (keys.md): where nothing
-      -- else of the VM is in front holding keys, every capture of the module goes.
-      if not anotherActive(nil) then
-        pcall(host.keys.releaseAll)
-        host.keys.scope(false)
+      if not anotherActive(nil) then host.keys.scope(false) end
+      if not ok then
+        err = fail("capture_raised", nil, k, tostring(tok))
+        pg.plog(P, "trip '%s': the keyboard is not handed over — capturing %s raised: %s", self.label, k, tostring(tok))
+      else
+        pg.plog(P, "trip '%s': the keyboard is not handed over — %s is not captured: %s", self.label, k, tostring(err))
       end
-      pg.plog(P, "trip '%s': the keyboard is not handed over — capturing %s raised: %s", self.label, k, tostring(tok))
-      return false, "refused: " .. tostring(tok)
+      return false, handOn("trip-handover", "host-keys-capture", err)
     end
     w.tokens[#w.tokens + 1] = tok
     w.tokenOf[k] = tok
@@ -9959,9 +11427,10 @@ function Trip:handOver(spec)
   pg.handing = w
   self.wait = w
   self.stage = "waiting"
-  pg.plog(P, "trip '%s' hands the keyboard over (%s): %s %s window id %s, the module's scope pinned there; it ends "
-    .. "on %s, the page key or another application — nothing bounds it", self.label, spec.kind,
+  pg.plog(P, "trip '%s' hands the keyboard over (%s): %s %s window id %s, the module's scope pinned there%s; it "
+    .. "ends on %s, the page key or another application — nothing bounds it", self.label, spec.kind,
     table.concat(keys, ", "), kind.flag and "let through to" or "captured for the module in", tostring(W.id),
+    sw and ("; " .. table.concat(sw.keys, ", ") .. " swallowed there") or "",
     kind.flag and (#keys > 1 and "one of them" or "it") or "its onKey")
   return true
 end
@@ -9980,33 +11449,46 @@ function pg.recover(P)
   end
 end
 
+-- What host.window.focus of the held control answered, as the error a way back or a trip that it
+-- declined answers: its own error value — `refused`, or `gone` or `hidden` where it says more — or,
+-- where it gave none (a raise, a bare false), "not brought forward", the raise its detail.
+function pg.notBrought(okF, accepted, ferr)
+  if okF and ferr ~= nil then return ferr end
+  return fail("not_brought", not okF and tostring(accepted) or nil)
+end
+
 -- The way back (O:pageBack, the page key in the page): W asked to the front first — the held
 -- control, where HW1a lands the keyboard on Windows — then the page hidden, and W looked for
--- (startReturn).
+-- (startReturn). true, or false and an error value; onBack hears the second kind too.
 function pg.backTo(P)
   pg.recover(P)
-  local function refused(why)
-    pg.plog(P, "the way back not taken — %s", why)
-    return false, why
+  local function refused(word, err)
+    pg.plog(P, "the way back not taken — %s", word)
+    return false, err
   end
-  if P.trip then return refused("busy") end
-  if not pg.pageHasKeyboard(P) then return refused("not in front") end
-  if not P.held then return refused("nothing held") end
+  if P.trip then return refused("busy", fail("trip_busy")) end
+  if not pg.pageHasKeyboard(P) then return refused("not in front", fail("page_not_in_front")) end
+  if not P.held then return refused("nothing held", fail("nothing_held")) end
   local o = P.owner
-  local function declined(why)
-    pg.plog(P, "the way back — %s", why == "gone" and "the plug-in's window is gone" or "its window was not brought forward")
+  local function declined(err)
+    local gone = err.code == host.errors.GONE
+    pg.plog(P, "the way back — %s", gone and "the plug-in's window is gone" or "its window was not brought forward")
     if P.spec.onBack then
-      pg.hookCall(P, "onBack", P.spec.onBack, o, false, why)
-    elseif why == "gone" then
+      pg.hookCall(P, "onBack", P.spec.onBack, o, false, err)
+    elseif gone then
       pg.say(tostring(o.label) .. ": the plug-in's window is gone.", true)
     else
       pg.say(tostring(o.label) .. ": the plug-in's window would not come to the front.", true)
     end
-    return false, why
+    return false, err
   end
-  if pg.goneWhy(P) then return declined("gone") end
-  local okF, accepted = pcall(host.window.focus, P.held.origin.id)
-  if not (okF and accepted == true) then return declined("declined") end
+  local gone = pg.goneWhy(P)
+  if gone then return declined(fail("window_gone", gone)) end
+  local okF, accepted, ferr = pcall(host.window.focus, P.held.origin.id)
+  if not (okF and accepted == true) then
+    -- O:pageBack's answer, and onBack's: the way back from the page key is the same.
+    return declined(handOn({ "o-pageback", "o-addpage" }, "host-window-focus", pg.notBrought(okF, accepted, ferr)))
+  end
   P.page:hide()
   pg.startReturn(P)
   pg.plog(P, "the way back: control id %s of window id %s asked to the front, the page hidden",
@@ -10015,40 +11497,50 @@ function pg.backTo(P)
   return true
 end
 
--- The page shown at the key, for `place`, and its answer (§2.2's table).
+-- The page shown at the key, for `place`, and its answer (§2.2's table): page:show's own, which
+-- onShown is handed as it came — `true`, `true, err` in front over the rectangle to avoid, or
+-- `false, err`.
 function pg.showAtKey(P, place)
   local o = P.owner
   P.asked = place
-  local ok, why = P.page:show({ focus = true, avoid = pg.boundsNow(place.window) })
+  local ok, err = P.page:show({ focus = true, avoid = pg.boundsNow(place.window) })
+  local hidden = not ok and pg.hiddenAfter(P, err)
   pg.plog(P, "shown at the key beside window id %s: %s", tostring(place.window.id),
-    ok and ("true" .. (why and (", " .. why) or "")) or ("false, " .. tostring(why)))
+    ok and ("true" .. (err and (", " .. err) or "")) or ("false, " .. tostring(err) .. (hidden and ", hidden again" or "")))
   if ok then
-    P.covers = why == "over the rectangle to avoid" and place.window.id or false
+    P.covers = err ~= nil and place.window.id or false
     if P.away and pg.pageHasKeyboard(P) then
       P.asked = nil
       P.stage = "page"
     end
-    pg.hookCall(P, "onShown", P.spec.onShown, o, true, why)
+    pg.hookCall(P, "onShown", P.spec.onShown, o, true, handOn("o-addpage", "page-show", err))
     return
   end
-  if why == "not ready yet" then
+  if err ~= nil and err.code == host.errors.NOT_READY then
     P.asked = nil
     P.wanted = { id = place.origin.id }
     pg.say("Building the page.", true)
     return
   end
-  -- Windows may grant a declined show a moment later: the place stays asked for.
-  if why ~= "declined by the system" then P.asked = nil end
+  -- Windows may grant a declined show a moment later: the place stays asked for — but not for a page
+  -- the host hid again, which no grant can bring.
+  if not (err ~= nil and err.code == host.errors.REFUSED) or hidden then P.asked = nil end
   if P.spec.onShown then
-    pg.hookCall(P, "onShown", P.spec.onShown, o, false, why)
+    pg.hookCall(P, "onShown", P.spec.onShown, o, false, handOn("o-addpage", "page-show", err))
   else
-    pg.say(pg.notShownWords(why), true)
+    local said = pg.notShownWords(err, hidden, spokenKey(P.key.spec), false)
+    pg.plog(P, "the page at the key: not shown; said: '%s'", said)
+    pg.say(said, true)
   end
 end
 
 -- The page opened from the overlay in front (§2.2, case 4): the place noted, `open` asked to post
 -- the page its state, the place checked again after it — `open` may wait for a read — and the page
--- shown beside W.
+-- shown beside W. With `openLater` (since 0.14) `open` is handed `answer`, and the show waits for
+-- it: called once, at once or from a read's callback, its value as `open`'s return would be — the
+-- place checked again then, and nothing shown when the key was pressed again meanwhile (P.opening,
+-- the latest press's number), or the page came to the front, or a trip began. Nothing bounds the
+-- wait: an `open` that never answers shows nothing, and the next key asks afresh.
 function pg.openPage(P)
   local o = P.owner
   local mark = o:here()
@@ -10063,21 +11555,137 @@ function pg.openPage(P)
     origin = { id = c.id, class = c.class, bounds = pg.rectOf(c.bounds), stay = c.stay },
     entry = entryOfControl[c],
   }
-  local okOpen, v = pcall(P.spec.open, o)
+  -- `open`'s answer `v`: false shows nothing; otherwise the place checked again, and the show.
+  -- Whether the page was asked to show.
+  local function show(v)
+    if v == false then
+      pg.plog(P, "open answered false — nothing shown")
+      return false
+    end
+    local still, why = o:stillHere(mark, { place = true })
+    if not still then
+      pg.plog(P, "not shown — %s", tostring(why))
+      return false
+    end
+    pg.showAtKey(P, place)
+    return true
+  end
+  if not P.spec.openLater then
+    local okOpen, v = pcall(P.spec.open, o)
+    if not okOpen then
+      pg.plog(P, "open failed: %s", tostring(v))
+      return
+    end
+    show(v)
+    return
+  end
+  P.openSeq = (P.openSeq or 0) + 1
+  local seq = P.openSeq
+  P.opening = seq
+  local t0 = host.now()
+  local answered = false
+  local function answer(v)
+    if answered then
+      pg.plog(P, "open answered twice — the second answer is ignored")
+      return
+    end
+    answered = true
+    if P.opening ~= seq then
+      pg.plog(P, "open answered %d ms after the key, and the key was pressed again since — not shown", host.now() - t0)
+      return
+    end
+    P.opening = nil
+    if P.trip or P.away then
+      pg.plog(P, "open answered %d ms after the key, with the page in front or a trip under way — not shown again",
+        host.now() - t0)
+      return
+    end
+    pg.plog(P, "open answered %d ms after the key", host.now() - t0)
+    -- Nothing shown, nor waiting to be: the page key's hold, if it had one, goes (pg.fromWindow).
+    if not show(v) and not P.asked and not P.wanted then pg.keyHoldOut(P) end
+  end
+  pg.plog(P, "open answers later — the show waits for its answer")
+  local okOpen, ret = pcall(P.spec.open, o, answer)
   if not okOpen then
-    pg.plog(P, "open failed: %s", tostring(v))
-    return
+    if P.opening == seq then P.opening = nil end
+    answered = true
+    pg.plog(P, "open failed: %s", tostring(ret))
+  elseif ret == false and not answered then
+    -- `false` returned is the answer: nothing shown.
+    answer(false)
   end
-  if v == false then
-    pg.plog(P, "open answered false — nothing shown")
-    return
+end
+
+-- THE PAGE FROM THE WINDOW IN FRONT (since 0.13). The page key with the overlay not in front opens
+-- the page all the same when the window in front is a plug-in window of the page overlay's binding,
+-- with the DAW's panel in it, and the binding's `identify` says the panel shows its plug-in: the
+-- second Mac test of VPS Avenger (2026-10-24) had the key refused in Logic, the keyboard in
+-- Avenger's own drawn view reading as nowhere, until the window was dragged — while the
+-- avenger_control tool opens its panel from the window it finds, not from where the keyboard is.
+-- The group comes up on that panel through a held context, as a trip's arrival does — the window,
+-- the panel, `present` and the gate, and no question of where the keyboard is — and the page opens
+-- as it does from the plug-in. Unlike a trip's arrival `identify` is asked, so that no other
+-- plug-in's window of the DAW opens this page. The hold is the key's: it goes when away ends, and at
+-- once when nothing was shown. True when the key was handled, the page opened or not; false when no
+-- such window is in front, and the key's refusal follows.
+function pg.fromWindow(P)
+  local o = P.owner
+  local a = host.window.active()
+  if not a or P.trip or P.away then return false end
+  local c, entry = nil, nil
+  for _, ctx in ipairs(o.contexts) do
+    if not ctx.held and ctx.panelOf then
+      c, entry = ctx.panelOf(a)
+      if c then break end
+    end
   end
-  local still, why = o:stillHere(mark, { place = true })
-  if not still then
-    pg.plog(P, "not shown — %s", tostring(why))
-    return
+  if not c then return false end
+  P.held = { window = pg.windowPlace(a), entry = entry, keyed = true,
+    origin = { id = c.id, class = c.class, bounds = pg.rectOf(c.bounds), stay = c.stay } }
+  for _, g in ipairs(pg.groupOf(P)) do
+    local base = nil
+    for _, ctx in ipairs(g.contexts) do
+      if not ctx.held then
+        base = ctx
+        break
+      end
+    end
+    if base then
+      local held = pg.heldContextOf(P, base)
+      held.keyed = true
+      table.insert(g.contexts, 1, held)
+    end
   end
-  pg.showAtKey(P, place)
+  for _, g in ipairs(pg.groupOf(P)) do g:_recheck() end
+  if not (o.active and not o.away) then
+    pg.keyHoldOut(P)
+    pg.plog(P, "the page key with the overlay not in front: '%s' is its plug-in's window, and the overlay "
+      .. "did not come up on its panel — not opened", tostring(a.title))
+    return false
+  end
+  pg.plog(P, "the page key with the overlay not in front, in its plug-in's window '%s': the overlay comes "
+    .. "up on the DAW's panel there, and the page opens", tostring(a.title))
+  pg.openPage(P)
+  -- Nothing shown, nor waiting to be: the hold goes, and the ordinary match decides again. A later
+  -- answer of `open`'s (openLater) still to come keeps it until then.
+  if not P.asked and not P.wanted and not P.opening then pg.keyHoldOut(P) end
+  return true
+end
+
+-- The page key's hold out of the group (pg.fromWindow): its held contexts, and the place while it is
+-- still the key's. Looked at again on the next turn. Idempotent.
+function pg.keyHoldOut(P)
+  if P.held and P.held.keyed then P.held = nil end
+  for _, g in ipairs(pg.groupOf(P)) do
+    local had = false
+    for i = #g.contexts, 1, -1 do
+      if g.contexts[i].keyed then
+        table.remove(g.contexts, i)
+        had = true
+      end
+    end
+    if had then recheckOnNextTurn(g) end
+  end
 end
 
 -- The page key (§2.2): the recovery first, then the first case that applies.
@@ -10112,6 +11720,7 @@ function pg.keyPressed(P)
     pg.plog(P, "the page key in the plug-in: the page opens")
     return pg.openPage(P)
   end
+  if not o.active and pg.fromWindow(P) then return end
   pg.plog(P, "the page key with the overlay not in front — in front: %s", frontName(host.window.active()))
   pg.say(P.spec.notHere or (tostring(o.label) .. " is not in front; its page opens from there."), true)
 end
@@ -10139,24 +11748,26 @@ function pg.pageReady(P)
   pg.hookCall(P, "onReady", P.spec.onReady, P.owner)
 end
 
-function pg.pageClosed(P, why)
-  if why == "failed" then
+-- The page's onClose(how, err): `how` "user" or "failed", the error value beside "failed", both
+-- handed on to the module's own onClose.
+function pg.pageClosed(P, how, err)
+  if how == "failed" then
     P.ready = false
     P.preparing = false
   end
   local t = P.trip
   if t then
-    pg.plog(P, "the page closed (%s) — trip '%s' ends", tostring(why), t.label)
+    pg.plog(P, "the page closed (%s) — trip '%s' ends", tostring(how), t.label)
     pg.giveUp(P, t, "page closed", true)
-  elseif why == "user" and P.away and P.stage == "page" and P.held then
+  elseif how == "user" and P.away and P.stage == "page" and P.held then
     -- The host has hidden the page and given the front back: the way back, as at the key.
     local okF, accepted = pcall(host.window.focus, P.held.origin.id)
     pg.startReturn(P)
     pg.plog(P, "the page closed by the user: the way back, control id %s asked to the front: %s",
       tostring(P.held.origin.id), (okF and accepted == true) and "accepted" or "declined")
   end
-  if why == "failed" and P.away and not pg.pageHasKeyboard(P) then pg.awayByFront(P, "the page failed") end
-  pg.hookCall(P, "onClose", P.spec.onClose, P.owner, why)
+  if how == "failed" and P.away and not pg.pageHasKeyboard(P) then pg.awayByFront(P, "the page failed") end
+  pg.hookCall(P, "onClose", P.spec.onClose, P.owner, how, handOn("o-addpage", "host-gui-webview", err))
 end
 
 -- The page built before it is wanted (page:prepare), on the module's turn after the page's overlay
@@ -10171,15 +11782,15 @@ function pg.preparePage(P)
     return
   end
   local t0 = host.now()
-  local ok, why = P.page:prepare()
+  local ok, err = P.page:prepare()
   local ms = host.now() - t0
   if ok then
     pg.plog(P, "prepared: ready already (the call took %d ms)", ms)
-  elseif why == "not ready yet" then
+  elseif err ~= nil and err.code == host.errors.NOT_READY then
     pg.plog(P, "prepared: building (the call took %d ms)", ms)
   else
     P.prepareFailed = true
-    pg.plog(P, "not prepared (%s, the call took %d ms); the page key builds it from now on", tostring(why), ms)
+    pg.plog(P, "not prepared (%s, the call took %d ms); the page key builds it from now on", tostring(err), ms)
   end
 end
 
@@ -10231,7 +11842,9 @@ function pages.stayWatch(a)
   if a.title ~= stay.title then
     endStayNow()
     pg.plog(P, "the plug-in's window came forward titled '%s' — another plug-in; the stay ends", tostring(a.title))
-    if t and t.live then pg.giveUp(P, t, "gone") end
+    if t and t.live then
+      pg.giveUp(P, t, "gone", false, fail("window_gone", ("it came forward titled '%s'"):format(tostring(a.title))))
+    end
     return
   end
   if a.client and (a.client.w ~= stay.cw or a.client.h ~= stay.ch) then
@@ -10293,6 +11906,7 @@ local ADD_PAGE_FIELDS = {
   { "describe", "function" }, { "key", "string" }, { "open", "function" }, { "onMessage", "function" },
   { "notHere", "string", true }, { "onReady", "function", true }, { "onClose", "function", true },
   { "onShown", "function", true }, { "onBack", "function", true }, { "prime", "table", true },
+  { "openLater", "boolean", true },
 }
 local PAGE_METHODS = { "show", "hide", "post", "isShown", "prepare", "close" }
 
@@ -10303,7 +11917,7 @@ function pg.describePage(P)
   local handlers = {
     message = function(m) pg.pageMessage(P, m) end,
     ready = function() pg.pageReady(P) end,
-    close = function(why) pg.pageClosed(P, why) end,
+    close = function(how, err) pg.pageClosed(P, how, err) end,
   }
   local reads = { message = 0, ready = 0, close = 0 }
   local on = setmetatable({}, {
@@ -10350,8 +11964,8 @@ function Overlay:addPage(spec)
   for _, f in ipairs(ADD_PAGE_FIELDS) do known[f[1]] = true end
   for k in pairs(spec) do
     if not known[k] then
-      error(("overlay '%s': addPage has no field '%s' (it has describe, key, open, onMessage, notHere, "
-        .. "onReady, onClose, onShown, onBack and prime)"):format(who, tostring(k)), 2)
+      error(("overlay '%s': addPage has no field '%s' (it has describe, key, open, openLater, onMessage, "
+        .. "notHere, onReady, onClose, onShown, onBack and prime)"):format(who, tostring(k)), 2)
     end
   end
   for _, f in ipairs(ADD_PAGE_FIELDS) do
@@ -10384,12 +11998,14 @@ function Overlay:addPage(spec)
     host.window.onFocus(pg.pageEvent)
   end
   -- No `foreground` option: a key matched in the keyboard hook was accepted every time (W2), and
-  -- that option may go (hotkey.md).
-  local ok, id = pcall(host.hotkey.register, spec.key, function() pg.keyPressed(P) end)
-  if ok then
-    P.key.id = id
-  else
+  -- that option may go (hotkey.md). A claim that is not held now — another program or module holds
+  -- the chord — is kept, as the host tries it again; one the host will not make is logged alike.
+  local ok, id, err = pcall(host.hotkey.register, spec.key, function() pg.keyPressed(P) end)
+  if not ok then
     pg.plog(P, "the page key %s is not registered: %s", spec.key, tostring(id))
+  else
+    P.key.id = id
+    if err ~= nil then pg.plog(P, "the page key %s is not registered: %s", spec.key, tostring(err)) end
   end
   return P.page
 end
@@ -10405,7 +12021,7 @@ end
 
 local IN_PLUGIN_FIELDS = { label = true, act = true, after = true, onGiveUp = true }
 
--- O:inPlugin(spec) -> true | false, why. See the section's head, and docs/api/overlay.md.
+-- O:inPlugin(spec) -> true | false, err. See the section's head, and docs/api/overlay.md.
 function Overlay:inPlugin(spec)
   local who = tostring(self.label)
   if type(spec) ~= "table" then
@@ -10426,23 +12042,26 @@ function Overlay:inPlugin(spec)
     error(("overlay '%s': inPlugin's `onGiveUp` must be a function or nil, got %s"):format(who, type(spec.onGiveUp)), 2)
   end
   local P = pg.pageOrRaise(self, "inPlugin")
-  local function refused(why)
-    pg.plog(P, "trip '%s' not started — %s", spec.label, why)
-    return false, why
+  local function refused(word, err)
+    pg.plog(P, "trip '%s' not started — %s", spec.label, word)
+    return false, err
   end
-  if P.trip then return refused("busy") end
-  if not pg.pageHasKeyboard(P) then return refused("not in front") end
+  if P.trip then return refused("busy", fail("trip_busy")) end
+  if not pg.pageHasKeyboard(P) then return refused("not in front", fail("page_not_in_front")) end
   pg.recover(P)
-  if not P.held then return refused("nothing held") end
-  if pg.goneWhy(P) then return refused("gone") end
-  local okF, accepted = pcall(host.window.focus, P.held.origin.id)
+  if not P.held then return refused("nothing held", fail("nothing_held")) end
+  local gone = pg.goneWhy(P)
+  if gone then return refused("gone", fail("window_gone", gone)) end
+  local okF, accepted, ferr = pcall(host.window.focus, P.held.origin.id)
   if not (okF and accepted == true) then
     -- On a Mac a DAW that quit has its handles forgotten: nothing of it is listed any more.
     if host.os.current == "macos" then
       local okL, list = pcall(host.window.list, { pids = { P.held.window.pid } })
-      if okL and type(list) == "table" and #list == 0 then return refused("gone") end
+      if okL and type(list) == "table" and #list == 0 then
+        return refused("gone", fail("window_gone", "nothing of its application is listed any more"))
+      end
     end
-    return refused("declined")
+    return refused("declined", handOn("o-inplugin", "host-window-focus", pg.notBrought(okF, accepted, ferr)))
   end
   local now = host.now()
   local t = setmetatable({
@@ -10456,29 +12075,39 @@ function Overlay:inPlugin(spec)
   host.timer.after(TRIP_LOOK_MS, function()
     if P.trip == t and t.live and t.stage == "forward" then
       pg.plog(P, "trip '%s': the plug-in's window did not come within %d ms", t.label, TRIP_LOOK_MS)
-      pg.giveUp(P, t, "not in front")
+      pg.giveUp(P, t, "not in front", false, fail("not_come", nil, TRIP_LOOK_MS))
     end
   end)
   return true
 end
 
--- O:pageBack() -> true | false, why: the way back. Raises only for an overlay whose group has no page.
+-- O:pageBack() -> true | false, err: the way back. Raises only for an overlay whose group has no page.
 function Overlay:pageBack()
   return pg.backTo(pg.pageOrRaise(self, "pageBack"))
 end
 
--- O:pageKey(spec) -> true | false, why: another page key, for a setting. The old one stays when the
--- new one is refused.
+-- O:pageKey(spec) -> true | false, err: another page key, for a setting. The old one stays when the
+-- new one is refused — and when the host makes the claim but cannot hold it now (`id, err`), which
+-- is let go again at once: a page key that does nothing is no key. A spec that is not a string
+-- raises: the argument alone decides.
 function Overlay:pageKey(spec)
   local P = pg.pageOrRaise(self, "pageKey")
-  if type(spec) ~= "string" then return false, "parse" end
-  local refused = hotkeyRefusal(spec)
-  if refused then return false, refused end
-  for _, o in ipairs(pg.groupOf(P)) do
-    if pg.hotkeyClash(o, spec) then return false, "a control's hotkey" end
+  if type(spec) ~= "string" then
+    error(("overlay '%s': pageKey takes a key spec, a string, got %s"):format(tostring(self.label), type(spec)), 2)
   end
-  local ok, id = pcall(host.hotkey.register, spec, function() pg.keyPressed(P) end)
-  if not ok then return false, "refused: " .. tostring(id) end
+  local refused = hotkeyRefusal(spec)
+  if refused then return false, fail("key_" .. refused, nil, spec) end
+  for _, o in ipairs(pg.groupOf(P)) do
+    local hit = pg.hotkeyClash(o, spec)
+    if hit then return false, fail("key_clash", nil, spec, hit, tostring(o.label)) end
+  end
+  local ok, id, err = pcall(host.hotkey.register, spec, function() pg.keyPressed(P) end)
+  if not ok then return false, fail("register_raised", nil, spec, tostring(id)) end
+  if err ~= nil then
+    if id ~= nil then host.hotkey.unregister(id) end
+    pg.plog(P, "the page key stays %s: %s is not held — %s", tostring(P.key.spec), spec, tostring(err))
+    return false, handOn("o-pagekey", "host-hotkey-register", err)
+  end
   if P.key.id ~= nil then host.hotkey.unregister(P.key.id) end
   pg.plog(P, "the page key is %s now, was %s", spec, tostring(P.key.spec))
   P.key = { spec = spec, id = id }
@@ -10775,11 +12404,15 @@ function Overlay:_calibrationPlaces(c)
   return table.concat(out)
 end
 
+-- The calibration and capture methods below answer true, or false and an error value: the
+-- overlay not active, nothing to place or no control to take, or host.screen.save's own error, the
+-- file not written; calibrationVerify answers its count, or nil and one. The calibration keys drop
+-- the answer: each method has logged what it did.
 function Overlay:calibrationShot()
   local o = self:origin()
   if not (o and o.client and o.bounds) then
     host.log.info("[calibrate] no active origin")
-    return false
+    return false, fail("no_origin")
   end
   local marks, points, openers = calibrationMarks(self)
   -- The pixel under every crosshair, the controls' and the openers', in one read of the screen:
@@ -10843,7 +12476,7 @@ function Overlay:calibrationShot()
   local region = calibrationRegion(o, marks)
   local stem = shotPath(self.label)
   local path = host.path("calibration/" .. stem .. ".png")
-  local ok = host.screen.saveMarked(path, { region = region, marks = marks })
+  local ok, err = host.screen.saveMarked(path, { region = region, marks = marks })
   -- The SAME frame without the crosshairs. They are drawn over the very thing a control
   -- points at, which is fine for a hotspot and destroys the evidence for an image-matched
   -- one: measuring why a slider's thumb had stopped matching meant reading its knob through
@@ -10880,7 +12513,8 @@ function Overlay:calibrationShot()
   for _, l in ipairs(calibrationContext(o)) do host.log.info("[calibrate]" .. l) end
   for _, l in ipairs(calibrationUia(o)) do host.log.info("[calibrate]" .. l) end
   for _, l in ipairs(lines) do host.log.info("[calibrate]" .. l) end
-  return ok == true
+  if ok == true then return true end
+  return false, handOn("o-calibrationshot", "host-screen-savemarked", err)
 end
 
 -- The MENU SHOTS, in a calibrating run: a control with `opensMenu` was activated, so its menu
@@ -11020,15 +12654,17 @@ end
 -- The capture is asked for here — one snapshot with a callback, since the menu tick's pass that sees the menu
 -- cannot wait for a picture — and `andThen(write)` runs in its answer, or at once when it cannot be
 -- asked: the caller clicks the item there, after the picture, and runs `write`, which writes the
--- PNG, on a later pass.
-function Overlay:_pickShot(c, m, x, y, andThen)
+-- PNG, on a later pass. A submenu's item (`suffix` "-submenu-item") is pictured the same way, in its
+-- submenu, as `<overlay>-<control>-submenu-item.png`.
+function Overlay:_pickShot(c, m, x, y, andThen, suffix)
   local who, what = tostring(self.label), tostring(c and c.label or "control")
+  suffix = suffix or "-menu-item"
   local pad = 12
   local region = { m.x - pad, m.y - pad, m.x + m.w + pad, m.y + m.h + pad }
-  local stem = shotPath(who .. "-" .. what, "-menu-item")
+  local stem = shotPath(who .. "-" .. what, suffix)
   local function writer(snap, why)
     return function()
-      local path = host.path("calibration/" .. stem .. "-menu-item.png")
+      local path = host.path("calibration/" .. stem .. suffix .. ".png")
       local ok = false
       if snap then
         local okc, saved, reason = pcall(host.screen.saveMarked, path,
@@ -11036,8 +12672,9 @@ function Overlay:_pickShot(c, m, x, y, andThen)
         ok, why = okc and saved == true, okc and reason or saved
         pcall(snap.release, snap)
       end
-      host.log.info(("[calibrate] '%s' '%s': menu item shot, (%d,%d)-(%d,%d), the item marked at "
-        .. "(%d,%d) -> %s (%s)"):format(who, what, region[1], region[2], region[3], region[4], x, y,
+      host.log.info(("[calibrate] '%s' '%s': %s shot, (%d,%d)-(%d,%d), the item marked at "
+        .. "(%d,%d) -> %s (%s)"):format(who, what, suffix == "-menu-item" and "menu item" or "submenu item",
+        region[1], region[2], region[3], region[4], x, y,
         path, ok and "true" or ("false: " .. tostring(why or "no reason given"))))
     end
   end
@@ -11050,41 +12687,61 @@ end
 
 -- Crops `size` pixels around the FOCUSED control and writes it as a template. The size a
 -- template wants is the thing that distinguishes it plus a little of its surroundings —
--- too tight matches everywhere, too loose breaks when anything near it changes.
+-- too tight matches everywhere, too loose breaks when anything near it changes. Active only, as
+-- the capture methods are: an overlay not in front would be cropped from the origin it last had.
 function Overlay:calibrationCrop(size)
+  if not self.active then
+    host.log.info("[calibrate] the overlay is not active, so nothing is cropped")
+    return false, fail("not_active")
+  end
   local c = self.controls[self.focus]
-  if not c then return false end
+  if not c then return false, fail("no_focus") end
   local x, y = calibrationPoint(self, c)
   if not x then
     host.log.info("[calibrate] focused control has no position to crop around")
-    return false
+    return false, fail("no_position")
   end
   local half = math.floor((size or 28) / 2)
   local name = string.gsub(tostring(c.label or "control"), "[^%w]", "-")
   local path = host.path("calibration/" .. name .. ".png")
-  local ok = host.screen.save(path, { region = { x - half, y - half, x + half, y + half } })
+  local ok, err = host.screen.save(path, { region = { x - half, y - half, x + half, y + half } })
   host.log.info(string.format(
     "[calibrate] cropped %s around (%d,%d) -> %s (%s)", tostring(c.label), x, y, path, tostring(ok)
   ))
-  return ok == true
+  if ok == true then return true end
+  return false, handOn("o-calibrationcrop", "host-screen-save", err)
 end
 
 -- Counts every match of the focused control's template across the coordinate window.
 -- Exactly one is what you want before clicking it blindly; two means it will eventually
--- click the wrong one, and none means the control silently never fires.
+-- click the wrong one, and none means the control silently never fires. A crop never written is
+-- answered, not raised: it is calibration output, not part of the runtime's package, which a
+-- search raises for (a control's own images are its module's, and still raise when missing).
 function Overlay:calibrationVerify()
   local c = self.controls[self.focus]
   local o = self:origin()
-  if not (c and o and o.client and o.bounds) then return false end
+  if not c then return nil, fail("no_focus") end
+  if not (o and o.client and o.bounds) then return nil, fail("no_origin") end
   local image = c.onImage or c.offImage
   if not image then
     local name = string.gsub(tostring(c.label or "control"), "[^%w]", "-")
-    image = host.path("calibration/" .. name .. ".png")
+    local crop = "calibration/" .. name .. ".png"
+    image = host.path(crop)
+    if not host.resource.exists(crop) then
+      host.log.info(string.format("[calibrate] %s: no matches counted — no crop of it at %s", tostring(c.label), image))
+      return nil, fail("no_crop", nil, tostring(c.label), image)
+    end
   end
-  local hits = host.screen.imageSearchAll(image, {
+  local hits, err = host.screen.imageSearchAll(image, {
     region = { o.client.x, o.client.y, o.client.x + o.bounds.w, o.client.y + o.bounds.h },
     tolerance = 8,
   })
+  -- Not looked: the search's own error, not a count of none.
+  if err ~= nil then
+    host.log.info(string.format("[calibrate] %s: no matches counted for %s — %s", tostring(c.label),
+      tostring(image), tostring(err)))
+    return nil, handOn("o-calibrationverify", "host-screen-imagesearchall", err)
+  end
   host.log.info(string.format(
     "[calibrate] %s: %d match(es) for %s", tostring(c.label), #hits, tostring(image)
   ))
@@ -11102,25 +12759,26 @@ end
 function Overlay:captureControl(label, path)
   if not self.active then
     host.log.info("captureControl: overlay not active")
-    return false
+    return false, fail("not_active")
   end
   for _, c in ipairs(self.controls) do
     if c.region and c.label == label then
       local region, why = regionOf(self, c)
       if not region then
         host.log.info("captureControl '" .. tostring(label) .. "': no region now (" .. tostring(why) .. ")")
-        return false
+        return false, why
       end
-      local ok = host.screen.save ~= nil and host.screen.save(path, { region = region })
+      local ok, err = host.screen.save(path, { region = region })
       host.log.info(string.format(
         "captureControl '%s' region=(%d,%d,%d,%d) -> %s ok=%s",
         label, region[1], region[2], region[3], region[4], path, tostring(ok)
       ))
-      return ok == true
+      if ok == true then return true end
+      return false, handOn("o-capturecontrol", "host-screen-save", err)
     end
   end
   host.log.info("captureControl: no control labelled '" .. tostring(label) .. "' with a region")
-  return false
+  return false, fail("no_control", nil, tostring(label))
 end
 
 -- Like captureControl but for an arbitrary origin-relative region {x1,y1,x2,y2} — a
@@ -11128,18 +12786,19 @@ end
 function Overlay:captureRegion(region, path)
   if not self.active then
     host.log.info("captureRegion: overlay not active")
-    return false
+    return false, fail("not_active")
   end
   local r, why = placeRect(self, nil, region)
   if not r then
     host.log.info("captureRegion: cannot be placed now (" .. tostring(why) .. ")")
-    return false
+    return false, why
   end
-  local ok = host.screen.save ~= nil and host.screen.save(path, { region = r })
+  local ok, err = host.screen.save(path, { region = r })
   host.log.info(string.format(
     "captureRegion (%d,%d,%d,%d) -> %s ok=%s", r[1], r[2], r[3], r[4], path, tostring(ok)
   ))
-  return ok == true
+  if ok == true then return true end
+  return false, handOn("o-captureregion", "host-screen-save", err)
 end
 
 -- Captures the WHOLE active plugin control (its client rect) to `path` — the full
@@ -11147,17 +12806,18 @@ end
 function Overlay:captureFull(path)
   if not self.active then
     host.log.info("captureFull: overlay not active")
-    return false
+    return false, fail("not_active")
   end
   local o = self:origin()
-  if not o or not o.client or not o.bounds then return false end
+  if not o or not o.client or not o.bounds then return false, fail("no_origin") end
   local r = { o.client.x, o.client.y, o.client.x + o.bounds.w, o.client.y + o.bounds.h }
-  local ok = host.screen.save ~= nil and host.screen.save(path, { region = r })
+  local ok, err = host.screen.save(path, { region = r })
   host.log.info(string.format(
     "captureFull client=(%d,%d) bounds=%dx%d -> %s ok=%s",
     o.client.x, o.client.y, o.bounds.w, o.bounds.h, path, tostring(ok)
   ))
-  return ok == true
+  if ok == true then return true end
+  return false, handOn("o-capturefull", "host-screen-save", err)
 end
 
 -- Dev calibration: dump a content-frame-exact shot of the whole plugin content
@@ -11165,15 +12825,21 @@ end
 -- without O:scale; a scaled one's picture is the authored rectangle placed through the scale, so
 -- its pixels are authored coordinates times the factor) plus a small box around every positioned
 -- control, into `dir` (an absolute path), so re-derived coordinates can be verified against the
--- live plugin in one shot. Skips rawOrigin (chrome-frame) controls. Active only.
+-- live plugin in one shot. Skips rawOrigin (chrome-frame) controls. Active only. Every shot is
+-- tried; the first that was not written is the answer, `false, err`, as captureRegion gave it.
 function Overlay:captureAll(dir)
   if not self.active then
     host.log.info("captureAll: overlay not active")
-    return false
+    return false, fail("not_active")
   end
   local ox, oy = originOf(self)
   host.log.info(string.format("captureAll: content origin=(%d,%d) -> %s", ox, oy, dir))
-  self:captureRegion({ 0, 0, 640, 430 }, dir .. "/content-full.png")
+  local firstErr
+  local function shot(region, path)
+    local ok, err = self:captureRegion(region, path)
+    if not ok and firstErr == nil then firstErr = err end
+  end
+  shot({ 0, 0, 640, 430 }, dir .. "/content-full.png")
   for _, c in ipairs(self.controls) do
     if c.label and c.label ~= "" and not c.rawOrigin then
       local cx, cy
@@ -11185,10 +12851,11 @@ function Overlay:captureAll(dir)
       end
       if cx then
         local safe = string.gsub(c.label, "[^%w]", "_")
-        self:captureRegion({ cx - 34, cy - 26, cx + 34, cy + 26 }, string.format("%s/ctl-%s.png", dir, safe))
+        shot({ cx - 34, cy - 26, cx + 34, cy + 26 }, string.format("%s/ctl-%s.png", dir, safe))
       end
     end
   end
+  if firstErr ~= nil then return false, firstErr end
   return true
 end
 

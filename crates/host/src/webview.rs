@@ -17,10 +17,13 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-/// Every answer `show` gives instead of `true`, and the words it gives it in.
+use crate::errors::{common, gui, HostError, Reason};
+
+/// Every answer `show` gives instead of `true`, and the error value it gives it with
+/// ([`Refusal::error`]).
 ///
-/// The words are the API: a module compares them, so they are fixed strings and not messages.
-/// What went wrong in detail is in the log.
+/// A module compares the error value's code; its message is the words a module was given here
+/// before the codes, word for word. What went wrong in detail is in the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// A headless run has no window system to show anything in.
@@ -45,23 +48,31 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub fn reason(self) -> &'static str {
+    /// Its Reason in the host's table (errors.rs).
+    pub fn reason(self) -> &'static Reason {
         match self {
-            Refusal::Headless => "headless",
-            Refusal::Unsupported => "not supported on this platform yet",
-            Refusal::NotReady => "not ready yet",
-            Refusal::RuntimeMissing => "WebView2 runtime not installed",
-            Refusal::BuildFailed => "could not be built",
-            Refusal::Declined => "declined by the system",
-            Refusal::NoRoom => "no room beside the rectangle to avoid",
+            Refusal::Headless => &gui::HEADLESS,
+            Refusal::Unsupported => &common::NOT_YET,
+            Refusal::NotReady => &gui::NOT_READY,
+            Refusal::RuntimeMissing => &gui::RUNTIME_MISSING,
+            Refusal::BuildFailed => &gui::BUILD_FAILED,
+            Refusal::Declined => &common::DECLINED,
+            Refusal::NoRoom => &gui::NO_ROOM,
         }
+    }
+
+    /// The error value `show` answers it with, beside `false`.
+    pub fn error(self) -> HostError {
+        HostError::of(self.reason())
     }
 }
 
-/// What a successful `show` adds as its second value when there was no room beside `avoid` and
-/// the page was put over part of it ([`Placement::Over`]). Its only note: every other success
-/// answers `true` alone.
-pub const OVER: &str = "over the rectangle to avoid";
+/// What a successful `show` gives beside its `true` when there was no room beside `avoid` and the
+/// page was put over part of it ([`Placement::Over`]): a partial answer, `true, err` with
+/// `too_large` (docs/api/errors.md). Every other success answers `true` alone.
+pub fn over() -> HostError {
+    HostError::of(&gui::OVER)
+}
 
 /// Whether a show whose page went over `avoid` ([`Placement::Over`]) ends with the page hidden,
 /// and with which refusal: kept only when the page ends in front — `focus`, and not `declined` by
@@ -273,8 +284,9 @@ pub enum PageEvent {
     /// engine's word for it, for the log.
     LoadFailed { page: u64, build: u64, why: String },
     /// The window went away without the module asking: `"user"` (its close box), or `"failed"`
-    /// (its browser or renderer process ended, or the page's script closed its web view).
-    Closed { page: u64, build: u64, why: &'static str },
+    /// (its browser or renderer process ended, or the page's script closed its web view). `detail`
+    /// says which, for a failure: the `detail` of the error value `onClose` gets beside it.
+    Closed { page: u64, build: u64, why: &'static str, detail: Option<String> },
 }
 
 /// The URL scheme a module's pages are served under, and with it the page's origin — one per
@@ -954,8 +966,9 @@ pub struct Words {
 }
 
 /// The script the host puts into every page before the page's own: `platform.post(value)` to
-/// send the module a value, and `platform.onmessage = function (value) … end` to receive what
-/// the module posts. It hides which engine carries the messages (WebView2's `chrome.webview` on
+/// send the module a value, `platform.onmessage = function (value) … end` to receive what
+/// the module posts, and `platform.errors`, the codes of an error value the module posts
+/// ([`errors_script`]). It hides which engine carries the messages (WebView2's `chrome.webview` on
 /// Windows, a function only the host calls on a Mac), so a page is written once.
 ///
 /// Messages the module posts before the page has set `onmessage` wait for it, up to the same
@@ -967,9 +980,13 @@ pub struct Words {
 /// window empty, and a page is closed by its module (`page:close()`), not by itself. Should a
 /// page get round this, the host treats it as a page that failed (webview_win.rs).
 ///
+/// `platform.post` answers too: `{ ok: true }`, or at once `too_large` for a message the host would
+/// drop where it arrives ([`post_script`]).
+///
 /// Built from parts the two engines share, so the one cannot drift from the other; Windows' is
-/// the very script stage 1 shipped, byte for byte (a test holds it to that), so no page of the
-/// Windows probe sees a change. WebKit's adds two things:
+/// the very script stage 1 shipped, byte for byte but for what the typed errors added —
+/// `platform.errors` and `post`'s answer (a test holds it to that) — so a page of the Windows probe
+/// that reads neither sees no change. WebKit's adds two things:
 ///
 /// - **The host's messages** come through `window.__platformDeliver(json)`, which only the host
 ///   calls ([`WEBKIT_DELIVER`]): a function the page cannot replace, with the message as an
@@ -987,7 +1004,6 @@ pub struct Words {
 ///   with VoiceOver's "keyboard focus follows the VoiceOver cursor", the user's own navigation
 ///   moves the page's focus with no key reaching the page. Events only; no timer decides anything.
 pub fn platform_shim(engine: Engine) -> String {
-    let cap = MAX_QUEUED_POSTS;
     let mut s = String::from(SHIM_HEAD);
     match engine {
         Engine::WebView2 => {
@@ -995,24 +1011,93 @@ pub fn platform_shim(engine: Engine) -> String {
                 "  const ipc = window.ipc;\n  const channel = window.chrome && window.chrome.webview;\n  if (!ipc || !channel) return;\n",
             );
             s.push_str(SHIM_HANDLER);
-            s.push_str(&format!(
-                "  channel.addEventListener(\"message\", (event) => {{\n    if (handler) hand(event.data);\n    else if (waiting.length < {cap}) waiting.push(event.data);\n  }});\n"
-            ));
+            s.push_str(&shim_wait());
+            s.push_str(
+                "  channel.addEventListener(\"message\", (event) => {\n    if (handler) hand(event.data);\n    else wait(event.data);\n  });\n",
+            );
         }
         #[cfg(any(test, target_os = "macos"))]
         Engine::WebKit => {
             s.push_str("  const ipc = window.ipc;\n  if (!ipc) return;\n");
             s.push_str(SHIM_HANDLER);
-            s.push_str(&format!(
-                "  const take = (value) => {{\n    if (handler) hand(value);\n    else if (waiting.length < {cap}) waiting.push(value);\n  }};\n"
-            ));
+            s.push_str(&shim_wait());
+            s.push_str("  const take = (value) => {\n    if (handler) hand(value);\n    else wait(value);\n  };\n");
             s.push_str("  Object.defineProperty(window, \"__platformDeliver\", { value: (text) => take(JSON.parse(text)) });\n");
             s.push_str(SHIM_WEBKIT_FOCUS);
         }
     }
+    s.push_str(&errors_script());
+    s.push_str(&post_script());
     s.push_str(SHIM_TAIL);
     s
 }
+
+/// `platform.errors`: the codes of the host's error values, `NOT_READY: "not_ready"` and the rest,
+/// made from [`Code::ALL`](crate::errors::Code::ALL), so a page compares `m.error.code` with the
+/// same constants a module compares with `host.errors` (docs/api/errors.md). Frozen, behind a proxy
+/// that throws for a name it does not have, as `host.errors` raises. A symbol is no name, and
+/// neither are the four names JavaScript itself asks an object for — `then` (`await`, an async
+/// function's return), `toJSON` (`JSON.stringify`), `toString` and `valueOf` (a conversion) —
+/// which read as `undefined`, as on any object without them.
+fn errors_script() -> String {
+    let codes: Vec<String> =
+        crate::errors::Code::ALL.iter().map(|c| format!("{}: \"{}\"", c.constant(), c.as_str())).collect();
+    SHIM_ERRORS.replacen("CODES", &codes.join(", "), 1)
+}
+
+/// [`errors_script`]'s text, `CODES` standing for the list.
+const SHIM_ERRORS: &str = r#"  const codes = Object.freeze(Object.assign(Object.create(null), { CODES }));
+  const asked = ["then", "toJSON", "toString", "valueOf"];
+  const errors = new Proxy(codes, {
+    get: (target, name) => {
+      if (typeof name !== "string" || name in target || asked.includes(name)) return target[name];
+      throw new TypeError("platform.errors has no '" + name + "'; the codes are " + Object.keys(target).join(", "));
+    },
+  });
+"#;
+
+/// What `platform.post` answers in the page for a message the host would drop where it arrives —
+/// JSON text of more than [`MAX_MESSAGE_BYTES`] bytes, as the host counts them, in UTF-8 — at once,
+/// with nothing sent: `{ ok: false, error: { code: "too_large", message } }`, the code and the
+/// message the host's (`errors::gui::PAGE_MESSAGE_TOO_LARGE`), the size put in. `null` for any
+/// other: `post` sends it and answers `{ ok: true }` ([`SHIM_TAIL`]). A text of at most a third of
+/// the limit in UTF-16 units is short enough without being counted, since no unit takes more than
+/// three bytes in UTF-8; only a longer one is encoded to be counted.
+fn post_script() -> String {
+    let reason = &crate::errors::gui::PAGE_MESSAGE_TOO_LARGE;
+    let (before, after) = reason.message.split_once('…').expect("the size is the message's one formatted part");
+    SHIM_POST
+        .replace("MOST", &MAX_MESSAGE_BYTES.to_string())
+        .replacen("CODE", &js_string(reason.code.as_str()), 1)
+        .replacen("BEFORE", &js_string(before), 1)
+        .replacen("AFTER", &js_string(after), 1)
+}
+
+/// `s` as a JavaScript string literal, every character outside printable ASCII escaped, so the
+/// script is plain ASCII whatever the message holds.
+fn js_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for unit in s.encode_utf16() {
+        match unit {
+            0x22 => out.push_str("\\\""),
+            0x5c => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(char::from(unit as u8)),
+            other => out.push_str(&format!("\\u{other:04x}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// [`post_script`]'s text: `MOST` the limit, `CODE`, `BEFORE` and `AFTER` the code and the
+/// message's two parts, as string literals.
+const SHIM_POST: &str = r#"  const tooLarge = (text) => {
+    if (typeof text !== "string" || text.length * 3 <= MOST) return null;
+    const bytes = new TextEncoder().encode(text).length;
+    if (bytes <= MOST) return null;
+    return { ok: false, error: { code: CODE, message: BEFORE + bytes + AFTER } };
+  };
+"#;
 
 /// The start of every [`platform_shim`]: the top frame only, once, and `window.close()` made to do
 /// nothing.
@@ -1024,6 +1109,30 @@ const SHIM_HEAD: &str = r#"(() => {
   } catch (err) {}
 "#;
 
+/// The shim's `note` to the host's log, through the page's own message channel behind
+/// [`SHIM_NOTE`], and `wait`, which keeps a message of the module's that came before `onmessage` was
+/// set: at most [`MAX_QUEUED_POSTS`], the cap the host keeps. One past them is dropped, and said —
+/// once, at the first drop since `onmessage` last took what waited, and then as a count when it
+/// takes them ([`SHIM_TAIL`]): one line in the log for a run of drops, not one per message.
+fn shim_wait() -> String {
+    format!(
+        r#"  const note = (text) => {{
+    try {{ ipc.postMessage("\u0001platform: " + text); }} catch (err) {{}}
+  }};
+  let dropped = 0;
+  const wait = (value) => {{
+    if (waiting.length < {cap}) {{
+      waiting.push(value);
+    }} else {{
+      if (dropped === 0) note("a message of the module's was dropped: {cap} wait already for platform.onmessage, the most that wait");
+      dropped += 1;
+    }}
+  }};
+"#,
+        cap = MAX_QUEUED_POSTS
+    )
+}
+
 /// The handler `onmessage` sets, the messages waiting for it, and the call that keeps one
 /// handler's error from stopping the next message.
 const SHIM_HANDLER: &str = r#"  let handler = null;
@@ -1034,12 +1143,9 @@ const SHIM_HANDLER: &str = r#"  let handler = null;
 "#;
 
 /// WebKit's: the keyboard put back in the page and the guard (see [`platform_shim`]). Its notes
-/// go to the host's log through the page's own message channel, behind [`SHIM_NOTE`].
+/// go to the host's log through `note` ([`shim_wait`]).
 #[cfg(any(test, target_os = "macos"))]
-const SHIM_WEBKIT_FOCUS: &str = r#"  const note = (text) => {
-    try { ipc.postMessage("\u0001platform: " + text); } catch (err) {}
-  };
-  let last = null;
+const SHIM_WEBKIT_FOCUS: &str = r#"  let last = null;
   let armed = false;
   let lost = false;
   const usable = (el) => !!el && el.isConnected && el !== document.body && el.getClientRects().length > 0;
@@ -1073,12 +1179,23 @@ const SHIM_WEBKIT_FOCUS: &str = r#"  const note = (text) => {
   window.addEventListener("focus", () => { restore(); });
 "#;
 
-/// The end of every [`platform_shim`]: the `platform` object itself, frozen.
+/// The end of every [`platform_shim`]: the `platform` object itself, frozen. `post` answers
+/// `{ ok: true }` once the message is handed to the channel, or [`post_script`]'s refusal. A value
+/// `JSON.stringify` writes no text for — a function, a symbol, an object whose `toJSON` answers
+/// `undefined` — throws a `TypeError` with nothing sent: handed on, it reached the channel as
+/// `undefined`, and on a Mac WebKit handed the host a message with no body, on which wry, which
+/// carries the messages, ended the application (page-check, 2026-10-24, on all three of CI's Macs).
 const SHIM_TAIL: &str = r#"  const platform = Object.create(null);
   Object.defineProperties(platform, {
+    errors: { value: errors },
     post: {
       value: (value) => {
-        ipc.postMessage(JSON.stringify(value === undefined ? null : value));
+        const text = JSON.stringify(value === undefined ? null : value);
+        if (text === undefined) throw new TypeError("platform.post: JSON makes no text of this " + typeof value + "; post a value JSON can hold");
+        const refused = tooLarge(text);
+        if (refused) return refused;
+        ipc.postMessage(text);
+        return { ok: true };
       },
     },
     onmessage: {
@@ -1086,6 +1203,10 @@ const SHIM_TAIL: &str = r#"  const platform = Object.create(null);
       set: (fn) => {
         handler = typeof fn === "function" ? fn : null;
         while (handler && waiting.length) hand(waiting.shift());
+        if (handler && dropped > 0) {
+          note(dropped + " message(s) of the module's were dropped in all before platform.onmessage was set");
+          dropped = 0;
+        }
       },
     },
   });
@@ -1106,15 +1227,15 @@ pub const WEBKIT_DELIVER: &str = "return window.__platformDeliver(m);";
 pub const WEBKIT_RESTORE_FOCUS: &str =
     "return window.__platformRestoreFocus ? window.__platformRestoreFocus() : \"not a document of the page's own\";";
 
-/// What a note of the WebKit shim's own begins with, on the page's message channel: a control
-/// character no message of `platform.post` can begin with — that is always `JSON.stringify`'s
-/// text — so the host tells the two apart ([`shim_note`]) and a note never reaches the module.
-#[cfg(any(test, target_os = "macos"))]
+/// What a note of the shim's own begins with, on the page's message channel: a control character
+/// no message of `platform.post` can begin with — that is always `JSON.stringify`'s text — so the
+/// host tells the two apart ([`shim_note`]) and a note never reaches the module.
+#[cfg(any(test, windows, target_os = "macos"))]
 pub const SHIM_NOTE: &str = "\u{1}platform: ";
 
 /// The shim's note in a message the page's channel carried, or `None` for a message of the
 /// page's own.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, windows, target_os = "macos"))]
 pub fn shim_note(text: &str) -> Option<&str> {
     text.strip_prefix(SHIM_NOTE)
 }
@@ -1335,7 +1456,7 @@ mod tests {
             true
         });
         assert_eq!(step, ShowStep::Refuse(Refusal::Headless));
-        assert_eq!(Refusal::Headless.reason(), "headless");
+        assert_eq!(Refusal::Headless.error().message(), "headless");
         // Headless wins over an unsupported platform: a headless Mac says headless.
         assert_eq!(
             l.on_show(Where { headless: true, supported: false }, || true),
@@ -1343,7 +1464,7 @@ mod tests {
         );
         let step = l.on_show(Where { headless: false, supported: false }, || true);
         assert_eq!(step, ShowStep::Refuse(Refusal::Unsupported));
-        assert_eq!(Refusal::Unsupported.reason(), "not supported on this platform yet");
+        assert_eq!(Refusal::Unsupported.error().message(), "not supported on this platform yet");
         assert!(!asked.get(), "the runtime is not asked where no page can be built");
         assert_eq!(l.phase(), Phase::Idle, "nothing was started");
     }
@@ -1393,7 +1514,7 @@ mod tests {
     fn a_missing_runtime_is_asked_again_at_every_show() {
         let mut l = Lifecycle::default();
         assert_eq!(l.on_show(HERE, || false), ShowStep::Refuse(Refusal::RuntimeMissing));
-        assert_eq!(Refusal::RuntimeMissing.reason(), "WebView2 runtime not installed");
+        assert_eq!(Refusal::RuntimeMissing.error().message(), "WebView2 runtime not installed");
         assert_eq!(l.phase(), Phase::Idle);
         // Installed meanwhile: the next show builds.
         assert_eq!(l.on_show(HERE, || true), ShowStep::Build);
@@ -1410,7 +1531,7 @@ mod tests {
             true
         };
         assert_eq!(l.on_show(HERE, count), ShowStep::Refuse(Refusal::NotReady));
-        assert_eq!(Refusal::NotReady.reason(), "not ready yet");
+        assert_eq!(Refusal::NotReady.error().message(), "not ready yet");
         l.built(true);
         assert_eq!(l.phase(), Phase::Loading);
         assert_eq!(l.on_show(HERE, || true), ShowStep::Refuse(Refusal::NotReady));
@@ -1426,7 +1547,7 @@ mod tests {
         l.built(false);
         assert_eq!(l.phase(), Phase::Failed);
         assert_eq!(l.on_show(HERE, || true), ShowStep::Refuse(Refusal::BuildFailed));
-        assert_eq!(Refusal::BuildFailed.reason(), "could not be built");
+        assert_eq!(Refusal::BuildFailed.error().message(), "could not be built");
         assert_eq!(l.on_show(HERE, || true), ShowStep::Build);
     }
 
@@ -1502,23 +1623,29 @@ mod tests {
         assert_eq!(idle.phase(), Phase::Idle);
     }
 
+    /// Each refusal is a Reason of its own, with the words a module was given before the codes and
+    /// its code; and the partial answer's error, over the rectangle to avoid, is none of theirs.
     #[test]
-    fn every_refusal_has_its_own_words() {
+    fn every_refusal_has_its_own_words_and_code() {
+        use crate::errors::Code;
         let all = [
-            Refusal::Headless,
-            Refusal::Unsupported,
-            Refusal::NotReady,
-            Refusal::RuntimeMissing,
-            Refusal::BuildFailed,
-            Refusal::Declined,
-            Refusal::NoRoom,
+            (Refusal::Headless, Code::NotSupported, "headless"),
+            (Refusal::Unsupported, Code::NotSupported, "not supported on this platform yet"),
+            (Refusal::NotReady, Code::NotReady, "not ready yet"),
+            (Refusal::RuntimeMissing, Code::Unavailable, "WebView2 runtime not installed"),
+            (Refusal::BuildFailed, Code::Failed, "could not be built"),
+            (Refusal::Declined, Code::Refused, "declined by the system"),
+            (Refusal::NoRoom, Code::TooLarge, "no room beside the rectangle to avoid"),
         ];
-        let mut words: std::collections::HashSet<&str> = all.iter().map(|r| r.reason()).collect();
-        assert_eq!(words.len(), all.len());
-        assert_eq!(Refusal::Declined.reason(), "declined by the system");
-        assert_eq!(Refusal::NoRoom.reason(), "no room beside the rectangle to avoid");
-        assert!(words.insert(OVER), "the note of a success is no refusal's words");
-        assert_eq!(OVER, "over the rectangle to avoid");
+        let mut words = std::collections::HashSet::new();
+        for (r, code, said) in all {
+            let e = r.error();
+            assert_eq!((e.code(), e.message(), e.reason()), (code, said, r.reason()), "{r:?}");
+            assert!(words.insert(said));
+        }
+        let over = over();
+        assert_eq!((over.code(), over.message()), (Code::TooLarge, "over the rectangle to avoid"));
+        assert!(words.insert(over.message()), "the partial answer's words are no refusal's");
     }
 
     #[test]
@@ -1991,8 +2118,10 @@ mod tests {
     }
 
     /// The script WebView2's pages got from stage 1 until the shim was built from parts, as it
-    /// was: the Windows shim is held to it byte for byte, so building the Mac's beside it changes
-    /// nothing for a page on Windows.
+    /// was: the Windows shim is held to it byte for byte but for `platform.errors` and `post`'s
+    /// answer, which the typed errors added, and the note of the messages dropped before
+    /// `onmessage` was set (2026-10-24), so building the Mac's beside it changes nothing else for a
+    /// page on Windows.
     const WINDOWS_SHIM_OF_STAGE_1: &str = r#"(() => {
   "use strict";
   if (window.top !== window || window.platform) return;
@@ -2030,9 +2159,93 @@ mod tests {
   Object.defineProperty(window, "platform", { value: platform });
 })();"#;
 
+    /// `post` as stage 1 shipped it, and as it answers since the typed errors.
+    const POST_OF_STAGE_1: &str = "        ipc.postMessage(JSON.stringify(value === undefined ? null : value));\n";
+    const POST_ANSWERED: &str = concat!(
+        "        const text = JSON.stringify(value === undefined ? null : value);\n",
+        r#"        if (text === undefined) throw new TypeError("platform.post: JSON makes no text of this " + typeof value + "; post a value JSON can hold");"#,
+        "\n",
+        "        const refused = tooLarge(text);\n",
+        "        if (refused) return refused;\n",
+        "        ipc.postMessage(text);\n",
+        "        return { ok: true };\n",
+    );
+
+    /// The setter's count of the messages dropped while none was set ([`SHIM_TAIL`]).
+    const DRAINED: &str = concat!(
+        "        if (handler && dropped > 0) {\n",
+        "          note(dropped + \" message(s) of the module's were dropped in all before platform.onmessage was set\");\n",
+        "          dropped = 0;\n",
+        "        }\n",
+    );
+
     #[test]
-    fn the_windows_shim_is_the_one_stage_1_shipped() {
-        assert_eq!(platform_shim(Engine::WebView2), WINDOWS_SHIM_OF_STAGE_1);
+    fn the_windows_shim_is_the_one_stage_1_shipped_and_the_codes_and_posts_answer() {
+        let shim = platform_shim(Engine::WebView2);
+        let (codes, post, wait) = (errors_script(), post_script(), shim_wait());
+        assert!(shim.contains(&codes) && shim.contains(&post) && shim.contains(POST_ANSWERED));
+        assert!(shim.contains(&wait) && shim.contains(DRAINED));
+        let without = shim
+            .replacen(&codes, "", 1)
+            .replacen(&post, "", 1)
+            .replacen(&wait, "", 1)
+            .replacen("    else wait(event.data);\n", "    else if (waiting.length < 256) waiting.push(event.data);\n", 1)
+            .replacen(DRAINED, "", 1)
+            .replacen("    errors: { value: errors },\n", "", 1)
+            .replacen(POST_ANSWERED, POST_OF_STAGE_1, 1);
+        assert_eq!(without, WINDOWS_SHIM_OF_STAGE_1);
+    }
+
+    /// A value `JSON.stringify` writes no text for is thrown back at the page before anything is
+    /// handed to the channel, in both shims: on a Mac a message of `undefined` ended the
+    /// application (see [`SHIM_TAIL`]). Every other way into the channel hands it a string: the
+    /// text that passed this check, or a note, which is a string put together.
+    #[test]
+    fn a_value_json_writes_no_text_for_is_thrown_back_and_never_sent() {
+        for engine in [Engine::WebView2, Engine::WebKit] {
+            let shim = platform_shim(engine);
+            let thrown = shim.find("if (text === undefined) throw new TypeError(").expect("the check");
+            assert!(thrown < shim.find("ipc.postMessage(text);").unwrap(), "{engine:?}: before it is sent");
+            let sends: Vec<&str> =
+                shim.match_indices("ipc.postMessage(").filter_map(|(i, _)| shim[i..].lines().next()).collect();
+            assert_eq!(
+                sends,
+                [r#"ipc.postMessage("\u0001platform: " + text); } catch (err) {}"#, "ipc.postMessage(text);"],
+                "{engine:?}"
+            );
+        }
+    }
+
+    /// `platform.post`'s refusal is the host's Reason in the page's words: its code, its message's
+    /// two parts around the size, the host's limit — and the script plain ASCII.
+    #[test]
+    fn the_pages_post_answers_too_large_with_the_hosts_reason() {
+        let post = post_script();
+        assert!(post.contains("text.length * 3 <= 1048576") && post.contains("if (bytes <= 1048576) return null;"), "{post}");
+        assert!(post.contains(r#"code: "too_large""#), "{post}");
+        assert!(post.contains(r#"message: "a message of " + bytes + " bytes was not sent \u2014 the most one may be is 1048576""#), "{post}");
+        assert!(crate::errors::fits(crate::errors::gui::PAGE_MESSAGE_TOO_LARGE.message, &format!(
+            "a message of {} bytes was not sent — the most one may be is {MAX_MESSAGE_BYTES}",
+            MAX_MESSAGE_BYTES + 1
+        )));
+        assert!(post.is_ascii() && !post.contains("MOST") && !post.contains("BEFORE") && !post.contains("AFTER"));
+        assert_eq!(js_string("a \"b\" \\ — é"), r#""a \"b\" \\ \u2014 \u00e9""#);
+    }
+
+    /// `platform.errors` holds every code of the host's, under its constant, in both shims, and the
+    /// proxy's refusal names the list.
+    #[test]
+    fn both_shims_give_the_page_the_codes() {
+        for engine in [Engine::WebView2, Engine::WebKit] {
+            let shim = platform_shim(engine);
+            for c in crate::errors::Code::ALL {
+                assert!(shim.contains(&format!("{}: \"{}\"", c.constant(), c.as_str())), "{engine:?}: {c:?}");
+            }
+            assert!(shim.contains("errors: { value: errors },"), "{engine:?}");
+            assert!(shim.contains(r#"throw new TypeError("platform.errors has no '" + name + "'; the codes are ""#), "{engine:?}");
+            assert!(shim.contains(r#"const asked = ["then", "toJSON", "toString", "valueOf"];"#), "{engine:?}: what the engine asks for");
+            assert!(!shim.contains("CODES"), "{engine:?}");
+        }
     }
 
     #[test]
@@ -2041,7 +2254,7 @@ mod tests {
             let shim = platform_shim(engine);
             assert!(shim.starts_with("(() => {") && shim.ends_with("})();"), "{engine:?}: one script");
             assert!(shim.contains("post:") && shim.contains("onmessage:"), "{engine:?}");
-            assert!(shim.contains("ipc.postMessage(JSON.stringify("), "{engine:?}");
+            assert!(shim.contains(POST_ANSWERED) && shim.contains("const tooLarge = (text) => {"), "{engine:?}");
             assert!(shim.contains(&format!("waiting.length < {MAX_QUEUED_POSTS}")), "{engine:?}: the page's cap is the host's");
             assert!(
                 shim.contains(r#"defineProperty(window, "close", { value: () => {}"#),
@@ -2078,6 +2291,33 @@ mod tests {
         for part in [SHIM_HEAD, SHIM_HANDLER, SHIM_TAIL] {
             assert!(shim.contains(part) && windows.contains(part));
         }
+    }
+
+    /// A message of the module's past the 256 that wait for `onmessage` is dropped in both shims,
+    /// and said through the shim's note: once at the first drop, then the count when `onmessage`
+    /// takes the ones that waited, and the count starts again. They were dropped without a word
+    /// until 2026-10-24.
+    #[test]
+    fn a_message_dropped_before_onmessage_is_said_at_the_first_and_counted_when_they_are_taken() {
+        let wait = shim_wait();
+        assert!(wait.contains(&format!("if (waiting.length < {MAX_QUEUED_POSTS}) {{\n      waiting.push(value);")), "{wait}");
+        let first = wait.find("if (dropped === 0) note(\"a message of the module's was dropped: 256 wait already for platform.onmessage, the most that wait\");").expect("the first drop said");
+        assert!(first < wait.find("dropped += 1;").unwrap(), "said before it is counted, so once");
+        assert!(wait.contains(r#"ipc.postMessage("\u0001platform: " + text)"#), "a note of the shim's own");
+        let tail_drain = SHIM_TAIL.find(DRAINED).expect("the count when they are taken");
+        assert!(SHIM_TAIL.find("while (handler && waiting.length) hand(waiting.shift());").unwrap() < tail_drain, "after they are handed");
+        for engine in [Engine::WebView2, Engine::WebKit] {
+            let shim = platform_shim(engine);
+            assert!(shim.contains(&wait), "{engine:?}");
+            assert_eq!(shim.matches("const note = (text) =>").count(), 1, "{engine:?}: one note");
+            assert!(shim.find(&wait).unwrap() < shim.find("else wait(").unwrap(), "{engine:?}: defined before it is used");
+            assert!(!shim.contains("waiting.length < 256) waiting.push"), "{engine:?}: no queue of its own");
+        }
+        // The host takes a note for its log, never for the module.
+        assert_eq!(
+            shim_note("\u{1}platform: a message of the module's was dropped: 256 wait already for platform.onmessage, the most that wait"),
+            Some("a message of the module's was dropped: 256 wait already for platform.onmessage, the most that wait")
+        );
     }
 
     /// No message of the page's own is a note: `platform.post` sends `JSON.stringify`'s text, and

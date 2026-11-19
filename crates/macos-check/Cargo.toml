@@ -52,6 +52,9 @@ hex = "0.4.3"
 # ocr/lang.rs is borrowed: which recognition language a read gets. The same version and feature as
 # host's [dependencies].
 fluent-langneg = { version = "0.14.2", features = ["cldr"] }
+# ocr/lang.rs's script questions: as host's [dependencies].
+icu_locid_transform = "1.5"
+icu_properties = "2.2"
 # webview.rs is borrowed: `host.gui.webview`'s rules, and the answer a Mac gives today. It encodes
 # and decodes URL paths, types a page's files and hashes a module's id into its origin; all three
 # are in host's [dependencies] (percent-encoding at the version ureq brings, mime_guess and sha2
@@ -59,6 +62,9 @@ fluent-langneg = { version = "0.14.2", features = ["cldr"] }
 percent-encoding = "2.3"
 mime_guess = "2.0.5"
 sha2 = "0.11"
+# `page-check` says whether a message the host was handed is JSON (backend/macos/page_check.rs,
+# `handed_text`). In host's [dependencies], at this version and feature.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 # ocr/bench.rs reads the manifest of the pictures `--pictures` names, and ocr/paddle_pre.rs crops
 # and resizes for the neural recogniser. Both in host's [dependencies], at these versions.
 toml = "1.1.2"
@@ -72,11 +78,11 @@ dispatch2 = "0.3"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic"] }
 ndarray = "0.16"
 tracing = { version = "0.1", default-features = false, features = ["log"] }
-# `host.gui.webview` on the Mac: as host's macOS table, wry from the revision that carries its
-# activation fix (#1866), under the name host gives it; host's comment says why. Its objc2
-# `exception` feature compiles one Objective-C file in a build script, the one C compile of this
-# check, which is why check-macos.ps1 looks for a clang.
-wry-mac = { package = "wry", git = "https://github.com/tauri-apps/wry", rev = "66cdfa1d76265cd9a5b1773087d7eec98918adc5", default-features = false }
+# `host.gui.webview` on the Mac: as host's macOS table, wry from 0.57.1 on, the first release with
+# its activation fix (#1866); host's comment says why. Its objc2 `exception` feature compiles one
+# Objective-C file in a build script, the one C compile of this check, which is why
+# check-macos.ps1 looks for a clang.
+wry = { version = "0.57.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
 version = "0.3"

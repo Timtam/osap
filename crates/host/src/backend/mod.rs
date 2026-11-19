@@ -11,6 +11,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::errors::{common, input, HostError};
+
 /// Game controllers, observed from the background. Outside the [`Backend`] trait on purpose.
 pub mod gamepad;
 
@@ -60,6 +62,16 @@ mod uia;
 /// for. See the file.
 #[cfg(windows)]
 mod click_win;
+/// A single click held out of a double-click — `host.input.click`'s `clicks = 1` through the
+/// input, where Windows would pair its press with the host's last press of the button — on the
+/// host's `input-gesture` thread, and the record of that last press. See the file.
+#[cfg(windows)]
+mod held_click;
+/// A double-click made as one gesture — `host.input.click`'s `clicks = 2` — on the host's
+/// `input-gesture` thread: the order and the timing of its two pairs, shared by both platforms'
+/// hands, and its log line. Pure apart from the hand; see the file.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) mod double_click;
 #[cfg(target_os = "macos")]
 mod macos;
 /// Bringing this process to the front, and whether it has a Dock icon — see
@@ -80,6 +92,24 @@ pub(crate) use macos::own::take_became_active;
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn take_became_active() -> bool {
     false
+}
+/// The milliseconds the pump spent subscribing to applications' accessibility notifications since
+/// the last call — see `macos::watch` — for the pump's line.
+#[cfg(target_os = "macos")]
+pub(crate) use macos::watch::take_subscribe_ms;
+/// Nothing is subscribed to so anywhere else.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn take_subscribe_ms() -> u128 {
+    0
+}
+/// The answer to a permission request a button of the Permissions page made, once it has come —
+/// see `macos::perm`, and [`PermissionAnswer`]. For the page, which reads the permissions again then.
+#[cfg(target_os = "macos")]
+pub(crate) use macos::perm::take_permission_answer;
+/// No permission is asked for anywhere else.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn take_permission_answer() -> Option<PermissionAnswer> {
+    None
 }
 /// `host.gui.webview`'s window on a Mac — see `macos::page` — with the interface `webview_win.rs`
 /// has, which `webview_lua.rs` uses as it uses that one; `crates/macos-check` names it, so the two
@@ -174,6 +204,12 @@ mod macos_front_memory;
 #[path = "macos/budget.rs"]
 mod macos_budget;
 
+/// And the note a module's accessibility question is told by when it is not answered in full: the
+/// first reason, only inside the question.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/question.rs"]
+mod macos_question;
+
 /// And how late a key reached the event tap: a timestamp in units nobody here has seen, read
 /// two ways, which is exactly the kind of arithmetic that should run before a Mac relies on it.
 #[cfg(all(test, not(target_os = "macos")))]
@@ -220,6 +256,40 @@ mod macos_evidence;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/post_click.rs"]
 mod macos_post_click;
+
+/// And what the event tap's callback hands the run-loop observer to write down: a key and its mask
+/// in one atomic word, and a slot per reason a key is let through — so that no line is written
+/// inside the callback, and none is lost on the way out of it.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/tap_handoff.rs"]
+mod macos_tap_handoff;
+
+/// And what the event tap's own thread hands the main thread: the taken keys under one lock with
+/// the moment the drain takes them, the lines it may not write, a shortcut's stamp — run with real
+/// threads, since nothing but a Mac runs the tap.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/tap_queue.rs"]
+mod macos_tap_queue;
+
+/// And the tap's question which application is in front, for a key it would take for a pinned
+/// capture: a comparison of the application told with the window server's answer.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/tap_front.rs"]
+mod macos_tap_front;
+
+/// And what the log says of a click through the input and of an application that comes to the
+/// front after one without naming a window — the lines that tell the next Mac log whether a click
+/// landed on another application's window drawn over the point.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/click_notes.rs"]
+mod macos_click_notes;
+
+/// And the reads an application could not complete inside one accessibility walk: which element,
+/// which attribute, how many walks of a kind in an application met one — the line the next Mac
+/// session reads to say whether a plug-in that works ever answers so, once in five seconds at most.
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/unanswered.rs"]
+mod macos_unanswered;
 
 /// Where a permission stands, for something that has to SHOW it rather than log it.
 ///
@@ -281,6 +351,13 @@ pub struct Permission {
     /// be pestering somebody about a feature they never turned on. Input Monitoring is optional
     /// until the run shows captured keys not reaching the overlay (`macos/evidence.rs`).
     pub blocking: bool,
+    /// What to do when the application is in the list and switched on and the permission is still
+    /// missing — an entry of an earlier build's, which an ad-hoc signature's new identity does not
+    /// match (`macos/enrol.rs`, `stale_entry`): said at the end of its line, and by Re-check now
+    /// once its pane was opened. `None` where that cannot be the case.
+    pub stale: Option<String>,
+    /// Whether its settings pane was opened in this run, by its button.
+    pub pane_opened: bool,
 }
 
 /// The permissions this platform needs the user to grant. Empty where there are none.
@@ -312,6 +389,18 @@ pub struct Asked {
 impl Asked {
     /// Nothing was asked: the pane opens, and the pane speaks for itself.
     pub const PANE: Asked = Asked { open_pane: true, say: None };
+}
+
+/// The answer to a request a press of a permission's button made on a thread of its own: which
+/// permission, whether the system answered granted, and what the page says beside what changed
+/// when it did not — the press said nothing yet, so as not to tell somebody to press again for a
+/// permission the next moment proves granted (the second Mac test of 2026-10-24, its finding 19).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PermissionAnswer {
+    pub name: &'static str,
+    pub granted: bool,
+    pub say: Option<&'static str>,
 }
 
 /// Asks the system for a permission, where there is something to ask — see [`Asked`]. Where
@@ -372,6 +461,24 @@ pub struct Foreground {
     pub pid: u32,
     /// Whether the window is on screen, as far as the platform says: see `foreground_window`.
     pub shown: bool,
+}
+
+/// When the inputs came that decide whether this application may take the front, in milliseconds
+/// before they were asked: for the log line of a page's `show` or `focus` the system declined
+/// ([`Backend::input_times`]). Times only — never which key, or where the pointer was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputTimes {
+    /// The last input event of any source, as the system has it; `None` when it would not say.
+    pub last: Option<u64>,
+    /// The last input this application injected; `None` when it injected none since it started.
+    pub own: Option<u64>,
+    /// The last key from the keyboard, pressed or let go, that nothing injected, as the keyboard
+    /// hook saw it go by — so none pressed in a window of this application's own, where the hook
+    /// is out of the chain; `None` when the hook saw none.
+    pub key: Option<u64>,
+    /// Whether the keyboard hook was installed, so that `key` says anything: it is with the first
+    /// capture or granted hotkey, and stays.
+    pub keys_watched: bool,
 }
 
 /// macOS: where the ids of this application's own windows start.
@@ -495,6 +602,66 @@ pub(crate) struct HandState {
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn active_for_handing(appkit_active: bool, lent: bool, front_ours: bool) -> bool {
     appkit_active && (!lent || front_ours)
+}
+
+/// macOS: whether this application has asked for the front and has no answer yet — the third half
+/// of `ax::keyboard_is_ours`, beside the workspace's word and AppKit's.
+///
+/// Between this application's request (`app::activate_self`) and either of its answers reaching
+/// this process — the workspace naming an application the frontmost one, AppKit making a window of
+/// ours the key one — the window server may have given this application the front already. A
+/// system-wide read of the focused element then goes to this process, whose main thread is the one
+/// asking, and it waits out the messaging bound, a second: the third Mac test (2026-10-25) lost
+/// 1,034 ms in `window.focusChain` so, and the application in front was put in the quarantine for a
+/// read it never got. While asked, those reads answer "not known" without asking.
+///
+/// Answered ([`answered`](Self::answered)) by the workspace naming any application the frontmost
+/// one, ours included; by a window of ours taking the keyboard; by a focus notification from another
+/// application, whose keyboard it is; and at the tick ([`key_seen`](Self::key_seen)) by a key
+/// pressed since the request while none of ours has the keyboard, which went to another application,
+/// as a page's show waiting for the front is answered (`page::refresh`). Nothing timed decides it. Pure.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActivationAsked {
+    /// The event tap's count of keys pressed when the front was asked for (`tap::pressed`); `None`
+    /// while nothing is asked.
+    pressed: Option<u32>,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl ActivationAsked {
+    /// Nothing asked.
+    pub(crate) const fn new() -> Self {
+        ActivationAsked { pressed: None }
+    }
+
+    /// The front asked for, with the tap's count of keys pressed at that moment. A request made
+    /// again before the first is answered counts from the newer one.
+    pub(crate) fn ask(&mut self, pressed: u32) {
+        self.pressed = Some(pressed);
+    }
+
+    /// An answer came: the workspace named an application, a window of ours took the keyboard, or
+    /// another application's focus moved.
+    pub(crate) fn answered(&mut self) {
+        self.pressed = None;
+    }
+
+    /// The tick: a key pressed since the request — the count is `pressed_now` — while none of our
+    /// windows has the keyboard (`ours_key` false) went to another application, so the keyboard is
+    /// there: answered. Whether it was answered by this.
+    pub(crate) fn key_seen(&mut self, pressed_now: u32, ours_key: bool) -> bool {
+        let typed = !ours_key && self.pressed.is_some_and(|p| p != pressed_now);
+        if typed {
+            self.pressed = None;
+        }
+        typed
+    }
+
+    /// Whether the front is asked for and not answered.
+    pub(crate) fn asked(&self) -> bool {
+        self.pressed.is_some()
+    }
 }
 
 /// Why nothing is asked, for [`HandPlan::Keep`].
@@ -729,7 +896,7 @@ pub enum CaptureSource {
 /// and the worker never touches the `Rc` backend. Named once, so that everything which passes
 /// it along — the image worker, its batch runner, their tests — says `CaptureFn` and nothing
 /// more.
-pub type CaptureFn = fn(&[(i32, i32, i32, i32)], CaptureSource) -> Vec<Result<CapturedImage, String>>;
+pub type CaptureFn = fn(&[(i32, i32, i32, i32)], CaptureSource) -> Vec<Result<CapturedImage, HostError>>;
 
 /// The first-read comparison as a thread that captures makes it ([`Backend::compare_fn`],
 /// [`OcrWorker::compare`]): `who` is the module, the region the one its read asked for. `false`
@@ -848,18 +1015,22 @@ impl Drop for Carried {
     }
 }
 
-/// The first words of every error a capture gives when the screen could not be read — and,
-/// alone, the whole error of the standard path, which cannot say more: an empty region, one too
-/// large to allocate for, or a read the operating system refused. [`DUPLICATION_UNANSWERED`]
-/// starts with it too. These errors are what a module is told: the reason `pixel`, `profile`,
-/// the image searches, `save` and the cells calls return beside their `nil` or `false` — the
-/// vocabulary `docs/api/screen.md` lists under "Failure reasons". A text read answers each of them
-/// as a reading with `status = "failed"` and this `error`, never a raise.
-pub const CAPTURE_FAILED: &str = "screen capture failed";
+/// The error of a capture the standard path could not make — and it cannot say more: an empty
+/// region, one too large to allocate for, or a read the operating system refused
+/// (`screen::CAPTURE_FAILED`, `failed`). Every capture error is what a module is told: the error
+/// value `pixel`, `profile`, the image searches, `save` and the cells calls return beside their
+/// `nil` or `false` — the capture errors of `docs/api/screen.md` — and its message begins with
+/// these words; a `fallback = "none"` module's for a read desktop duplication could not answer
+/// begins with [`DUPLICATION_UNANSWERED`]. A text read answers each of them as a reading with
+/// `status = "failed"` and this `error`, never a raise.
+pub fn capture_failed() -> HostError {
+    HostError::of(&crate::errors::screen::CAPTURE_FAILED)
+}
 
 /// The first words of the capture error a `fallback = "none"` module is told when desktop
 /// duplication had no picture to give — routine there, at every fullscreen switch and UAC prompt;
-/// with the default fallback the standard path answers instead.
+/// with the default fallback the standard path answers instead. Each such error's Reason is its
+/// tail's (`dxgi::Fallback::reason`).
 pub const DUPLICATION_UNANSWERED: &str = "screen capture failed: desktop duplication could not answer";
 
 /// Tells the Windows duplication engine a module that reads through it has just come to the
@@ -932,13 +1103,15 @@ pub struct OcrText {
     pub skipped: bool,
 }
 
-/// What `host.ocr.recognize` says when the platform has no recogniser at all.
-pub const NO_RECOGNISER: &str = "no text recogniser on this platform";
+/// What `host.ocr.recognize` says when the platform has no recogniser at all: `not_supported`.
+pub fn no_recogniser() -> HostError {
+    HostError::of(&crate::errors::ocr::NO_RECOGNISER)
+}
 
 /// The pixels the OCR capture stage took for one read, handed to the recognise stage. `Send`,
 /// because it crosses from the one thread to the other; what it holds is the platform's own.
 #[cfg(windows)]
-pub type OcrShot = Vec<Result<CapturedImage, String>>;
+pub type OcrShot = Vec<Result<CapturedImage, HostError>>;
 #[cfg(target_os = "macos")]
 pub type OcrShot = macos::ocr::Shot;
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -948,14 +1121,19 @@ pub type OcrShot = ();
 /// source, one frame per region in the same order — or why there is none — recording which path
 /// answered each. `poll` is true when every request of the round is a change wait, which asks
 /// again and again: macOS then skips its flat-picture watch. A plain `fn`, so it is `Send`.
-pub type FramesFn = fn(&[(i32, i32, i32, i32)], CaptureSource, bool) -> Vec<Result<frame::Frame, String>>;
+pub type FramesFn = fn(&[(i32, i32, i32, i32)], CaptureSource, bool) -> Vec<Result<frame::Frame, HostError>>;
 
 /// The pixel reads' capture routine ([`OcrWorker::points`]), for a handler that waits and for a
 /// callback: the colours at the points, in order, read from one source on the capture thread —
 /// `single`, each point as `host.screen.pixel` reads one (`GetPixel` on the Windows standard
 /// path), and otherwise all of them as `host.screen.pixels` reads a list, from as few captures as
 /// [`frame::plan_points`] allows. All or nothing, with the reason. A plain `fn`, so it is `Send`.
-pub type PointsFn = fn(&[(i32, i32)], CaptureSource, bool) -> Result<Vec<(u8, u8, u8)>, String>;
+pub type PointsFn = fn(&[(i32, i32)], CaptureSource, bool) -> Result<Vec<(u8, u8, u8)>, HostError>;
+
+/// The recognise stage's routine ([`OcrWorker::recognise`]): each region of a capture, one answer
+/// per region in order — its text, or why it could not be read, which its reading's `error`
+/// carries. A plain `fn`, so it is `Send`.
+pub type RecogniseFn<S> = fn(&S, &[(i32, i32, i32, i32)], &Recognise) -> Vec<Result<OcrText, HostError>>;
 
 /// Which of the two OCR threads is starting — see [`OcrWorker::init_thread`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -979,7 +1157,7 @@ pub struct Recognise<'a> {
     /// extra passes skips them (macOS's bigger-then-faster rungs). `None` for interactive reads.
     pub preempt: Option<&'a std::sync::atomic::AtomicBool>,
     /// Set when the application is closing: the regions not started yet are answered
-    /// [`CLOSING`] without being read. Without it a job of 64 regions went on recognising —
+    /// [`closing`] without being read. Without it a job of 64 regions went on recognising —
     /// and on Windows kept starting neural recognitions — after the exit had stopped waiting
     /// for it, which is the fault the exit's waits are there to prevent.
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
@@ -988,8 +1166,11 @@ pub struct Recognise<'a> {
     pub region_done: Option<&'a dyn Fn()>,
 }
 
-/// What a region is answered when the application closed before it was read.
-pub const CLOSING: &str = "the application is closing";
+/// What a region is answered when the application closed before it was read: `cancelled`, which
+/// no module is handed, since no callback runs after the exit has begun.
+pub fn closing() -> HostError {
+    HostError::of(&crate::errors::ocr::CLOSING)
+}
 
 impl Recognise<'_> {
     /// Answers `items` one region at a time, in order, through `read` — every recogniser's loop,
@@ -999,13 +1180,13 @@ impl Recognise<'_> {
     pub fn each<T>(
         &self,
         items: impl IntoIterator<Item = T>,
-        mut read: impl FnMut(T) -> Result<OcrText, String>,
-    ) -> Vec<Result<OcrText, String>> {
+        mut read: impl FnMut(T) -> Result<OcrText, HostError>,
+    ) -> Vec<Result<OcrText, HostError>> {
         items
             .into_iter()
             .map(|item| {
                 if self.stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
-                    return Err(CLOSING.to_string());
+                    return Err(closing());
                 }
                 let answer = read(item);
                 if let Some(done) = self.region_done {
@@ -1035,8 +1216,8 @@ pub struct OcrWorker<S = OcrShot> {
     /// Photographs `regions` through the source, at once: all of them from one moment. Returns
     /// the pixels and roughly how many bytes they hold. One failed region fails in its own slot.
     pub capture: fn(&[(i32, i32, i32, i32)], CaptureSource) -> (S, usize),
-    /// Recognises each region of a capture, one answer per region in order.
-    pub recognise: fn(&S, &[(i32, i32, i32, i32)], &Recognise) -> Vec<Result<OcrText, String>>,
+    /// Recognises each region of a capture ([`RecogniseFn`]).
+    pub recognise: RecogniseFn<S>,
     /// The languages the engine reads and the user prefers. Called on the recognise thread.
     pub languages: fn() -> crate::ocr::lang::Languages,
     /// Photographs a snapshot round, on the capture thread: `host.screen.snapshot`'s pictures
@@ -1078,10 +1259,10 @@ impl OcrWorker {
             init_thread: |_| {},
             warm_up: |_| {},
             capture: |_, _| (OcrShot::default(), 0),
-            recognise: |_, regions, _| regions.iter().map(|_| Err(NO_RECOGNISER.to_string())).collect(),
+            recognise: |_, regions, _| regions.iter().map(|_| Err(no_recogniser())).collect(),
             languages: crate::ocr::lang::Languages::default,
-            frames: |regions, _, _| regions.iter().map(|_| Err(CAPTURE_FAILED.to_string())).collect(),
-            points: |pts, _, single| if single { Ok(vec![(0, 0, 0); pts.len()]) } else { Err(CAPTURE_FAILED.to_string()) },
+            frames: |regions, _, _| regions.iter().map(|_| Err(capture_failed())).collect(),
+            points: |pts, _, single| if single { Ok(vec![(0, 0, 0); pts.len()]) } else { Err(capture_failed()) },
             compare: no_comparison,
             display_of: |_, _| 0,
             shot_of: |_, _| OcrShot::default(),
@@ -1162,6 +1343,24 @@ impl FocusBounds {
     }
 }
 
+/// What `host.screen.scaling` asks about ([`Backend::display_scaling`]): the monitor that holds a
+/// point on the screen, or the one a window is on, by the window's id as `host.window` gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalingAt {
+    Point(i32, i32),
+    Window(isize),
+}
+
+/// The display scaling there, as `host.screen.scaling` answers it: `scale`, the monitor's — the
+/// factor a program aware of each monitor's DPI draws at there; `system`, the system's — the one a
+/// program aware of the system's DPI only draws at on every monitor. Each is a DPI over 96 on
+/// Windows (106 / 96 for a custom 110 %), and 1 on a Mac.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayScaling {
+    pub scale: f64,
+    pub system: f64,
+}
+
 /// Mouse button for input synthesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseButton {
@@ -1170,33 +1369,63 @@ pub enum MouseButton {
     Middle,
 }
 
-/// What a way of acting answers on a platform that does not have it yet: `host.input.click`'s
-/// `via = "noactivate"` and `host.element.press`, on a Mac for now.
-pub const NOT_YET: &str = "not supported on this platform yet";
-
-/// What a click for a `window` is refused with when another window is drawn over its point.
-pub const COVERED: &str = "something else is drawn over the point";
-
-/// What a click for a `window` is refused with when that window is not there any more.
-// Said by the Windows and the Mac backends; the stub has no window to refuse.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub const GONE: &str = "the window is gone";
-
-/// What a click for a `window` is refused with when the point lies outside the window.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub const OUTSIDE: &str = "the point is not in the window";
-
-/// A posted click is a click in a window's client area: on its frame or title bar a real click is
-/// something else — another message on Windows, a move or a zoom of the window on a Mac — which
-/// nothing posts.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub const FRAME: &str = "the point is on the window's frame, not in its client area";
+// What a click for a `window` is refused with, on both platforms, is a Reason of errors.rs: the
+// window gone (`common::WINDOW_GONE`), the point outside it (`input::OUTSIDE`), on its frame
+// (`input::FRAME` — a posted click is a click in a window's client area: on its frame or title bar
+// a real click is something else, another message on Windows, a move or a zoom of the window on a
+// Mac, which nothing posts), or under another window (`input::COVERED`); and a way of acting a
+// platform does not have yet answers `common::NOT_YET`.
 
 /// A piece of work a backend hands the host for a thread of the host's own, because it may wait
 /// for another program — a window's style changed across processes — and so must never run on
 /// the event loop. `Ok` when it was done; `Err` with what a module is told. Runs once, on a thread
 /// with nothing else of the host's on it.
-pub type ActJob = Box<dyn FnOnce() -> Result<(), String> + Send>;
+pub type ActJob = Box<dyn FnOnce() -> Result<(), HostError> + Send>;
+
+/// Why `host.input.post` or `host.input.send` sent nothing: a mistake in the call — a spec that
+/// does not parse, a key with no name, a modifier tap — which raises with its sentence, or what
+/// only the moment decides, which the call answers as `false, err`. A sentence converts into a
+/// mistake, so a parser's `?` raises as it always did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyRefusal {
+    Mistake(String),
+    Answer(HostError),
+}
+
+/// What `host.input.send` came to ([`Backend::key_send`]): its answer, and whether any of its
+/// events went out — which is what turns `host.inputEpoch()` over, and only that. Windows can take
+/// part of a send's events and refuse the rest: `false, err` then, with part of it gone out. Every
+/// other refusal sends nothing, and so does every mistake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeySend {
+    pub answer: Result<(), KeyRefusal>,
+    pub went_out: bool,
+}
+
+impl KeySend {
+    /// An answer that sent everything when it is `Ok` and nothing when it is not: every backend's
+    /// but a Windows send taken in part.
+    pub fn all_or_nothing(answer: Result<(), KeyRefusal>) -> KeySend {
+        let went_out = answer.is_ok();
+        KeySend { answer, went_out }
+    }
+}
+
+impl From<String> for KeyRefusal {
+    fn from(why: String) -> Self {
+        KeyRefusal::Mistake(why)
+    }
+}
+
+/// The sentence of either: what a log line or a dialog says of it.
+impl std::fmt::Display for KeyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyRefusal::Mistake(why) => f.write_str(why),
+            KeyRefusal::Answer(e) => write!(f, "{e}"),
+        }
+    }
+}
 
 /// A question to a window's accessibility tree: one `host.element` call, with its arguments.
 ///
@@ -1317,7 +1546,7 @@ impl ElementAsk {
             ElementAsk::FocusStep { .. } => ElementAnswer::Step(None),
             ElementAsk::FocusWithin { .. } => ElementAnswer::Within(None),
             ElementAsk::FocusPut { .. } => ElementAnswer::Put(false),
-            ElementAsk::Press { .. } => return Err(ElementFailure { why: NOT_YET.to_string(), unanswered: false }),
+            ElementAsk::Press { .. } => return Err(ElementFailure { why: HostError::of(&common::NOT_YET), unanswered: false }),
         })
     }
 }
@@ -1336,9 +1565,9 @@ pub enum ElementAnswer {
     /// or none when the element is not there.
     State(Option<(i32, i32)>),
     /// `dump`, `rawDump`: what the walk found, and — when it stopped before the end because the
-    /// program did not answer one of its questions — why, so that a part of the tree does not read
-    /// as all of it.
-    Nodes(Vec<DumpNode>, Option<String>),
+    /// program did not answer one of its questions, or at a bound — why, so that a part of the tree
+    /// does not read as all of it: a partial answer.
+    Nodes(Vec<DumpNode>, Option<HostError>),
     /// `focusStep`: where the keyboard focus landed, or none.
     Step(Option<FocusStep>),
     /// `focusWithin`: the name and control type of the element that took the focus, or none.
@@ -1364,6 +1593,21 @@ impl ElementAnswer {
                 | ElementAnswer::Put(false)
         )
     }
+
+    /// The answer once it is known whether the question was answered in full: `why` is what kept it
+    /// from that — a call the program did not answer, a walk stopped at its bound, a question not put
+    /// — and whether the program did not answer in time ([`ElementFailure::unanswered`]). What was
+    /// found stands: it is there. Nothing found is "not known", with why, since the part not
+    /// answered or not walked may have held it. A dump keeps what it found and says why that is not
+    /// all — the first reason, should it have one already. Each backend that asks says why in its
+    /// own way (uia.rs, macos/ax.rs).
+    pub fn settled(self, why: Option<(HostError, bool)>) -> ElementOutcome {
+        match (self, why) {
+            (ElementAnswer::Nodes(nodes, had), Some((why, _))) => Ok(ElementAnswer::Nodes(nodes, had.or(Some(why)))),
+            (a, Some((why, unanswered))) if a.is_nothing() => Err(ElementFailure { why, unanswered }),
+            (a, _) => Ok(a),
+        }
+    }
 }
 
 /// A question that got no answer: what is not known is not "not there". The program did not
@@ -1371,8 +1615,8 @@ impl ElementAnswer {
 /// press, did not take the action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElementFailure {
-    /// What a module is told, a sentence: `"the program did not answer within 1000 ms"`.
-    pub why: String,
+    /// What a module is told: `the program did not answer within 1000 ms`, code `timeout`.
+    pub why: HostError,
     /// The program did not answer within the bound the platform sets (UI Automation's timeout):
     /// the questions to the same program that waited behind this one are not put to it.
     pub unanswered: bool,
@@ -1425,7 +1669,7 @@ pub trait Backend {
     ///
     /// The unfiltered listing asks every running application a question, and on macOS that
     /// is a cross-process call per application with a timeout each; one wedged process
-    /// costs the whole timeout, on the thread that carries the event tap. The third Mac
+    /// costs the whole timeout, on the event loop every captured key waits for. The third Mac
     /// session put a number on it: 2.0-2.3 s of a 3 s stall per press was this listing,
     /// every press, because some unrelated application never answered. A matcher that
     /// names an application — and every shipped one does — has no business asking the
@@ -1513,13 +1757,14 @@ pub trait Backend {
     /// hard to return to. Nothing in this platform could offer one either, because nothing
     /// here could focus a window.
     ///
-    /// Returns whether the system accepted it. Both platforms can refuse — Windows will not
-    /// let an application steal the foreground under some conditions, and on macOS the
-    /// window's own application has to be activated as well as the window raised — so the
-    /// answer is reported rather than assumed.
-    fn focus_window(&self, id: isize) -> bool {
+    /// `Ok` when the system accepted it; otherwise why not: declined by the system (`refused`), no
+    /// such window (`gone`), a hidden window of this application (`hidden`). Both platforms can
+    /// refuse — Windows will not let an application steal the foreground under some conditions,
+    /// and on macOS the window's own application has to be activated as well as the window raised
+    /// — so the answer is reported rather than assumed. The default is a platform without it.
+    fn focus_window(&self, id: isize) -> Result<(), HostError> {
         let _ = id;
-        false
+        Err(HostError::of(&common::NOT_YET))
     }
 
     /// The keyboard landings of `host.window.focus` (HW1, `focus_landing.rs`): the puts they want
@@ -1538,6 +1783,15 @@ pub trait Backend {
     /// A module made a `host.input` call: a landing of `host.window.focus` under way ends, so that
     /// it never moves the keyboard after something acted.
     fn input_made(&self) {}
+
+    /// When the inputs before now came — see [`InputTimes`] — for the line of a page the system
+    /// declined to bring to the front, so that the line says which input came last. Windows:
+    /// `GetLastInputInfo` and two stamps the host keeps, local calls and atomic loads, nothing
+    /// sent to any window. `None` elsewhere: the times answer a condition of `SetForegroundWindow`'s
+    /// ("the calling process received the last input event"), and are asked on Windows only.
+    fn input_times(&self) -> Option<InputTimes> {
+        None
+    }
 
     /// Is `hwnd`'s window the one lying under this screen point?
     ///
@@ -1564,18 +1818,27 @@ pub trait Backend {
         None
     }
 
-    /// Whether a click at (x, y) may be made for `window` — `host.input.click`'s `window`: the
-    /// window is there, the point is in it, and nothing else is drawn over it. `Err` with what the
-    /// module is told. Asks nothing of any program, so it is cheap on the event loop.
+    /// Whether a click through the system's input at (x, y) may be made for `window` —
+    /// `host.input.click`'s `window`: the window is there, the point is in it, and nothing else is
+    /// drawn over it. `Err` with what the module is told. Asks nothing of any program, so it is
+    /// cheap on the event loop.
     ///
     /// The default goes by [`window_owns_point`](Self::window_owns_point) and refuses only its
-    /// definite "no", with [`COVERED`]; Windows says which of three things it is.
-    fn click_check(&self, window: isize, x: i32, y: i32) -> Result<(), String> {
+    /// definite "no", with `input::COVERED`; Windows says which of three things it is, and refuses a
+    /// window whose program runs with higher rights, `input::HIGHER`, as the input would not reach it.
+    fn click_check(&self, window: isize, x: i32, y: i32) -> Result<(), HostError> {
         match self.window_owns_point(window, x, y) {
-            Some(false) => Err(COVERED.to_string()),
+            Some(false) => Err(HostError::of(&input::COVERED)),
             _ => Ok(()),
         }
     }
+
+    /// A click through the system's input at (x, y) is about to be made — `host.input.click` with
+    /// `via = "input"`, once or twice, after its `window`'s check — for `window` when the module named
+    /// one: what the platform writes of it in the log before it goes. It decides nothing. A Mac writes
+    /// the window its hit test names at the point, and whether that is the window the click is for
+    /// (`macos/click_notes.rs`); the default writes nothing.
+    fn note_click(&self, _x: i32, _y: i32, _window: Option<isize>) {}
 
     /// `host.input.click`'s `via = "post"`: the click posted to the window a real click at (x, y)
     /// reaches, when that is `window` or a window inside it — as messages to that window in its own
@@ -1584,7 +1847,7 @@ pub trait Backend {
     /// Nothing comes to the front. On the event loop: it never waits for the program to take the
     /// click (on a Mac the window's place may be an accessibility read, bounded as every one is).
     /// `Ok` says it was posted, not that the program did anything with it; one line in the log
-    /// either way. The default is a platform without it, [`NOT_YET`].
+    /// either way. The default is a platform without it, `common::NOT_YET`.
     fn mouse_click_posted(
         &self,
         _window: isize,
@@ -1592,8 +1855,8 @@ pub trait Backend {
         _y: i32,
         _button: MouseButton,
         _move_pointer: bool,
-    ) -> Result<(), String> {
-        Err(NOT_YET.to_string())
+    ) -> Result<(), HostError> {
+        Err(HostError::of(&common::NOT_YET))
     }
 
     /// `host.input.click`'s `via = "noactivate"`, its part on the event loop: the checks of
@@ -1601,7 +1864,7 @@ pub trait Backend {
     /// the no-activate style at all — then the job that gives it and clicks, for a thread of the
     /// host's ([`ActJob`]), because changing another program's window waits for that program.
     /// `owner` is the module the click is for, whose stop gives the style back. The default is a
-    /// platform without it, [`NOT_YET`].
+    /// platform without it, `common::NOT_YET`.
     fn mouse_click_noactivate(
         &self,
         _window: isize,
@@ -1609,8 +1872,39 @@ pub trait Backend {
         _y: i32,
         _button: MouseButton,
         _owner: usize,
-    ) -> Result<ActJob, String> {
-        Err(NOT_YET.to_string())
+    ) -> Result<ActJob, HostError> {
+        Err(HostError::of(&common::NOT_YET))
+    }
+
+    /// `host.input.click`'s `clicks = 2`, its part on the event loop: what the gesture needs that
+    /// only this thread can read — on a Mac the program the system's hit test names at the point —
+    /// and then the job that makes it, for the host's `input-gesture` thread
+    /// (`double_click.rs`): two presses and releases of `button` at (x, y), each pair a double-click
+    /// on this platform (a Mac's click states 1 and 2; Windows counts them itself), the window at
+    /// the point read before each press and a change stopping the second. `interval` is the user's
+    /// double-click time, for the job's log line. The `window` check is the caller's
+    /// ([`click_check`](Self::click_check)), before this. The default is a platform without it,
+    /// `common::NOT_YET`.
+    fn mouse_double_click(
+        &self,
+        _x: i32,
+        _y: i32,
+        _button: MouseButton,
+        _interval: std::time::Duration,
+    ) -> Result<ActJob, HostError> {
+        Err(HostError::of(&common::NOT_YET))
+    }
+
+    /// `host.input.click` once through the system's input (`via = "input"`, `clicks = 1`), its part
+    /// on the event loop, after its `window`'s check: `None` when the click is made now, as ever;
+    /// otherwise the job that makes it later, for the host's `input-gesture` thread. Windows: a
+    /// click inside the double-click time and rectangle of the host's last press of the button,
+    /// which Windows would take for a double-click's second press, made once that time has passed —
+    /// and every click asked for while such a click is still on its way, behind it
+    /// (`held_click.rs`). Local calls only. The default, a Mac's among them — whose clicks carry
+    /// their click state, 1 for a single click — holds none.
+    fn held_click(&self, _x: i32, _y: i32, _button: MouseButton) -> Option<ActJob> {
+        None
     }
 
     /// The job that gives back their activation — takes the no-activate style off again — to the
@@ -1689,9 +1983,19 @@ pub trait Backend {
     /// Size of the primary display in pixels.
     fn screen_size(&self) -> (i32, i32);
 
+    /// `host.screen.scaling`: the display scaling of the monitor that holds a point, or of the one
+    /// a window is on ([`ScalingAt`]) — on Windows that monitor's effective DPI and the system DPI,
+    /// each over 96; on a Mac 1 and 1, as every coordinate there is in points. Local calls, on the
+    /// event loop: nothing is asked of any program. `Err` with what the module is told — on Windows
+    /// a window handle that names no window, `common::WINDOW_GONE`. The default is a platform
+    /// without it, `common::NOT_YET`.
+    fn display_scaling(&self, _at: ScalingAt) -> Result<DisplayScaling, HostError> {
+        Err(HostError::of(&common::NOT_YET))
+    }
+
     /// A pointer to the stateless screen-capture routine, so a worker thread can capture without
     /// holding the (`Rc`, non-`Send`) backend: each region captured through the source, or why it
-    /// could not be — an error that begins with [`CAPTURE_FAILED`], which the module is told. Used
+    /// could not be — a capture error ([`capture_failed`]), which the module is told. Used
     /// by the image worker; the `screen-capture` thread captures through [`OcrWorker::frames`] and
     /// [`OcrWorker::points`]. No read of the screen is made on the calling thread of the backend: a
     /// `host.screen` call that cannot wait raises (task.rs).
@@ -1724,9 +2028,17 @@ pub trait Backend {
     fn cursor_pos(&self) -> (i32, i32);
     /// The pointer to (x, y); moves as motion while a button is held, where the platform tells
     /// the two apart (Windows: an injected motion event against a placement, `windows.rs`).
-    fn mouse_move(&self, x: i32, y: i32);
-    fn mouse_click(&self, x: i32, y: i32, button: MouseButton);
-    fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton);
+    ///
+    /// This and the calls below that go through the system's input answer what the system did not
+    /// take or make (`errors::input`): `Err` when a part of the call was not made. A Mac builds a
+    /// call's events before it posts the first, so a failure there sends nothing; Windows sends the
+    /// releases a call owes, again on their own, when it stopped taking its events part-way — and
+    /// a click's or a drag's press whose release it refuses that second time too is still down,
+    /// answered `errors::input::LEFT_DOWN`, which the host holds for the module (lib.rs,
+    /// `held_after`). `Err` leaves a button as held as it was where the call is a release.
+    fn mouse_move(&self, x: i32, y: i32) -> Result<(), HostError>;
+    fn mouse_click(&self, x: i32, y: i32, button: MouseButton) -> Result<(), HostError>;
+    fn mouse_drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) -> Result<(), HostError>;
 
     /// Press a mouse button and LEAVE IT DOWN, and release it, as separate acts.
     ///
@@ -1739,12 +2051,12 @@ pub trait Backend {
     /// pump: holding, gliding and settling is the better part of a second, and nothing else —
     /// speech, hotkeys, detection — may stop for that long. Split, a caller composes the
     /// gesture from timers and the pump keeps running between the parts.
-    fn mouse_down(&self, x: i32, y: i32, button: MouseButton);
-    fn mouse_up(&self, x: i32, y: i32, button: MouseButton);
+    fn mouse_down(&self, x: i32, y: i32, button: MouseButton) -> Result<(), HostError>;
+    fn mouse_up(&self, x: i32, y: i32, button: MouseButton) -> Result<(), HostError>;
     /// `delta` is in WHEEL UNITS, where 120 is one notch — the unit the operating system
     /// itself uses. Notches were the unit here until a control turned out to move too far for
     /// one of them to be a usable step.
-    fn mouse_scroll(&self, x: i32, y: i32, delta: i32);
+    fn mouse_scroll(&self, x: i32, y: i32, delta: i32) -> Result<(), HostError>;
     /// Sends a key combo like "Ctrl+S".
     /// Deliver a key to a specific window as a MESSAGE, bypassing the input queue.
     ///
@@ -1759,23 +2071,36 @@ pub trait Backend {
     /// path most likely to work here: Melodyne runs its own message pump with its own
     /// accelerator table, so a posted WM_KEYDOWN reaches TranslateAccelerator while a sent one
     /// would bypass it.
-    fn key_post(&self, hwnd: isize, key: &str) -> Result<(), String>;
+    ///
+    /// A key name that is not one raises ([`KeyRefusal::Mistake`]); what the moment decides — the
+    /// window gone, a program of higher rights, a key the layout cannot type — is answered.
+    fn key_post(&self, hwnd: isize, key: &str) -> Result<(), KeyRefusal>;
 
-    /// Sends a key combo like "Ctrl+S" as synthetic input.
-    fn key_send(&self, combo: &str) -> Result<(), String>;
+    /// Sends a key combo like "Ctrl+S" as synthetic input. A spec that does not parse raises
+    /// ([`KeyRefusal::Mistake`]); a key the layout cannot type, or an event that could not be
+    /// made, is answered. Beside the answer, whether any event went out ([`KeySend`]).
+    fn key_send(&self, combo: &str) -> KeySend;
     /// Types Unicode text.
-    fn type_text(&self, text: &str);
+    fn type_text(&self, text: &str) -> Result<(), HostError>;
 
-    /// Registers a global hotkey identified by `id` from a spec like "Ctrl+Alt+H".
-    fn register_hotkey(&self, id: i32, spec: &str) -> Result<(), String>;
+    /// Registers a global hotkey identified by `id` from a spec like "Ctrl+Alt+H". A spec this
+    /// backend's parser refuses is a mistake ([`KeyRefusal::Mistake`]); a combination the system
+    /// would not give it — another program holds it — is answered ([`KeyRefusal::Answer`]).
+    fn register_hotkey(&self, id: i32, spec: &str) -> Result<(), KeyRefusal>;
     /// Registers a hotkey whose press the operating system delivers itself — `host.hotkey.register`
     /// with `{ foreground = true }` (experimental). On Windows that is `RegisterHotKey` without
     /// the keyboard hook's matching, so a press arrives as `WM_HOTKEY`, which is what gives this
     /// process the right to bring a window of its own forward; see `hotkey_foreground` in lib.rs
     /// for the price. Everywhere else a hotkey is the system's own delivery already, so the
     /// default is the ordinary registration.
-    fn register_foreground_hotkey(&self, id: i32, spec: &str) -> Result<(), String> {
+    fn register_foreground_hotkey(&self, id: i32, spec: &str) -> Result<(), KeyRefusal> {
         self.register_hotkey(id, spec)
+    }
+    /// Why hotkey `id`, registered, is not held at the system now, or `None` when it is: a macOS
+    /// letter no key of the current layout types, kept and registered once a layout types it. The
+    /// default holds every hotkey it registered.
+    fn hotkey_parked(&self, _id: i32) -> Option<HostError> {
+        None
     }
     /// Unregisters a previously registered hotkey by id.
     fn unregister_hotkey(&self, id: i32);
@@ -1804,9 +2129,8 @@ pub trait Backend {
     /// module's made again while the press waits takes it only in the window it was pressed in —
     /// judged as a captured key is. Windows: `GetForegroundWindow`. macOS: the window the tap was
     /// last told is in front. Never the accessibility question [`Backend::resolve_key_scope`]
-    /// asks on a Mac: a hotkey arrives on the thread that also carries the event tap, at the
-    /// moment the frontmost application is most likely to be slow, and that question pins nothing
-    /// here.
+    /// asks on a Mac: a hotkey arrives on the event loop, at the moment the frontmost application
+    /// is most likely to be slow, and that question pins nothing here.
     fn key_front(&self) -> isize;
     /// The keyboard now, for passing key `vk`, pressed with the roles in `mask` on the physical key
     /// `phys` ([`Pressed::phys`]), on to the program in front ([`pass_on_strokes`]) — see
@@ -1834,6 +2158,24 @@ pub trait Backend {
     /// WHILE its own combination is still pressed, so anything it synthesises afterwards
     /// arrives with those modifiers attached — see the note in the overlay runtime.
     fn modifiers_down(&self) -> bool;
+    /// The user's double-click time: the interval in which quick repeats of a key count on
+    /// (`press.count`, taps.rs) for a binding that names no `within` of its own. Asked at every
+    /// press, so a setting the user changes holds from the next press on. Windows:
+    /// `GetDoubleClickTime`; macOS: `NSEvent.doubleClickInterval`. The default, for a platform with
+    /// neither, is Windows' default, [`DEFAULT_DOUBLE_CLICK`].
+    fn double_click_time(&self) -> std::time::Duration {
+        DEFAULT_DOUBLE_CLICK
+    }
+    /// The moment the last [`Backend::pump_pending`] began taking the presses queued for the host —
+    /// hotkeys first, captured keys after them — so that a press made before it has been handed
+    /// over by the time the pump returns. What a `taps = "final"` sequence's deadline is measured
+    /// against (taps.rs, `tick`), so that a press made before the deadline, and still queued
+    /// while the tick ran, goes on with its sequence instead of following it as a second. `None`
+    /// before the first pump, and for a backend that queues no presses (the default): the tick's
+    /// own moment then.
+    fn input_taken_at(&self) -> Option<std::time::Instant> {
+        None
+    }
     /// What the keyboard layout the user is typing in types for `vk` with the modifiers in
     /// `mask`, and whether that is a dead key — the one question `host.keys.check` needs the
     /// running system for, asked only for the shape [`layout_question`] names. `None` when it
@@ -1845,8 +2187,9 @@ pub trait Backend {
     /// the cheap half of "is a menu open", which the key hook already uses and
     /// which the menu watch should ask before paying for an accessibility walk.
     fn native_menu_open(&self) -> bool;
-    /// Installs the low-level keyboard hook (idempotent).
-    fn watch_keys(&self) -> Result<(), String>;
+    /// Installs the low-level keyboard hook (idempotent): the Windows hook's thread, the macOS
+    /// event tap. `Err` with what `host.keys.capture` answers; the next call tries again.
+    fn watch_keys(&self) -> Result<(), HostError>;
 
     /// Starts listening for what the operating system does to the whole session — sleep and
     /// wake, lock and unlock, the session going and coming back, display changes — which then
@@ -1889,12 +2232,41 @@ pub struct DroppedInput {
     pub hotkeys: Vec<i32>,
 }
 
+/// The double-click time where the system names none ([`Backend::double_click_time`]): Windows'
+/// default.
+pub const DEFAULT_DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A hotkey press as the backend hands it to the host ([`HostEvents::on_hotkey`]), once: a late
+/// hook's report and the system's delivery of the same press are paired before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotkeyPress {
+    /// How many key-downs the hook or the tap had let through to the program when it came in
+    /// ([`Pressed::seq`]): as the hook matched it, or as the system delivered it; on a Mac as the
+    /// tap stamped its key-down, or, for a press the tap did not see, as Carbon delivered it.
+    pub seq: u32,
+    /// How many of those end a count of quick repeats ([`Pressed::taps_seq`]): what the count is
+    /// decided by.
+    pub taps_seq: u32,
+    /// How many of those may be the press's own key-down: 1 on a Mac, whose tap sees a hotkey's
+    /// key-down at the HID level and lets it go on, counted, before Carbon matches it (queue.rs,
+    /// `push_hotkey`) — and, with no tap in, counts nothing, so no other key can be in the count
+    /// either. On Windows 0 for a press the hook swallowed, or was not called for, which only
+    /// `RegisterHotKey` delivered; and 1 for one the hook let through on purpose for
+    /// `RegisterHotKey` to deliver (a screen reader's modifier held), whose key-down it counted as it
+    /// let it go on (windows.rs, `settle_hotkey`). What the host's count of quick repeats takes for
+    /// no other key going down (taps.rs).
+    pub own: u32,
+    /// When it was pressed, as near as the platform says: Windows from the key event's or the
+    /// message's stamp on the tick clock, a Mac when the tap saw its key-down, or, for a press the
+    /// tap did not see, when Carbon handed it over. What the quick repeats are timed by, rather
+    /// than when the pump got to it.
+    pub at: std::time::Instant,
+}
+
 /// Sink for OS events, implemented by the host to bridge into Luau callbacks.
 pub trait HostEvents {
-    /// Hotkey `id` was pressed; `seq` is how many key-downs the hook or the tap had let through to
-    /// the program when it came in ([`Pressed::seq`]): as the hook matched it, or as the system
-    /// delivered it.
-    fn on_hotkey(&mut self, id: i32, seq: u32);
+    /// Hotkey `id` was pressed, as `press` says.
+    fn on_hotkey(&mut self, id: i32, press: HotkeyPress);
     fn on_window_activate(&mut self, win: WinInfo);
     /// The keyboard focus moved (possibly within the same top-level window).
     fn on_focus_change(&mut self);
@@ -1928,8 +2300,28 @@ pub trait HostEvents {
     fn on_tick(&mut self) {}
 }
 
-/// Maps a friendly key name ("Tab", "a", "F1", "Right", "Escape") to a Win32
-/// virtual-key code. (VK codes; only used by the Windows backend.)
+/// The keypad's Enter, as the host names it. Windows gives it no virtual key of its own — it is
+/// `VK_RETURN` with the extended-key flag — so the host numbers it 0x0E, a code Windows leaves
+/// unassigned, and the Windows hook and the macOS tap read the keypad's Enter as it only where a
+/// capture of it is in scope ([`keypad_enter_as`]); everywhere else the keypad's Enter is Return,
+/// as it always was. On a Mac it is `kVK_ANSI_KeypadEnter` (`macos/keys.rs`).
+pub const VK_NUMPAD_ENTER: u32 = 0x0E;
+/// `VK_RETURN`: both Enters to Windows, and the main one's code on a Mac.
+pub const VK_RETURN: u32 = 0x0D;
+
+/// The keypad's keys other than its Enter, by the spec's names: Windows' own virtual keys
+/// (`VK_NUMPAD0`–`VK_NUMPAD9` are 0x60 to 0x69 and come first by arithmetic in [`key_to_vk`]).
+const KEYPAD_KEYS: [(&str, u32); 5] = [
+    ("NumpadMultiply", 0x6A), // VK_MULTIPLY
+    ("NumpadAdd", 0x6B),      // VK_ADD
+    ("NumpadSubtract", 0x6D), // VK_SUBTRACT
+    ("NumpadDecimal", 0x6E),  // VK_DECIMAL
+    ("NumpadDivide", 0x6F),   // VK_DIVIDE
+];
+
+/// Maps a friendly key name ("Tab", "a", "F1", "Right", "Escape", "Numpad1") to a Win32
+/// virtual-key code — the host's key vocabulary on every platform, with one code of its own,
+/// [`VK_NUMPAD_ENTER`].
 pub fn key_to_vk(name: &str) -> Option<u32> {
     let k = name.trim();
     if k.chars().count() == 1 {
@@ -1946,6 +2338,16 @@ pub fn key_to_vk(name: &str) -> Option<u32> {
         if (1..=24).contains(&n) {
             return Some(0x70 + (n - 1));
         }
+    }
+    // The keypad: `Numpad` and a digit, its Enter, and its four operators and decimal key.
+    if let Some(rest) = lower.strip_prefix("numpad") {
+        if let [d @ b'0'..=b'9'] = rest.as_bytes() {
+            return Some(0x60 + u32::from(d - b'0'));
+        }
+        if rest == "enter" {
+            return Some(VK_NUMPAD_ENTER);
+        }
+        return KEYPAD_KEYS.iter().find(|(n, _)| n[6..].eq_ignore_ascii_case(rest)).map(|(_, vk)| *vk);
     }
     Some(match lower.as_str() {
         "space" => 0x20,
@@ -1975,8 +2377,15 @@ pub fn vk_name(vk: u32) -> Option<String> {
     if (0x70..=0x87).contains(&vk) {
         return Some(format!("F{}", vk - 0x70 + 1));
     }
+    if (0x60..=0x69).contains(&vk) {
+        return Some(format!("Numpad{}", vk - 0x60));
+    }
+    if let Some((name, _)) = KEYPAD_KEYS.iter().find(|(_, v)| *v == vk) {
+        return Some((*name).to_string());
+    }
     Some(
         match vk {
+            VK_NUMPAD_ENTER => "NumpadEnter",
             0x20 => "Space",
             0x0D => "Return",
             0x1B => "Escape",
@@ -2020,8 +2429,25 @@ pub const MASK_TAP: u8 = 0x10;
 /// modifier. Every chord that holds both is VoiceOver's before it is anybody else's.
 pub const MAC_VOICEOVER_LAYER: u8 = MASK_WIN | MASK_ALT;
 
-/// One capture as the keyboard hook or the event tap holds it: a combination, and the module
-/// that captured it, by the index the host numbers modules with.
+/// Whether a key-down of virtual key `vk` types no character, so that a line of the log may name it:
+/// Backspace (a Mac's Delete), Tab, Return and the host's NumpadEnter, Escape, Page Up, Page Down,
+/// End, Home, the four arrows, Delete (a Mac's Forward Delete), F1 to F24, and the modifiers
+/// themselves. Every other key types one, or may on some layout — letters, digits, punctuation,
+/// Space, the keypad's digits and signs — and the log never names it: the keyboard hook and the
+/// event tap see every key typed into every program, and a line per such key is the text typed, a
+/// password's included (the developer's Mac test of 2026-11-11 logged his notes so). Asked by the
+/// Mac tap's trace (`macos/tap_handoff.rs`, `unclaimed_note`) and by both lines about late keys
+/// (`macos/tap.rs`, `hook_watch::late_key_line`).
+pub(crate) const fn types_no_character(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x08 | 0x09 | 0x0D | 0x0E | 0x10..=0x12 | 0x14 | 0x1B | 0x21..=0x28 | 0x2E | 0x5B | 0x5C | 0x70..=0x87 | 0xA0..=0xA5
+    )
+}
+
+/// One capture as the keyboard hook or the event tap holds it: a combination, the module that
+/// captured it, by the index the host numbers modules with, and whether a menu flag lets its key
+/// through.
 ///
 /// The host hands the whole set over in registration order — the order `host.keys.capture` was
 /// called in — and only the captures of enabled modules. The order is what decides between two
@@ -2032,6 +2458,13 @@ pub struct Captured {
     pub vk: u32,
     pub mask: u8,
     pub owner: u32,
+    /// `host.keys.capture`'s `menu = "taken"`: the capture takes its key while a menu flag counts
+    /// for the window in front ([`menu_flag_owners`]), where every other capture lets it through
+    /// — for a key that must never reach the program while a module lets its others through to
+    /// it (the overlay runtime's swallowed keys during a hand-over). A menu the system drew still
+    /// lets it through: that menu has the keyboard, not the program's window. `false`, the
+    /// default (`menu = "through"`), for every capture that does not ask.
+    pub menu_taken: bool,
 }
 
 /// What one module set with `host.keys.scope` and `host.keys.menuOpen`: the window its captures
@@ -2117,7 +2550,9 @@ pub fn menu_flag_owners<'a>(
 ///   (`native_menu`, asked only once a capture is in scope, as it costs a call on Windows), or
 ///   a menu flag that counts for the window in front ([`menu_flag_owners`]) — the flag of one
 ///   module lets every capture in that window through, since a menu open there is open for
-///   every key pressed there.
+///   every key pressed there — but for a capture taken in a menu ([`Captured::menu_taken`]),
+///   which the flag leaves its key: the earliest capture in scope decides that, as it decides
+///   who takes it.
 ///
 /// The scope is a whole top-level window. Two plug-ins inside one DAW window share it, so there
 /// the earlier registration wins.
@@ -2137,11 +2572,11 @@ pub fn capture_decision(
     native_menu: impl FnOnce() -> bool,
 ) -> Option<Capture> {
     let mut any = false;
-    let mut taker = None;
+    let mut taker: Option<&Captured> = None;
     for c in set.iter().filter(|c| c.vk == vk && c.mask == mask) {
         any = true;
         if in_scope(owners, c.owner, front) {
-            taker = Some(c.owner);
+            taker = Some(c);
             break;
         }
     }
@@ -2149,18 +2584,43 @@ pub fn capture_decision(
         return None;
     }
     if own_has_keyboard {
-        return Some(Capture::Pass { why: PassWhy::OwnWindow, owner: taker });
+        return Some(Capture::Pass { why: PassWhy::OwnWindow, owner: taker.map(|c| c.owner) });
     }
-    let Some(owner) = taker else {
+    let Some(taker) = taker else {
         return Some(Capture::Pass { why: PassWhy::OutOfScope, owner: None });
     };
+    let owner = taker.owner;
     if native_menu() {
         return Some(Capture::Pass { why: PassWhy::MenuMode, owner: Some(owner) });
     }
-    if menu_flag_owners(set, owners, front).next().is_some() {
+    if !taker.menu_taken && menu_flag_owners(set, owners, front).next().is_some() {
         return Some(Capture::Pass { why: PassWhy::MenuFlag, owner: Some(owner) });
     }
     Some(Capture::Take { owner })
+}
+
+/// Whether the earliest capture of `(vk, mask)` in scope for `front` is one taken in a menu
+/// ([`Captured::menu_taken`]): a key a menu flag does not let through. The Windows hook and the
+/// Mac tap ask it before they note an unmodified Return or Escape as gone through for a menu
+/// flag (`host.keys.passedThrough`), which a capture that takes it never let through. One walk of
+/// the set, as [`capture_decision`]'s.
+pub fn menu_taken(set: &[Captured], owners: &[OwnerKeys], vk: u32, mask: u8, front: isize) -> bool {
+    set.iter()
+        .find(|c| c.vk == vk && c.mask == mask && in_scope(owners, c.owner, front))
+        .is_some_and(|c| c.menu_taken)
+}
+
+/// The key the keypad's Enter is, pressed with the roles in `mask` while `front` is in front:
+/// [`VK_NUMPAD_ENTER`] while a capture of that combination is in scope there — the more particular
+/// name wins — and Return otherwise, as both Enters always were. Decided at every key event, a
+/// key-up included, by the Windows hook and the macOS tap before they match anything; one walk of
+/// the captured set.
+pub fn keypad_enter_as(set: &[Captured], owners: &[OwnerKeys], mask: u8, front: isize) -> u32 {
+    if set.iter().any(|c| c.vk == VK_NUMPAD_ENTER && c.mask == mask && in_scope(owners, c.owner, front)) {
+        VK_NUMPAD_ENTER
+    } else {
+        VK_RETURN
+    }
 }
 
 /// macOS: whether the tap swallows a key-down before it is decided: the keyboard's auto-repeat
@@ -2203,6 +2663,11 @@ pub struct Pressed {
     /// ([`KeyboardNow::let_through`]): a key let through after it, which reached the program
     /// before it, moves the count on.
     pub seq: u32,
+    /// How many of those end a count of quick repeats (taps.rs): all but the ones this application
+    /// sent itself with `host.input.send`, which the hook or the tap knows by their mark. A count
+    /// of its own, read with one load as `seq` is, so that a press is never read halfway through a
+    /// key that moved both.
+    pub taps_seq: u32,
     /// The physical key, where the platform names one apart from the virtual key: Windows the scan
     /// code, with 0xE000 for an extended key (as `MapVirtualKeyW` with `MAPVK_VK_TO_VSC_EX` writes
     /// it), macOS the keycode. `None` for a hotkey, whose press the system matched, and for a key
@@ -2635,6 +3100,23 @@ fn key_word(os: KeyOs, vk: u32, style: Option<KeyStyle>) -> String {
     let Some(style) = style else { return named };
     let mac = os == KeyOs::Macos;
     let spoken = style == KeyStyle::Spoken;
+    // The keypad, as each platform calls it — "Keypad" in Apple's key codes and documentation,
+    // "Numpad" spoken and "Num" written on Windows, its own key names (`GetKeyNameTextW`) — and
+    // the operators by what they do, which no layout changes: "Numpad Plus", "Keypad Decimal".
+    let pad = if mac { "Keypad" } else if spoken { "Numpad" } else { "Num" };
+    let keypad = match vk {
+        0x60..=0x69 => Some((vk - 0x60).to_string()),
+        VK_NUMPAD_ENTER => Some("Enter".to_string()),
+        0x6A => Some("Multiply".to_string()),
+        0x6B => Some("Plus".to_string()),
+        0x6D => Some("Minus".to_string()),
+        0x6E => Some("Decimal".to_string()),
+        0x6F => Some("Divide".to_string()),
+        _ => None,
+    };
+    if let Some(key) = keypad {
+        return format!("{pad} {key}");
+    }
     let word = match vk {
         0x0D if mac => "Return",
         0x0D => "Enter",
@@ -2765,8 +3247,9 @@ pub const REASON_RESERVED: &str = "reserved";
 /// macOS: the combination holds Control and Option together, VoiceOver's modifier — the Win and
 /// Alt roles ([`MAC_VOICEOVER_LAYER`]).
 pub const REASON_VOICEOVER: &str = "voiceover";
-/// macOS: the key has no key code (F21–F24).
-pub const REASON_NO_KEYCODE: &str = "no-keycode";
+/// The key has no code a hotkey can be registered on: macOS has no key code for F21–F24, and
+/// Windows no virtual key for the keypad's Enter apart from Return's ([`VK_NUMPAD_ENTER`]).
+pub const REASON_NO_KEYCODE: &str = "no_keycode";
 /// A modifier pressed on its own: something `host.keys.capture` watches, and never a hotkey.
 pub const REASON_TAP: &str = "tap";
 /// Windows: Ctrl+Alt is AltGr, and this one types a character in the current layout.
@@ -2780,10 +3263,12 @@ pub fn reason_blocks(reason: &str) -> bool {
     matches!(reason, REASON_PARSE | REASON_RESERVED | REASON_VOICEOVER | REASON_NO_KEYCODE)
 }
 
-/// Does `host.hotkey.register` raise for a spec `check` gives this reason? Every reason that
-/// makes a registration impossible rather than merely costly: VoiceOver's layer is not one of
-/// them, because a Mac whose VoiceOver modifier is Caps Lock, or that runs no VoiceOver, gets
-/// the key. The overlay runtime skips its control hotkeys by the same list.
+/// Does `host.hotkey.register` refuse a spec `check` gives this reason — raising for one that
+/// does not parse or is a tap, answering `nil, err` for a key the system keeps or has no key code
+/// for ([`hotkey_refusal_for`])? Every reason that makes a registration impossible rather than
+/// merely costly: VoiceOver's layer is not one of them, because a Mac whose VoiceOver modifier is
+/// Caps Lock, or that runs no VoiceOver, gets the key. The overlay runtime skips its control
+/// hotkeys by the same list.
 pub fn reason_refuses_hotkey(reason: &str) -> bool {
     matches!(reason, REASON_PARSE | REASON_RESERVED | REASON_NO_KEYCODE | REASON_TAP)
 }
@@ -2841,7 +3326,7 @@ pub fn reserved_for(os: KeyOs, vk: u32, mask: u8) -> Option<&'static str> {
 /// F21–F24; `macos/keys.rs` checks this against its table. A letter always has one here: which
 /// key types it is the keyboard layout's answer, which can change while the application runs,
 /// so a hotkey on a letter no key of the current layout types is accepted and parked by the
-/// macOS backend until a layout that types it is selected, not refused as `no-keycode`.
+/// macOS backend until a layout that types it is selected, not refused as `no_keycode`.
 pub fn has_mac_keycode(vk: u32) -> bool {
     !(0x84..=0x87).contains(&vk)
 }
@@ -2916,6 +3401,11 @@ pub fn check_spec_for(
             check.reasons.push(REASON_NO_KEYCODE);
         }
     }
+    // Windows has no virtual key of the keypad's Enter apart from Return's, and `RegisterHotKey`
+    // takes nothing else: a hotkey on it would be both Enters. A capture takes it alone.
+    if os == KeyOs::Windows && vk == VK_NUMPAD_ENTER && mask & MASK_TAP == 0 {
+        check.reasons.push(REASON_NO_KEYCODE);
+    }
     if let Some(reason) = layout_question(os, mask) {
         if let Some((text, dead)) = layout(vk, mask) {
             check.reasons.push(reason);
@@ -2935,38 +3425,56 @@ pub fn check_spec_for(
 /// the "Binding unavailable" dialog, which blames another application that uses the key. The
 /// [`reason_refuses_hotkey`] reasons of [`check_spec_for`], and derived from them, so the two
 /// cannot say different things.
-pub fn hotkey_refusal_for(os: KeyOs, spec: &str) -> Option<String> {
+///
+/// A tap is a mistake in the call on every platform, and raises ([`KeyRefusal::Mistake`]); a key
+/// this platform keeps or has no code for is answered `nil, err` (`taken`, `not_supported`).
+pub fn hotkey_refusal_for(os: KeyOs, spec: &str) -> Option<KeyRefusal> {
+    use crate::errors::hotkey;
     let (vk, mask) = key_spec(spec)?;
     let check = check_spec_for(os, spec, |_, _| None);
     let reason = check.reasons.iter().copied().find(|r| reason_refuses_hotkey(r))?;
     let shown = describe_key_for(os, vk, mask, KeyStyle::Short);
     Some(match reason {
-        REASON_TAP => format!(
+        REASON_TAP => KeyRefusal::Mistake(format!(
             "the hotkey '{spec}' ({shown}) is a modifier pressed on its own, which cannot be a \
              global hotkey: capture it with host.keys.capture instead"
-        ),
-        REASON_NO_KEYCODE => format!(
-            "the hotkey '{spec}' ({shown}) cannot be registered: macOS has no key code for {}. \
-             Choose another key",
-            key_word(os, vk, Some(KeyStyle::Short))
-        ),
-        _ => format!(
-            "the hotkey '{spec}' ({shown}) is kept by the system and cannot be registered: {}. \
-             Choose another combination",
-            reserved_for(os, vk, mask).unwrap_or("the system uses it")
-        ),
+        )),
+        REASON_NO_KEYCODE if os == KeyOs::Windows => KeyRefusal::Answer(HostError::with(
+            &hotkey::NO_VK,
+            format!(
+                "the hotkey '{spec}' ({shown}) cannot be registered: Windows has no virtual key for \
+                 the keypad's Enter apart from Enter's, and RegisterHotKey would take both. Capture \
+                 it with host.keys.capture, or choose another key"
+            ),
+        )),
+        REASON_NO_KEYCODE => KeyRefusal::Answer(HostError::with(
+            &hotkey::NO_KEYCODE,
+            format!(
+                "the hotkey '{spec}' ({shown}) cannot be registered: macOS has no key code for {}. \
+                 Choose another key",
+                key_word(os, vk, Some(KeyStyle::Short))
+            ),
+        )),
+        _ => KeyRefusal::Answer(HostError::with(
+            &hotkey::KEPT_BY_SYSTEM,
+            format!(
+                "the hotkey '{spec}' ({shown}) is kept by the system and cannot be registered: {}. \
+                 Choose another combination",
+                reserved_for(os, vk, mask).unwrap_or("the system uses it")
+            ),
+        )),
     })
 }
 
 /// What `host.hotkey.register` claims for `spec` on `os`: its `(vk, mask)`, and the spelling the
 /// claim is recorded, logged and handed to the backend under — the canonical one
 /// ([`spec_name_for`]), or the author's own for a spec that does not parse, which the backend
-/// then refuses with the parser's error. `Err`, with the message the binding raises, for
-/// everything [`hotkey_refusal_for`] refuses: then there is nothing to record and nothing to
-/// register, so a refused spec reaches neither the backend nor, on Windows, the keyboard
-/// hook's table. One function, so that "refused before anything is registered" is its order
-/// and not a convention of the binding's.
-pub fn hotkey_claim_for(os: KeyOs, spec: &str) -> Result<(Option<(u32, u8)>, String), String> {
+/// then refuses with the parser's error. `Err` for everything [`hotkey_refusal_for`] refuses —
+/// the sentence the binding raises, or the error value it answers: then there is nothing to
+/// record and nothing to register, so a refused spec reaches neither the backend nor, on
+/// Windows, the keyboard hook's table. One function, so that "refused before anything is
+/// registered" is its order and not a convention of the binding's.
+pub fn hotkey_claim_for(os: KeyOs, spec: &str) -> Result<(Option<(u32, u8)>, String), KeyRefusal> {
     if let Some(why) = hotkey_refusal_for(os, spec) {
         return Err(why);
     }
@@ -3078,7 +3586,7 @@ mod recognise_each_tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn text(t: &str) -> Result<OcrText, String> {
+    fn text(t: &str) -> Result<OcrText, HostError> {
         Ok(OcrText { text: t.into(), words: vec![], lines: vec![], fallback: None, skipped: false })
     }
 
@@ -3102,12 +3610,74 @@ mod recognise_each_tests {
         assert_eq!(done.get(), 2);
         assert_eq!(answers.len(), 5, "every region is still answered");
         assert_eq!(answers[1].as_ref().unwrap().text, "1");
-        assert!(answers[2..].iter().all(|a| a.as_ref().err().map(String::as_str) == Some(CLOSING)));
+        assert!(answers[2..].iter().all(|a| a.as_ref().err() == Some(&closing())));
+        assert_eq!(closing().reason(), &crate::errors::ocr::CLOSING);
 
         // Neither is required: the legacy shape reads everything and reports nothing.
         let plain = Recognise { lang: None, fast_ok: true, preempt: None, stop: None, region_done: None };
         assert_eq!(plain.each(0..3, |_| text("x")).len(), 3);
     }
+}
+
+/// A key spec a shipped module, tool or example writes, as [`shipped_key_specs`] reads it.
+#[cfg(test)]
+pub(crate) struct ShippedKey {
+    pub file: std::path::PathBuf,
+    pub spec: String,
+    /// The platforms it is asked on: the one whose entry of a `host.os.pick` it is, both otherwise.
+    pub oses: &'static [KeyOs],
+}
+
+/// Every key spec the Luau of modules/, tools/ and examples/ writes: each string literal that
+/// parses as one, a tap included.
+///
+/// Read from the sources rather than listed, so a key added later is read too. A literal written
+/// as one platform's entry of a `host.os.pick` (`windows = "…"`, `linux = "…"`, `macos = "…"`) is
+/// that platform's only — the overlay runtime's tab keys are Ctrl+Tab on Windows and Control+Tab
+/// (`Meta+Tab`) on a Mac, where Ctrl+Tab would be Command+Tab, the application switcher. Linux's
+/// entry is read the Windows way. Per line, so one stray quote in a comment cannot turn the rest
+/// of a file inside out; comments are read too, which only means more specs.
+#[cfg(test)]
+pub(crate) fn shipped_key_specs() -> Vec<ShippedKey> {
+    use KeyOs::{Macos, Windows};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    let mut stack: Vec<std::path::PathBuf> = ["modules", "tools", "examples"].iter().map(|d| root.join(d)).collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "luau") {
+                files.push(p);
+            }
+        }
+    }
+    assert!(files.len() > 20, "the module sources were not found under {}", root.display());
+    let mut keys = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('"').collect();
+            for i in (1..parts.len()).step_by(2) {
+                let spec = parts[i];
+                if spec.len() > 40 || key_spec(spec).is_none() {
+                    continue;
+                }
+                let entry = parts[i - 1].trim_end();
+                let oses: &'static [KeyOs] = if entry.ends_with("macos =") {
+                    &[Macos]
+                } else if entry.ends_with("windows =") || entry.ends_with("linux =") {
+                    &[Windows]
+                } else {
+                    &[Windows, Macos]
+                };
+                keys.push(ShippedKey { file: file.clone(), spec: spec.to_string(), oses });
+            }
+        }
+    }
+    keys
 }
 
 #[cfg(test)]
@@ -3354,10 +3924,12 @@ mod key_grammar_tests {
         keys.extend((1..=24).map(|n| format!("F{n}")));
         for k in [
             "Space", "Enter", "Return", "Esc", "Escape", "Tab", "Backspace", "Delete", "Del", "Up",
-            "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown",
+            "Down", "Left", "Right", "Home", "End", "PageUp", "PageDown", "NumpadEnter", "NumpadAdd",
+            "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal",
         ] {
             keys.push(k.to_string());
         }
+        keys.extend((0..=9).map(|n| format!("Numpad{n}")));
         let mods = [
             "", "Ctrl+", "Control+", "Cmd+", "Command+", "Alt+", "Option+", "Shift+", "Win+",
             "Super+", "Meta+", "Ctrl+Alt+Shift+Win+", "Meta+Alt+", "Cmd+Shift+",
@@ -3424,6 +3996,57 @@ mod key_grammar_tests {
         assert_eq!(describe_spec_for(Windows, "Hyper+X", Spoken), None);
     }
 
+    /// The keypad's names: `Numpad` and a digit, `NumpadEnter`, and the four operators and the
+    /// decimal key by the W3C `KeyboardEvent.code` names, any case. Windows' own virtual keys, but
+    /// for the Enter, which has none of its own and is the host's 0x0E; one spelling each, which
+    /// `normalize` gives back and `describe` says in the platform's word for the keypad.
+    #[test]
+    fn the_keypad_has_names_of_its_own() {
+        use KeyStyle::{Short, Spoken};
+        for (n, vk) in (0..=9).map(|n| (n, 0x60 + n)) {
+            assert_eq!(key_to_vk(&format!("Numpad{n}")), Some(vk));
+            assert_eq!(key_to_vk(&format!("numpad{n}")), Some(vk));
+            assert_eq!(vk_name(vk), Some(format!("Numpad{n}")));
+        }
+        for (name, vk) in [
+            ("NumpadEnter", VK_NUMPAD_ENTER),
+            ("NumpadMultiply", 0x6A),
+            ("NumpadAdd", 0x6B),
+            ("NumpadSubtract", 0x6D),
+            ("NumpadDecimal", 0x6E),
+            ("NumpadDivide", 0x6F),
+        ] {
+            assert_eq!(key_to_vk(name), Some(vk), "{name}");
+            assert_eq!(key_to_vk(&name.to_ascii_uppercase()), Some(vk), "{name}");
+            assert_eq!(key_to_vk(&format!(" {} ", name.to_ascii_lowercase())), Some(vk), "{name}");
+            assert_eq!(vk_name(vk).as_deref(), Some(name));
+        }
+        assert_eq!(VK_NUMPAD_ENTER, 0x0E, "a code Windows leaves unassigned");
+        for not in ["Numpad", "Numpad10", "Numpad-1", "NumpadPlus", "NumpadMinus", "NumpadDot", "Num1", "Keypad1", "NumpadEqual"] {
+            assert_eq!(key_to_vk(not), None, "{not}");
+        }
+        assert_eq!(vk_name(0x6C), None, "VK_SEPARATOR is no key of the spec");
+        let n = |os, s| normalize_spec_for(os, s);
+        assert_eq!(n(Windows, "ctrl+numpad1").as_deref(), Some("Ctrl+Numpad1"));
+        assert_eq!(n(Macos, "Ctrl+NUMPADENTER").as_deref(), Some("Cmd+NumpadEnter"));
+        assert_ne!(n(Windows, "NumpadEnter"), n(Windows, "Return"), "two keys");
+        assert_ne!(n(Windows, "Numpad1"), n(Windows, "1"));
+        let d = |os, s, st| describe_spec_for(os, s, st).unwrap();
+        assert_eq!(d(Windows, "Numpad1", Spoken), "Numpad 1");
+        assert_eq!(d(Windows, "Numpad1", Short), "Num 1");
+        assert_eq!(d(Windows, "Ctrl+NumpadEnter", Spoken), "Control+Numpad Enter");
+        assert_eq!(d(Windows, "NumpadAdd", Spoken), "Numpad Plus");
+        assert_eq!(d(Windows, "NumpadSubtract", Short), "Num Minus");
+        assert_eq!(d(Windows, "NumpadMultiply", Spoken), "Numpad Multiply");
+        assert_eq!(d(Windows, "NumpadDivide", Spoken), "Numpad Divide");
+        assert_eq!(d(Windows, "NumpadDecimal", Short), "Num Decimal");
+        assert_eq!(d(Linux, "Numpad0", Spoken), "Numpad 0");
+        assert_eq!(d(Macos, "Numpad0", Spoken), "Keypad 0");
+        assert_eq!(d(Macos, "Numpad0", Short), "Keypad 0");
+        assert_eq!(d(Macos, "Ctrl+NumpadEnter", Spoken), "Command+Keypad Enter");
+        assert_eq!(d(Macos, "Shift+NumpadAdd", Short), "Shift+Keypad Plus");
+    }
+
     /// The reserved lists, in role terms: on a Mac Command is `Ctrl` (or `Cmd`) in a spec and
     /// Control is `Win` (or `Meta`), so `"Ctrl+Q"` is Command+Q there and `"Win+Q"` is not.
     #[test]
@@ -3480,6 +4103,17 @@ mod key_grammar_tests {
         }
         assert_eq!(check_spec_for(Macos, "F21", none).reasons, vec![REASON_NO_KEYCODE]);
         assert!(check_spec_for(Windows, "F21", none).ok());
+        // Windows has no virtual key of the keypad's Enter apart from Return's: no hotkey on it.
+        for spec in ["NumpadEnter", "Ctrl+NumpadEnter"] {
+            assert_eq!(check_spec_for(Windows, spec, none).reasons, vec![REASON_NO_KEYCODE], "{spec}");
+            assert!(check_spec_for(Macos, spec, none).reasons.is_empty(), "{spec} on a Mac");
+        }
+        assert_eq!(check_spec_for(Windows, "NumpadEnter tap", none).reasons, vec![REASON_TAP]);
+        for spec in ["Numpad0", "Numpad9", "Shift+NumpadAdd", "NumpadSubtract", "NumpadMultiply", "NumpadDivide", "NumpadDecimal"] {
+            for os in ALL {
+                assert!(check_spec_for(os, spec, none).reasons.is_empty(), "{spec} on {os:?}");
+            }
+        }
         let c = check_spec_for(Windows, "F12", none);
         assert_eq!(c.reasons, vec![REASON_RESERVED]);
         assert!(!c.ok());
@@ -3531,21 +4165,42 @@ mod key_grammar_tests {
 
     /// What no operating system can hold is refused when the module asks, with the reason —
     /// not left to the claim, where it used to end in a dialog blaming another application.
+    /// A key the system keeps or has no key code for is answered (`taken`, `not_supported`); a tap
+    /// raises on every platform.
     #[test]
     fn register_refuses_what_can_never_be_held() {
+        use crate::errors::hotkey;
+        let answered = |r: &KeyRefusal| match r {
+            KeyRefusal::Answer(e) => Some(e.reason()),
+            KeyRefusal::Mistake(_) => None,
+        };
         let why = hotkey_refusal_for(Windows, "F12").unwrap();
+        assert_eq!(answered(&why), Some(&hotkey::KEPT_BY_SYSTEM));
+        let why = why.to_string();
         assert!(why.contains("'F12'") && why.contains("debugger"), "{why}");
         let why = hotkey_refusal_for(Macos, "Ctrl+Q").unwrap();
+        assert_eq!(answered(&why), Some(&hotkey::KEPT_BY_SYSTEM));
+        let why = why.to_string();
         assert!(why.contains("'Ctrl+Q' (Cmd+Q)") && why.contains("quits"), "{why}");
         assert_eq!(hotkey_refusal_for(Windows, "Ctrl+Q"), None);
         assert_eq!(hotkey_refusal_for(Macos, "Win+Q"), None, "Control+Q on a Mac");
         for os in ALL {
             let why = hotkey_refusal_for(os, "Alt tap").unwrap();
+            assert_eq!(answered(&why), None, "a tap is a mistake in the call: {os:?}");
+            let why = why.to_string();
             assert!(why.contains("on its own") && why.contains("host.keys.capture"), "{os:?}: {why}");
         }
         let why = hotkey_refusal_for(Macos, "Shift+F21").unwrap();
+        assert_eq!(answered(&why), Some(&hotkey::NO_KEYCODE));
+        let why = why.to_string();
         assert!(why.contains("no key code for F21"), "{why}");
         assert_eq!(hotkey_refusal_for(Windows, "F21"), None, "Windows has F21");
+        let why = hotkey_refusal_for(Windows, "Ctrl+NumpadEnter").unwrap();
+        assert_eq!(answered(&why), Some(&hotkey::NO_VK));
+        let why = why.to_string();
+        assert!(why.contains("'Ctrl+NumpadEnter' (Ctrl+Num Enter)") && why.contains("host.keys.capture"), "{why}");
+        assert_eq!(hotkey_refusal_for(Macos, "Ctrl+NumpadEnter"), None, "a Mac's keypad Enter has its key code");
+        assert_eq!(hotkey_refusal_for(Windows, "Ctrl+Numpad1"), None);
         assert_eq!(hotkey_refusal_for(Windows, "Ctrl+F12"), None);
         assert_eq!(hotkey_refusal_for(Macos, "Win+Alt+X"), None, "VoiceOver's is said, not refused");
         assert_eq!(hotkey_refusal_for(Windows, "Hyper+X"), None, "the parser answers that one");
@@ -3584,7 +4239,8 @@ mod key_grammar_tests {
             "F12", "Win+L", "Ctrl+Q", "Cmd+Q", "Win+Q", "Ctrl+F5", "Cmd+Alt+F5", "Ctrl+Shift+3",
             "Ctrl+Tab", "Meta+Tab", "Alt tap", "Ctrl tap", "F21", "Ctrl+F24", "Ctrl+Alt+X",
             "Win+Alt+X", "Ctrl+Alt+Q", "Ctrl+Shift+Win+Alt+F6", "Cmd+Shift+F6", "Ctrl+Shift+F9",
-            "Alt+P", "Tab", "Hyper+X", "Mod+S",
+            "Alt+P", "Tab", "Hyper+X", "Mod+S", "NumpadEnter", "Ctrl+NumpadEnter", "Numpad1",
+            "NumpadEnter tap",
         ];
         for os in ALL {
             for s in specs {
@@ -3770,59 +4426,29 @@ mod key_grammar_tests {
         }
     }
 
-    /// No key a shipped module, tool or example asks for becomes refused, on either platform.
-    ///
-    /// Read from the sources rather than listed, so a key added later is checked too: every
-    /// string literal in their Luau that parses as a key spec. A literal on a line that is one
-    /// platform's entry of a `host.os.pick` (`windows = "…"`, `macos = "…"`) is that platform's
-    /// only — the overlay runtime's tab keys are Ctrl+Tab on Windows and Control+Tab (`Meta+Tab`)
-    /// on a Mac, where Ctrl+Tab would be Command+Tab, the application switcher.
+    /// No key a shipped module, tool or example asks for becomes refused, on either platform: each
+    /// one [`shipped_key_specs`] reads, on the platforms it is asked on. A tap is a capture only,
+    /// and so is the keypad's Enter on Windows in examples/taps, which asks for a hotkey on it to
+    /// hear the refusal; anywhere else a hotkey on it is caught here.
     #[test]
     fn no_shipped_key_is_refused() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut files = Vec::new();
-        let mut stack: Vec<std::path::PathBuf> =
-            ["modules", "tools", "examples"].iter().map(|d| root.join(d)).collect();
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().is_some_and(|x| x == "luau") {
-                    files.push(p);
-                }
-            }
-        }
-        assert!(files.len() > 20, "the module sources were not found under {}", root.display());
         let mut seen = 0;
         let mut picked_for_a_mac = 0;
-        for f in files {
-            let text = std::fs::read_to_string(&f).unwrap();
-            // Per line, so one stray quote in a comment cannot turn the rest of the file inside
-            // out; comments are scanned too, which only means more specs checked.
-            for line in text.lines() {
-                let oses: &[KeyOs] = if line.contains("macos =") {
-                    &[Macos]
-                } else if line.contains("windows =") || line.contains("linux =") {
-                    &[Windows]
-                } else {
-                    &[Windows, Macos]
-                };
-                for lit in line.split('"').skip(1).step_by(2) {
-                    // A tap is a capture only; one written in a module is one it captures.
-                    let tap = key_spec(lit).is_some_and(|(_, m)| m & MASK_TAP != 0);
-                    if lit.len() > 40 || key_spec(lit).is_none() || tap {
-                        continue;
-                    }
-                    seen += 1;
-                    if oses == [Macos] {
-                        picked_for_a_mac += 1;
-                    }
-                    for &os in oses {
-                        assert_eq!(hotkey_refusal_for(os, lit), None, "{} asks for '{lit}'", f.display());
-                    }
+        for key in shipped_key_specs() {
+            let (vk, mask) = key_spec(&key.spec).unwrap();
+            // A tap is a capture only; one written in a module is one it captures.
+            if mask & MASK_TAP != 0 {
+                continue;
+            }
+            seen += 1;
+            if key.oses == [Macos] {
+                picked_for_a_mac += 1;
+            }
+            for &os in key.oses {
+                if os == Windows && vk == VK_NUMPAD_ENTER && key.file.ends_with("examples/taps/src/main.luau") {
+                    continue;
                 }
+                assert_eq!(hotkey_refusal_for(os, &key.spec), None, "{} asks for '{}'", key.file.display(), key.spec);
             }
         }
         assert!(seen > 20, "only {seen} key specs found; the scan is not reading the modules");
@@ -3842,7 +4468,28 @@ mod capture_decision_tests {
     const SPACE: u32 = 0x20;
 
     fn cap(owner: u32, vk: u32, mask: u8) -> Captured {
-        Captured { vk, mask, owner }
+        Captured { vk, mask, owner, menu_taken: false }
+    }
+
+    /// A capture made with `menu = "taken"`.
+    fn held(owner: u32, vk: u32, mask: u8) -> Captured {
+        Captured { menu_taken: true, ..cap(owner, vk, mask) }
+    }
+
+    /// Where the keypad's Enter goes: NumpadEnter while a capture of that combination is in scope
+    /// for the window in front, and Return everywhere else — no such capture, one with other
+    /// modifiers, or one scoped to another window.
+    #[test]
+    fn the_keypad_s_enter_is_numpad_enter_only_where_a_capture_of_it_is_in_scope() {
+        assert_eq!(keypad_enter_as(&[], &[], 0, W1), VK_RETURN);
+        let set = [cap(1, VK_RETURN, 0), cap(2, VK_NUMPAD_ENTER, 0), cap(3, VK_NUMPAD_ENTER, MASK_CTRL)];
+        assert_eq!(keypad_enter_as(&set, &[], 0, W1), VK_NUMPAD_ENTER, "in every window");
+        assert_eq!(keypad_enter_as(&set, &[], MASK_CTRL, W1), VK_NUMPAD_ENTER);
+        assert_eq!(keypad_enter_as(&set, &[], MASK_SHIFT, W1), VK_RETURN, "other modifiers");
+        let owners = [own(2, W2, false)];
+        assert_eq!(keypad_enter_as(&set, &owners, 0, W1), VK_RETURN, "scoped to another window");
+        assert_eq!(keypad_enter_as(&set, &owners, 0, W2), VK_NUMPAD_ENTER);
+        assert_eq!(keypad_enter_as(&set[..1], &[], 0, W1), VK_RETURN, "Return's capture takes both Enters");
     }
 
     fn own(owner: u32, scope: isize, menu: bool) -> OwnerKeys {
@@ -3947,6 +4594,44 @@ mod capture_decision_tests {
         assert_eq!(capture_decision(&set, &owners, TAB, 0, W2, false, no_menu), pass(PassWhy::OutOfScope, None));
     }
 
+    /// A capture taken in a menu (`menu = "taken"`): a menu flag that counts for the window in front
+    /// leaves it its key — its own module's flag and another's alike — while every other capture
+    /// there is let through; a menu the system drew still lets it through, and so does one of this
+    /// application's own windows; out of scope it takes nothing. The earliest capture in scope
+    /// decides, so another module's earlier capture of the key that is let through lets it through.
+    /// `menu_taken` says the same for the record of Return and Escape.
+    #[test]
+    fn a_capture_taken_in_a_menu_keeps_its_key_while_a_menu_flag_lets_the_others_through() {
+        let set = [held(1, TAB, 0), held(1, TAB, MASK_SHIFT), cap(1, 0x0D, 0), cap(2, SPACE, 0)];
+        let owners = [own(1, W1, true), own(2, 0, false)];
+        assert_eq!(capture_decision(&set, &owners, TAB, 0, W1, false, no_menu), take(1), "its own flag");
+        assert_eq!(capture_decision(&set, &owners, TAB, MASK_SHIFT, W1, false, no_menu), take(1));
+        assert_eq!(capture_decision(&set, &owners, 0x0D, 0, W1, false, no_menu), pass(PassWhy::MenuFlag, Some(1)));
+        assert_eq!(capture_decision(&set, &owners, SPACE, 0, W1, false, no_menu), pass(PassWhy::MenuFlag, Some(2)));
+        assert_eq!(capture_decision(&set, &owners, TAB, 0, W1, false, || true), pass(PassWhy::MenuMode, Some(1)));
+        assert_eq!(capture_decision(&set, &owners, TAB, 0, W1, true, no_menu), pass(PassWhy::OwnWindow, Some(1)));
+        assert_eq!(capture_decision(&set, &owners, TAB, 0, W2, false, no_menu), pass(PassWhy::OutOfScope, None));
+        // Another module's flag in the same window.
+        let set2 = [held(1, TAB, 0), cap(2, SPACE, 0)];
+        let owners2 = [own(1, W1, false), own(2, 0, true)];
+        assert_eq!(capture_decision(&set2, &owners2, TAB, 0, W1, false, no_menu), take(1), "another module's flag");
+        // The earliest capture in scope decides: module 2's plain capture came first.
+        let set3 = [cap(2, TAB, 0), held(1, TAB, 0)];
+        assert_eq!(capture_decision(&set3, &owners, TAB, 0, W1, false, no_menu), pass(PassWhy::MenuFlag, Some(2)));
+        let owners3 = [own(1, W1, true), own(2, W2, false)];
+        assert_eq!(capture_decision(&set3, &owners3, TAB, 0, W1, false, no_menu), take(1), "2's is scoped elsewhere");
+        // With no flag, it is a capture like any other.
+        assert_eq!(capture_decision(&set, &[own(1, W1, false)], TAB, 0, W1, false, no_menu), take(1));
+        // The record's question.
+        let rec = [held(1, 0x0D, 0), cap(2, 0x1B, 0)];
+        let rec_owners = [own(1, W1, true)];
+        assert!(menu_taken(&rec, &rec_owners, 0x0D, 0, W1));
+        assert!(!menu_taken(&rec, &rec_owners, 0x0D, MASK_SHIFT, W1), "another combination");
+        assert!(!menu_taken(&rec, &rec_owners, 0x0D, 0, W2), "out of scope");
+        assert!(!menu_taken(&rec, &rec_owners, 0x1B, 0, W1), "a plain capture");
+        assert!(!menu_taken(&[], &[], 0x1B, 0, W1), "nothing captured");
+    }
+
     /// One of this application's own windows has the keyboard: every captured combination goes
     /// to it, naming the module that would have taken it, before the scope's menu, a menu flag or
     /// the native menu is looked at — the native menu not even asked; a modifier tap with them; a
@@ -4000,14 +4685,18 @@ mod capture_decision_tests {
             .find("capture_decision(&state.set, &state.owners, vk, mask, front, own, watch::native_menu_open)")
             .expect("and hands the answer to the decision");
         assert!(asked < decided);
-        assert!(decide.contains("if menu_keys && !own {"), "nothing is filed for a menu then");
+        assert!(decide.contains("if menu_keys && !own && !taken {"), "nothing is filed for a menu then");
+        // Nor for a key a capture took while a menu flag counts (`menu = "taken"`): it never went
+        // through.
+        let taken = decide.find("let taken = matches!(decided, Some(Capture::Take { .. }));").expect("a taken key is told");
+        assert!(decided < taken);
         let cb = body("unsafe extern \"C-unwind\" fn tap_callback(");
         let at = cb.find("decide(vk, mask, front, true)").unwrap();
         let held = cb
             .find("if crate::backend::swallow_held_repeat(repeat, held_back(keycode), super::own::has_keyboard()) {")
             .expect("the repeat of a swallowed key is asked about");
         assert!(held < at, "before the decision, which would let it through");
-        for first in ["modifier_changed(keycode, flags)", "take_suppressed(keycode)", "note_lateness(ev, keycode)", "TAP_ARMED.store(0, Ordering::Relaxed);"] {
+        for first in ["modifier_changed(keycode, flags)", "take_suppressed(keycode)", "note_lateness(ev, keycode, mask)", "TAP_ARMED.store(0, Ordering::Relaxed);"] {
             let f = cb.find(first).unwrap_or_else(|| panic!("{first}"));
             assert!(f < held, "{first} comes after where our window is asked");
         }
@@ -4017,6 +4706,279 @@ mod capture_decision_tests {
         let recorded = modifier.find("MOD_DOWN.fetch_or(bit, Ordering::Relaxed);").unwrap();
         assert!(recorded < modifier.find("decide(modifier.vk, MASK_TAP, front, false)").unwrap(), "a tap is decided after it is recorded");
         assert!(body("fn pass_words(why: PassWhy)").contains("PassWhy::OwnWindow =>"));
+    }
+
+    /// The Mac tap's thread writes no line, nor a trace line a tester switches on — the log's lock is
+    /// held for the main thread's file writes, and every key of the Mac waits for the callback: a
+    /// captured key it let through, the first key it suppressed and a key let through for the
+    /// application in front are left in atomics (`macos/tap_handoff.rs`, whose rules are tested in
+    /// `macos_tap_handoff`), the trace lines and what the watchdog found in small queues
+    /// (`macos/tap_queue.rs`, tested in `macos_tap_queue`), and the observer on the main run loop
+    /// writes them, as it writes the switch-offs the callback counts. Held where it is written, since
+    /// no test here runs the tap.
+    #[test]
+    fn the_mac_tap_writes_its_lines_from_the_observer() {
+        const TAP: &str = include_str!("macos/tap.rs");
+        let body = |sig: &str| {
+            let at = TAP.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = TAP[at..].find("\n}\n").unwrap();
+            &TAP[at..at + end]
+        };
+        // Everything the tap's thread runs of this file: the callback and what it calls, the
+        // thread's own start, its watchdog and a re-creation.
+        for sig in [
+            "unsafe extern \"C-unwind\" fn tap_callback(",
+            "fn decide(vk: u32, mask: u8, front: isize, menu_keys: bool)",
+            "fn modifier_changed(keycode: u16, flags: CGEventFlags)",
+            "fn note_lateness(ev: &CGEvent, keycode: u16, mask: u8)",
+            "fn note_menu_pass(owner: u32, vk: u32, mask: u8)",
+            "fn forget_held_keys()",
+            "fn note_on()",
+            "fn note_suppressed(keycode: u16)",
+            "fn take_suppressed(keycode: u16) -> bool",
+            "pub(super) fn held_back(keycode: u16) -> bool",
+            "fn front_moved(front: isize) -> bool",
+            "fn front_now() -> Option<u64>",
+            "fn stamp_shortcut(keycode: u16, mask: u8)",
+            "fn shortcut_on(keycode: u16) -> bool",
+            "fn trace(note: TraceNote)",
+            "fn trace_unclaimed(vk: u32, mask: u8, note: TraceNote)",
+            "fn tap_thread(",
+            "fn create_and_attach(",
+            "fn install_watchdog(run_loop: &CFRunLoop)",
+            "unsafe extern \"C-unwind\" fn watchdog_timer(",
+            "unsafe extern \"C-unwind\" fn recheck_perform(",
+            "fn health_check()",
+            "fn recreate(cause: Cause)",
+        ] {
+            let f = body(sig);
+            assert!(!f.contains("logging::line(") && !f.contains("logging::trace("), "{sig} writes a line");
+        }
+        let cb = body("unsafe extern \"C-unwind\" fn tap_callback(");
+        assert!(cb.contains("if let Some(slot) = GATE_PASSED.get(tap_handoff::slot(why)) {\n                slot.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);\n            }\n            return let_go();"));
+        assert!(cb.contains("if !FIRST_SUPPRESSION.swap(true, Ordering::Relaxed) {\n        FIRST_SUPPRESSED.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);\n    }"));
+        assert!(cb.contains("if pinned && front_moved(front) {\n        FRONT_PASSED.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);\n        return let_go();\n    }"));
+        // A trace line only while tracing is on, and as values: the words are the main thread's.
+        assert!(body("fn trace(note: TraceNote)").contains("if logging::is_trace() {\n        TRACES.push(note);"));
+        // An unclaimed key goes through `trace_unclaimed`, which names only a key that types no
+        // character (`tap_handoff::unclaimed_note`, tested in `macos_tap_handoff`) and counts the
+        // rest; the observer says the count with the batch, and never which keys.
+        let unclaimed = body("fn trace_unclaimed(vk: u32, mask: u8, note: TraceNote)");
+        assert!(unclaimed.contains("if !logging::is_trace() {\n        return;\n    }"));
+        assert!(unclaimed.contains("tap_handoff::Unclaimed::Named => TRACES.push(note),"));
+        assert!(unclaimed.contains("tap_handoff::Unclaimed::Counted => {\n            UNNAMED.fetch_add(1, Ordering::Relaxed);"));
+        assert!(!TAP.contains("trace(TraceNote::Unclaimed") && !TAP.contains("trace(TraceNote::NoVk"), "an unclaimed key traced past the rule");
+        assert!(cb.contains("trace_unclaimed(vk, mask, TraceNote::Unclaimed(vk, mask));"));
+        assert!(cb.contains("trace_unclaimed(tap_handoff::NO_VK, mask, TraceNote::NoVk(keycode));"));
+        let traces = body("fn report_traces() {");
+        assert!(traces.contains("let unnamed = UNNAMED.swap(0, Ordering::Relaxed);"));
+        assert!(traces.contains("\"tap: {unnamed} unclaimed character key(s) since the last count, not named (a count at most every 10 s)\""));
+        // Summed over ten seconds, not said once a turn of the run loop: once a keystroke, that gave
+        // each field's length between the named lines.
+        assert!(traces.contains("if UNNAMED.load(Ordering::Relaxed) > 0 && due(&UNNAMED_SAID_MS, UNNAMED_EVERY_MS) {"));
+        assert!(TAP.contains("const UNNAMED_EVERY_MS: u64 = 10_000;"));
+        assert_eq!(TAP.matches("UNNAMED.").count(), 3, "counted by the callback, looked at and taken by the report");
+        // The line about late keys names the last one only as the trace would: its key and mask kept
+        // in one word, the words the pure rule's (`tap_handoff::late_key_words`).
+        assert!(body("fn note_lateness(ev: &CGEvent, keycode: u16, mask: u8)").contains("LATE_LAST_KEY.store(tap_handoff::pack(vk, mask), Ordering::Relaxed);"));
+        assert!(body("fn report_lateness() {").contains("let key = tap_handoff::late_key_words(LATE_LAST_KEY.load(Ordering::Relaxed));"));
+        assert!(!TAP.contains("last vk {vk"), "a late key named past the rule");
+        assert!(cb.contains("note_lateness(ev, keycode, mask);"));
+        // The key table is waited for, never tried: a key that came while the main thread copied a
+        // set in would otherwise go through untaken.
+        let decide = body("fn decide(vk: u32, mask: u8, front: isize, menu_keys: bool)");
+        assert!(decide.contains("let state = key_state();") && !TAP.contains("try_lock"));
+        let observer = body("unsafe extern \"C-unwind\" fn report_observer(");
+        for report in [
+            "report_notes();",
+            "report_disabled();",
+            "report_first_suppression();",
+            "report_gate_pass();",
+            "report_front();",
+            "report_traces();",
+            "report_lateness();",
+        ] {
+            assert!(observer.contains(report), "the observer no longer calls `{report}`");
+        }
+        // On the main run loop, installed by `install` there; the watchdog on the tap's.
+        assert!(body("fn install_report_observer()").contains("let Some(main) = CFRunLoop::main() else {"));
+        assert!(body("pub fn install() -> Result<(), HostError> {").contains("install_report_observer();"));
+        assert!(body("fn tap_thread(").contains("install_watchdog(&run_loop);"));
+        assert!(!observer.contains("health_check"), "the watchdog is the tap's thread's");
+        // Each slot emptied where its line is written, and nowhere else.
+        let gate = body("fn report_gate_pass() {");
+        assert!(gate.contains("for why in tap_handoff::REASONS {"));
+        assert!(gate.contains("tap_handoff::unpack(GATE_PASSED[slot].swap(0, Ordering::Relaxed))"));
+        assert!(gate.contains("if !due(&GATE_SAID_MS[slot], 3000) {"), "three quiet seconds per reason");
+        assert_eq!(TAP.matches("GATE_PASSED.get(").count(), 1, "stored by the callback, in a slot looked up");
+        assert_eq!(TAP.matches("GATE_PASSED[").count(), 2, "looked at and taken by the report");
+        assert!(
+            TAP.contains("static GATE_PASSED: [AtomicU64; tap_handoff::REASONS.len()]")
+                && TAP.contains("static GATE_SAID_MS: [AtomicU64; tap_handoff::REASONS.len()]"),
+            "a slot for each reason listed"
+        );
+        assert!(body("fn report_first_suppression() {").contains("tap_handoff::unpack(FIRST_SUPPRESSED.swap(0, Ordering::Relaxed))"));
+        assert_eq!(TAP.matches("FIRST_SUPPRESSED.").count(), 3);
+        assert!(body("fn report_front() {").contains("tap_handoff::unpack(FRONT_PASSED.swap(0, Ordering::Relaxed))"));
+        assert_eq!(TAP.matches("FRONT_PASSED.").count(), 4, "stored for a key and a modifier tap, looked at and taken by the report");
+    }
+
+    /// A Mac asks no application which of its windows is in front while the host holds a mouse
+    /// button down in it — the developer's Mac test (2026-11-11) had the event loop stall 966 and
+    /// 1,012 ms on Logic's late answers during an amount gesture: `mouseDown` notes the application
+    /// its press goes to, asked before it goes; every release of that button lets go of it; and the
+    /// four frontmost-window questions look at the note first — `active_window` through
+    /// `front_memory::front_question`, whose rules are tested in `macos_front_memory`, the other three
+    /// by leaving the question unasked. Held where it is written: only a Mac runs it.
+    #[test]
+    fn a_mac_asks_no_frontmost_window_question_while_the_host_holds_a_button_down() {
+        const INPUT: &str = include_str!("macos/input.rs");
+        const AX: &str = include_str!("macos/ax.rs");
+        let body = |src: &'static str, sig: &str| -> &'static str {
+            let at = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = src[at..].find("\n}\n").unwrap();
+            &src[at..at + end]
+        };
+        let down = body(INPUT, "pub fn mouse_down(");
+        let asked = down.find("let pid = pressed_in(x, y);").expect("where the press lands");
+        assert!(asked < down.find("post_all(&built);").unwrap(), "asked before the press goes");
+        assert!(down.contains("PRESSES.pressed(button, pid);"));
+        for sig in ["pub fn mouse_up(", "pub fn mouse_click(", "pub fn mouse_drag("] {
+            assert!(body(INPUT, sig).contains("PRESSES.released(button);"), "{sig} does not let go of the press");
+        }
+        assert!(body(INPUT, "fn release(&mut self, _n: u8)").contains("PRESSES.released(self.button);"), "a double-click's release");
+        assert_eq!(INPUT.matches("PRESSES.released(").count(), 4);
+        assert!(body(INPUT, "pub(super) fn press_held_in(pid: i32)").contains("CGEventSource::button_state(SESSION, cg_button(&b))"));
+        let active = body(AX, "pub fn active_window() -> Option<WinInfo> {");
+        assert!(active.contains("front_question(m, pid, press, Instant::now(), || front_window_of(pid))"));
+        assert_eq!(active.matches("front_window_of(").count(), 1, "asked only through front_question");
+        for sig in ["pub(super) fn frontmost_window_element()", "pub fn foreground_window_id()", "pub fn foreground_window()"] {
+            let f = body(AX, sig);
+            let held = f.find("not_while_held(pid, ").unwrap_or_else(|| panic!("{sig} does not look at the press"));
+            let question = f.find("front_window_of(pid)").or_else(|| f.find("a_focused_window()")).unwrap();
+            assert!(held < question, "{sig} asks before it looks at the press");
+        }
+        // And those are all the frontmost-window questions there are.
+        assert_eq!(AX.matches("front_window_of(pid)").count(), 3);
+        assert_eq!(AX.matches("a_focused_window())").count(), 2, "the fall-back chain's and foreground_window's");
+        // A focus chain read short of its window during a press is read again once the press is let
+        // go: both places the chain asks for the window arm one round (`front_memory::Presses::
+        // focus_skipped`, tested in `macos_front_memory`), and the drain runs it in the ladder's one
+        // round as soon as no press is held there.
+        let chain = body(AX, "pub fn window_focus_chain() -> Vec<ControlInfo> {");
+        assert!(chain.contains("Some(p) => super::input::focus_after_press(p),"), "no focused element");
+        assert!(
+            chain.contains("} else if let Some(p) = front.filter(|&p| super::input::press_held_in(p).is_some()) {"),
+            "a focused element not walked up to its window"
+        );
+        assert_eq!(chain.matches("super::input::focus_after_press(p)").count(), 2);
+        assert!(body(INPUT, "pub(super) fn focus_after_press(pid: i32)").contains("PRESSES.focus_skipped(pid);"));
+        assert!(body(INPUT, "pub(super) fn focus_due_after_press() -> bool")
+            .contains("PRESSES.focus_due(|b| CGEventSource::button_state(SESSION, cg_button(&b)))"));
+        const QUEUE: &str = include_str!("macos/queue.rs");
+        let drain = body(QUEUE, "pub fn drain(events: &mut dyn HostEvents)");
+        let due = drain.find("let after_press = super::input::focus_due_after_press();").expect("asked by the drain");
+        assert!(due < drain.find("if due > 0 || after_busy || after_press {").unwrap());
+    }
+
+    /// The Mac tap's thread: the tap is created there, on that thread's own run loop, in the default
+    /// mode, and the watchdog's re-creation runs there too; the main thread's one reader of the port
+    /// holds the lock the re-creation swaps and releases it under; and `recheck_soon` wakes the
+    /// tap's run loop with the signal Core Foundation documents for another thread. Held where it is
+    /// written: only a Mac runs it.
+    #[test]
+    fn the_mac_tap_has_a_thread_and_a_run_loop_of_its_own() {
+        const TAP: &str = include_str!("macos/tap.rs");
+        const MAC: &str = include_str!("macos/mod.rs");
+        let body = |src: &'static str, sig: &str| {
+            let at = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = src[at..].find("\n}\n").unwrap();
+            &src[at..at + end]
+        };
+        let install = body(TAP, "pub fn install() -> Result<(), HostError> {");
+        assert!(install.contains("std::thread::Builder::new().name(\"key-tap\".into()).spawn(move || tap_thread(ready_tx))"));
+        assert!(install.contains("Err(HostError::with(&crate::errors::keys::TAP_THREAD,"));
+        assert!(install.contains("ready_rx.recv().unwrap_or_else(|_| Err(HostError::of(&crate::errors::keys::TAP_ENDED)))"));
+        assert!(!install.contains("create_and_attach("), "the tap is not created on the main thread");
+        let thread = body(TAP, "fn tap_thread(");
+        let qos = thread.find("QOS_CLASS_USER_INTERACTIVE").unwrap();
+        let created = thread.find("create_and_attach()").unwrap();
+        let ready = thread.find("let _ = ready.send(Ok((enabled, qos)));").unwrap();
+        assert!(qos < created && created < ready && ready < thread.find("CFRunLoop::run();").unwrap());
+        let attach = body(TAP, "fn create_and_attach(");
+        assert!(attach.contains("CFRunLoop::current()") && !attach.contains("CFRunLoop::main()"));
+        assert!(attach.contains("run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });"));
+        // The watchdog's two ways in, both on the tap's run loop.
+        let watchdog = body(TAP, "fn install_watchdog(run_loop: &CFRunLoop)");
+        assert!(watchdog.contains("run_loop.add_timer(Some(&timer), mode);") && watchdog.contains("run_loop.add_source(Some(&source), mode);"));
+        assert!(body(TAP, "unsafe extern \"C-unwind\" fn watchdog_timer(").contains("health_check();"));
+        assert!(body(TAP, "unsafe extern \"C-unwind\" fn recheck_perform(").contains("health_check();"));
+        let soon = body(TAP, "pub(super) fn recheck_soon(bits: u32) {");
+        assert!(soon.contains("(*source).signal();\n            (*run_loop).wake_up();"));
+        // Only the tap's thread checks and re-creates the tap; the pump no longer does.
+        assert_eq!(TAP.matches("health_check();").count(), 2);
+        assert!(!MAC.contains("tap::health_check"));
+        assert_eq!(TAP.matches("recreate(Cause::").count(), 2);
+        let check = body(TAP, "fn health_check()");
+        assert!(check.contains("recreate(Cause::PortInvalid { who: asked });"));
+        // The timer is the watchdog's clock: a gap asked of the clock as well skipped rounds. A wake,
+        // an unlock or the session back asks the window server's question again.
+        assert!(!check.contains("due("), "every round checks");
+        let again = check.find("let off = FRONT_OFF_MS.swap(0, Ordering::Relaxed);").unwrap();
+        assert!(check.find("if asked != 0 {").unwrap() < again && again < check.find("let port = unsafe { &*port };").unwrap());
+        // The port is swapped and released under the lock the main thread reads it under.
+        let recreate = body(TAP, "fn recreate(cause: Cause)");
+        let held = recreate.find("let _held = port_lock();").unwrap();
+        assert!(held < recreate.find("PORT.swap(").unwrap() && held < recreate.find("drop(old);").unwrap());
+        let note = body(TAP, "pub(super) fn note_shortcut() {");
+        assert!(note.find("let _held = port_lock();").unwrap() < note.find("CGEvent::tap_is_enabled(").unwrap());
+        // The record of keys let through for a menu is shared, not the thread's own.
+        assert!(TAP.contains("static MENU_PASS: Mutex<Vec<(u32, u32, u8)>>") && !TAP.contains("thread_local!"));
+    }
+
+    /// The Mac tap asks the window server which application is in front for a key it would take for
+    /// a capture pinned to a window, and only then: after the decision, with the key table let go,
+    /// only for a pinned taker, and only when the application told with the window the key was
+    /// decided by is known. The comparison is `macos/tap_front.rs`'s, tested in `macos_tap_front`.
+    #[test]
+    fn the_mac_tap_asks_which_application_is_in_front_only_for_a_key_it_would_take() {
+        const TAP: &str = include_str!("macos/tap.rs");
+        let body = |sig: &str| {
+            let at = TAP.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = TAP[at..].find("\n}\n").unwrap();
+            &TAP[at..at + end]
+        };
+        let decide = body("fn decide(vk: u32, mask: u8, front: isize, menu_keys: bool)");
+        assert!(decide.contains("let pinned = matches!(decided, Some(Capture::Take { owner }) if crate::backend::scope_of(&state.owners, owner) != 0);"));
+        assert!(!decide.contains("front_moved("), "not with the key table held");
+        let cb = body("unsafe extern \"C-unwind\" fn tap_callback(");
+        let taken = cb.find("Some(Capture::Take { owner }) => owner,").unwrap();
+        let asked = cb.find("if pinned && front_moved(front) {").unwrap();
+        assert!(taken < asked && asked < cb.find("queue::push_key(").unwrap());
+        assert_eq!(cb.matches("front_moved(").count(), 1);
+        let modifier = body("fn modifier_changed(keycode: u16, flags: CGEventFlags)");
+        assert!(modifier.contains("(_, Some(Capture::Take { .. }), true) if front_moved(front) => {"));
+        let moved = body("fn front_moved(front: isize) -> bool");
+        let told = moved.find("tap_front::told_for((t.window, t.psn), front)").unwrap();
+        let none = moved.find("let Some(told) = told else {\n        return false;\n    };").unwrap();
+        let now = moved.find("let now = front_now();").unwrap();
+        assert!(told < none && none < now, "nothing asked without an application told");
+        assert!(moved.contains("tap_front::front_check(Some(told), now)"));
+        assert!(moved.find("if FRONT_OFF_MS.load(Ordering::Relaxed) != 0 {").unwrap() < now, "switched off by slow answers");
+        assert!(moved.contains("tap_front::slow_run(FRONT_SLOW_RUN.load(Ordering::Relaxed), took)"), "in a row, not one");
+        // The application is told with the window, and before it.
+        let note = body("pub fn note_foreground(window: isize) {");
+        let resolved = note.find("let psn = pid.and_then(psn_of);").unwrap();
+        assert!(note.find("let same = {").unwrap() < resolved, "asked with the lock let go");
+        assert!(resolved < note.find("*told() = Told { window, pid, psn };").unwrap());
+        assert!(note.find("*told() = Told { window, pid, psn };").unwrap() < note.find("FOREGROUND.store(window, Ordering::Relaxed);").unwrap());
+        assert!(body("pub fn note_pinned(window: isize) {").contains("note_foreground(now);"));
+        assert_eq!(TAP.matches("FOREGROUND.store(").count(), 1, "the window is told in one place, with its application");
+        // The Process Manager's calls are looked up by name, never linked.
+        let calls = body("fn process_calls() -> Option<&'static ProcessCalls> {");
+        for name in ["c\"GetFrontProcess\"", "c\"GetProcessPID\"", "c\"GetProcessForPID\""] {
+            assert!(calls.contains(name), "{name}");
+        }
     }
 
     /// A key held since a capture took it does not repeat into our own window, which would never
@@ -4138,7 +5100,7 @@ mod own_window_tests {
             ("pub fn foreground_window() -> Option<crate::backend::Foreground>", "if is_ours(pid) {", "app_element(pid)"),
             ("pub fn active_window() -> Option<WinInfo>", "if front_is_ours(front) {", "front_window_of(pid)"),
             ("pub fn window_info(handle: isize, require_title: bool)", "return super::own::info(handle, require_title);", "handles::get(handle)"),
-            ("pub fn focus_window(handle: isize) -> bool", "return super::own::focus(handle);", "handles::get(handle)"),
+            ("pub fn focus_window(handle: isize) -> Result<(), HostError>", "return super::own::focus(handle);", "handles::get(handle)"),
             ("pub(super) fn window_id(handle: isize) -> u32", "if let Some(n) = crate::backend::own_number(handle) {", "handles::get(handle)"),
             ("pub(super) fn frontmost_window_element()", "if is_ours(pid) {", "front_window_of(pid)"),
             ("pub fn window_focus_chain() -> Vec<ControlInfo>", "if keyboard_is_ours(front) {", "system_wide()"),
@@ -4360,7 +5322,7 @@ mod front_tests {
 
         // `host.window.focus` hands the front over; the raise, the focus and the read of the chain
         // are no longer made at the call.
-        let focus = body(AX, "pub fn focus_window(handle: isize) -> bool {");
+        let focus = body(AX, "pub fn focus_window(handle: isize) -> Result<(), HostError> {");
         assert!(focus.contains("super::front::hand_front_to(entry.pid, handle, None, super::front::HANDING)"));
         for gone in ["AXRaise", "window_focus_chain()", "activateWithOptions"] {
             assert!(!focus.contains(gone), "{gone}");
@@ -4477,14 +5439,15 @@ mod front_tests {
         assert_eq!(take.matches("activate_self()").count(), 1, "only for a window that activates");
         assert!(take.contains("if was_active || !self.state.activates {"), "declined at once: nothing is on its way");
 
-        let focus = body(OWN, "pub(super) fn focus(id: isize) -> bool {");
+        let focus = body(OWN, "pub(super) fn focus(id: isize) -> Result<(), HostError> {");
         let decided = at(focus, "let lends = nonactivating(&w);");
         assert!(decided < at(focus, "super::app::keyboard_without_activating();"));
         assert!(decided < at(focus, "super::app::activate_self();"));
         // Answered at the call, as nothing is on its way: the window key, or not.
         let made = at(focus, "w.makeKeyAndOrderFront(None);");
         let read = at(focus, "let key = w.isKeyWindow();");
-        assert!(made < at(focus, "if !lends {") && at(focus, "if !lends {") < read && focus.trim_end().ends_with("key"));
+        let answered = at(focus, "if key {\n        Ok(())\n    } else {\n        Err(HostError::of(&crate::errors::common::DECLINED))");
+        assert!(made < at(focus, "if !lends {") && at(focus, "if !lends {") < read && read < answered);
 
         // Whether this application is the active one, for a show's answer and for a request whose
         // page left, is the hand-over's: not AppKit's word while a panel of ours has the keyboard
@@ -4497,6 +5460,108 @@ mod front_tests {
         for f in [take, came_back] {
             assert!(!f.contains("isActive()"), "never AppKit's word alone");
         }
+    }
+
+    /// This application's request for the front waits for its answer: asked, it is asked until an
+    /// answer comes — any of the notices, or a key typed elsewhere since it — and a key typed while a
+    /// window of ours has the keyboard, or none typed, is no answer. Asked again, it counts from the
+    /// newer request. Nothing timed.
+    #[test]
+    fn a_request_for_the_front_is_asked_until_an_answer_comes() {
+        let mut a = ActivationAsked::new();
+        assert!(!a.asked() && a == ActivationAsked::default());
+        assert!(!a.key_seen(5, false), "nothing asked: nothing answered");
+        a.ask(5);
+        assert!(a.asked());
+        assert!(!a.key_seen(5, false) && a.asked(), "no key since the request");
+        assert!(!a.key_seen(6, true) && a.asked(), "a key into a window of ours");
+        assert!(a.key_seen(6, false) && !a.asked(), "a key that went to another application");
+        a.ask(6);
+        a.ask(9);
+        assert!(!a.key_seen(9, false) && a.asked(), "counted from the newer request");
+        a.answered();
+        assert!(!a.asked());
+        a.answered();
+        assert!(!a.asked(), "an answer with nothing asked changes nothing");
+    }
+
+    /// The reads of where the keyboard is wait for the request too: `keyboard_is_ours` has the third
+    /// half, and its three readers are guarded by it; the request is noted before it is made; and
+    /// every answer is wired — the workspace's notice on both of its paths, a window of ours taking
+    /// the keyboard by AppKit's notice or at the tick, another application's focus notification, and
+    /// the tick's key. Held where it is written, as above.
+    #[test]
+    fn the_reads_of_the_keyboard_wait_for_this_applications_request_for_the_front() {
+        const AX: &str = include_str!("macos/ax.rs");
+        const APP: &str = include_str!("macos/app.rs");
+        const WATCH: &str = include_str!("macos/watch.rs");
+        const OWN: &str = include_str!("macos/own.rs");
+        const MAC: &str = include_str!("macos/mod.rs");
+        let ours = body(AX, "fn keyboard_is_ours(front: Option<i32>) -> bool {");
+        assert!(ours.contains("front.is_some_and(is_ours) || super::own::has_keyboard() || super::app::activation_asked()"));
+        for (read, guard) in [
+            ("pub fn window_focus_chain() -> Vec<ControlInfo> {", "if keyboard_is_ours(front) {"),
+            ("pub fn focus_step(hwnd: isize, direction: i32)", "if keyboard_is_ours(frontmost_pid()) {"),
+            ("pub fn focus_within(hwnd: isize, x: i32, y: i32, w: i32, h: i32)", "if keyboard_is_ours(frontmost_pid()) {"),
+        ] {
+            let f = body(AX, read);
+            assert!(at(f, guard) < at(f, "system_wide()"), "{read}: guarded before the system-wide read");
+        }
+        let take = body(APP, "pub(crate) fn activate_self() {");
+        assert!(at(take, "s.ask(super::tap::pressed());") < at(take, "app.activateIgnoringOtherApps(true);"));
+        assert!(body(APP, "pub(super) fn refresh_asked() {").contains("s.key_seen(super::tap::pressed(), super::own::has_keyboard())"));
+        assert!(body(MAC, "fn pump_pending(&self, events: &mut dyn HostEvents) {").contains("app::refresh_asked();"));
+        let activated = body(WATCH, "fn activated(app: &NSRunningApplication, announce: bool) {");
+        assert!(activated.contains("super::app::activation_answered();"));
+        let notice = body(WATCH, "fn on_app_activated(notification: &NSNotification) {");
+        assert!(at(notice, "super::app::activation_answered();") < at(notice, "activated(app, true);"), "the path before `start` too");
+        let heard = body(WATCH, "fn on_notification(pid: i32, name: &CFString) {");
+        assert!(heard.contains("if pid != std::process::id() as i32 {\n            super::app::activation_answered();"));
+        assert_eq!(heard.matches("focus_elsewhere(pid);").count(), 2, "the focused window's and the focused element's");
+        assert!(body(OWN, "fn on_key_change(n: &NSNotification, became: bool) {").contains("super::app::activation_answered();"));
+        assert!(body(OWN, "pub(super) fn refresh() {").contains("super::app::activation_answered();"));
+        for timed in ["Instant", "Duration", "after("] {
+            assert!(!body(APP, "pub(super) fn refresh_asked() {").contains(timed), "{timed}");
+        }
+    }
+
+    /// A double-click's hand on a Mac (`clicks = 2`): click state `n` on both events of pair `n` —
+    /// through `mouse_event`, which sets `kCGMouseEventClickState` — the move before the first pair
+    /// only, every event of a pair made before the first is posted, the second pair's NULL its own
+    /// reason, the right button's events by `button_events`; the release stamped afresh before it is
+    /// posted, and owed on drop; the window at the point the window server's list's, of the program
+    /// the hit test named at the call. Held where it is written; `check-macos.ps1` compiles it.
+    #[test]
+    fn a_macs_double_click_carries_click_states_one_and_two() {
+        const INPUT: &str = include_str!("macos/input.rs");
+        const AX: &str = include_str!("macos/ax.rs");
+        const MAC: &str = include_str!("macos/mod.rs");
+        let hand = body(INPUT, "impl crate::backend::double_click::Hand for Hand {");
+        let press = &hand[at(hand, "fn press(&mut self, n: u8) -> Result<(), HostError> {")..at(hand, "fn release(")];
+        assert!(press.contains("let clicks = Some(i64::from(n));"));
+        let moved = at(press, "if n == 1 {\n            built.push(make(CGEventType::MouseMoved, CGMouseButton::Left, None)?);");
+        let down = at(press, "built.push(make(down, cg, clicks)?);");
+        let up = at(press, "let release = make(up, cg, clicks)?;");
+        let posted = at(press, "post_all(&built);");
+        assert!(moved < down && down < up && up < posted, "every event of the pair made before the first is posted");
+        assert!(press.contains("let (down, up, _) = button_events(&self.button);") && press.contains("let cg = cg_button(&self.button);"));
+        assert!(press.contains("HostError::with(&input::DOUBLE_SECOND_NULL, said)"));
+        assert!(body(INPUT, "fn mouse_event(").contains("CGEventField::MouseEventClickState,"));
+        let release = &hand[at(hand, "fn release(&mut self, _n: u8) -> Result<(), HostError> {")..];
+        assert!(at(release, "CGEvent::set_timestamp(Some(&up), CGEvent::timestamp(Some(&now)));") < at(release, "post(&up);"));
+        assert!(body(INPUT, "impl Drop for Hand {").contains("Hand::release(self, 0)"));
+        let read = &hand[at(hand, "fn at_point(&mut self) -> Option<u64> {")..at(hand, "fn press(")];
+        assert!(read.contains("super::ax::listed_window_at(self.x, self.y, self.hit)"));
+        assert!(!hand.contains("sleep"), "the waits are the gesture's, not the hand's");
+        assert!(body(INPUT, "pub fn double_click(").contains("\"click states 1 and 2\""));
+        let listed = body(AX, "pub(super) fn listed_window_at(x: i32, y: i32, hit: Option<u32>) -> Option<u32> {");
+        assert!(listed.contains("CGWindowListCopyWindowInfo(") && listed.contains("double_click::front_window_for_hit(&listed, x, y, hit)"));
+        assert!(!listed.contains("MainThreadMarker"), "any thread may ask it");
+        // At the call, on the event loop, the hit test alone: no copy of the window list there.
+        let hit = body(AX, "pub(super) fn hit_window_at(x: i32, y: i32) -> Option<u32> {");
+        assert!(hit.contains("windowNumberAtPoint_belowWindowWithWindowNumber"));
+        assert!(!hit.contains("CGWindowListCopyWindowInfo") && !hit.contains("window_owner("), "no window list on the event loop");
+        assert!(body(MAC, "fn mouse_double_click(").contains("input::double_click(x, y, button, ax::hit_window_at(x, y), interval)"));
     }
 }
 
@@ -4511,7 +5576,7 @@ mod pass_on_tests {
 
     /// Pressed in `front`, with 7 key-downs let through before it.
     fn at(front: isize) -> Pressed {
-        Pressed { front, seq: 7, phys: None, queued: None }
+        Pressed { front, seq: 7, taps_seq: 7, phys: None, queued: None }
     }
 
     /// The keyboard with `front` in front, the key `key_held` or not, `mods` held, no screen
@@ -4658,6 +5723,7 @@ mod pass_on_tests {
         const TAP: &str = include_str!("macos/tap.rs");
         const INPUT: &str = include_str!("macos/input.rs");
         const QUEUE: &str = include_str!("macos/queue.rs");
+        const HOTKEY: &str = include_str!("macos/hotkey.rs");
         let body = |src: &'static str, sig: &str| {
             let at = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
             let end = src[at..].find("\n}\n").unwrap();
@@ -4665,7 +5731,8 @@ mod pass_on_tests {
         };
         let cb = body(TAP, "unsafe extern \"C-unwind\" fn tap_callback(");
         let marked = concat!(
-            "if CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUserData) == keys::PASS_ON_MARK {\n",
+            "let mark = CGEvent::integer_value_field(Some(ev), CGEventField::EventSourceUserData);\n",
+            "    if mark == keys::PASS_ON_MARK {\n",
             "        if etype == CGEventType::KeyDown {\n",
             "            TAP_ARMED.store(0, Ordering::Relaxed);\n",
             "        }\n",
@@ -4681,9 +5748,32 @@ mod pass_on_tests {
         let key_down = rest.find("if etype != CGEventType::KeyDown {").unwrap();
         assert_eq!(rest[key_down..].matches("return pass;").count(), 1, "only the check itself, for what is no key-down");
         assert!(rest[key_down..].starts_with("if etype != CGEventType::KeyDown {\n        return pass;\n    }"));
-        assert_eq!(rest[key_down..].matches("return through();").count(), 4);
+        assert_eq!(rest[key_down..].matches("return through();").count(), 0);
+        assert_eq!(rest[key_down..].matches("return let_go();").count(), 4);
+        assert!(rest[key_down..].contains("let let_go = || {\n        let p = through();\n        if shortcut {\n            stamp_shortcut(keycode, mask);\n        }\n        p\n    };"), "every key-down let go is counted, and then stamped");
         assert!(rest.contains("        return through(); // not a keyboard event we can name"));
-        assert!(rest.contains("let pressed = Pressed { front, seq: LET_THROUGH.load(Ordering::Relaxed), phys: Some(keycode), queued: Some(Instant::now()) };"));
+        assert!(rest.contains("pressed: Pressed { front, seq: let_through(), taps_seq: taps_through(), phys: Some(keycode), queued: Some(queued) },"));
+        // `host.input.send`'s mark, read with the pass-on's: a key-down that carries it is counted
+        // as let through, and not as ending a count of quick repeats; nothing else asks it.
+        assert!(rest.starts_with("    // A key `host.input.send` posted"));
+        assert!(rest.contains("let sent = mark == keys::SEND_MARK;"));
+        assert!(rest.contains("LET_THROUGH.fetch_add(1, Ordering::Relaxed);\n            if !sent {\n                TAPS_THROUGH.fetch_add(1, Ordering::Relaxed);\n            }"));
+        assert_eq!(TAP.matches("TAPS_THROUGH.fetch_add(").count(), 1);
+        assert_eq!(cb.matches("SEND_MARK").count(), 1);
+        let send = body(INPUT, "pub fn key_send(");
+        let flags = send.find("CGEvent::set_flags(Some(&event), flags);").unwrap();
+        let marked_at = send.find("CGEvent::set_integer_value_field(Some(&event), CGEventField::EventSourceUserData, keys::SEND_MARK);").expect("every event marked");
+        assert!(flags < marked_at && marked_at < send.find("built.push(event);").unwrap(), "in the loop over the key-down and the key-up");
+        assert!(send.find("built.push(event);").unwrap() < send.find("post_all(&built);").unwrap(), "posted once both are built");
+        assert!(send.contains("let flags = CGEventFlags(keys::mask_to_cg_flags(mask) | keys::keypad_flag(code));"));
+        assert!(body(INPUT, "pub fn key_post(").contains("CGEvent::set_flags(Some(&event), CGEventFlags(keys::keypad_flag(code)));"));
+        assert!(!body(INPUT, "pub fn type_text(").contains("SEND_MARK"), "typed text is not host.input.send");
+        // The keypad's Enter is decided as NumpadEnter or Return, and the decision says which.
+        let decide = body(TAP, "fn decide(vk: u32, mask: u8, front: isize, menu_keys: bool)");
+        assert!(decide.contains("let vk = if keypad_enter { crate::backend::keypad_enter_as(&state.set, &state.owners, mask, front) } else { vk };"));
+        assert!(decide.contains("let menu_vk = if keypad_enter { crate::backend::VK_RETURN } else { vk };"));
+        assert!(decide.ends_with("(vk, decided, pinned)"));
+        assert!(cb.contains("let (vk, decided, pinned) = decide(vk, mask, front, true);"));
         let pass = body(INPUT, "pub fn pass_on(");
         assert!(pass.contains("let code = phys\n        .or_else(|| keys::vk_to_keycode_for(vk, mask))"));
         assert!(pass.contains("let src = pass_source()"));
@@ -4698,8 +5788,37 @@ mod pass_on_tests {
         assert!(now.contains("super::tap::held_back(code)"));
         assert!(now.contains("front: super::ax::foreground_window_id(),"), "asked afresh, not the tap's idea");
         assert!(now.contains("let_through: super::tap::let_through(),"));
-        // A hotkey press carries the count the tap had when Carbon handed it over.
-        assert!(body(QUEUE, "pub fn push_hotkey(").contains("push((id, super::tap::let_through()))"));
+        // A hotkey press carries the counts the tap stamped its key-down with, and when — or, for a
+        // press the tap did not see, the counts when Carbon handed it over, and that moment.
+        let push = body(QUEUE, "pub fn push_hotkey(");
+        assert!(push.contains("key.and_then(|(code, mask)| super::tap::claim_shortcut(code, mask))"));
+        assert!(push.contains("Some(s) => Hotkey { id, seq: s.seq, taps_seq: s.taps_seq, at: s.at, stamped: true },"));
+        assert!(push.contains("seq: super::tap::let_through(),\n            taps_seq: super::tap::taps_through(),\n            at: Instant::now(),\n            stamped: false,"));
+        assert!(body(HOTKEY, "unsafe extern \"C\" fn hotkey_handler(").contains("queue::push_hotkey(id, held_on(id));"));
+        // Stamped only once counted, and only for a shortcut's key.
+        let stamp = body(TAP, "fn stamp_shortcut(keycode: u16, mask: u8)");
+        assert!(stamp.contains("Stamp { seq: let_through(), taps_seq: taps_through(), at: Instant::now() }"));
+        // The keys the shortcuts are on are told to the tap after every registration and release.
+        assert!(body(HOTKEY, "fn register_on_key(").contains("tell_tap();"));
+        assert!(body(HOTKEY, "pub fn unregister(id: i32) {").contains("tell_tap();"));
+        // Handed on with its own key-down in that count, which the quick repeats take for no other
+        // key, and before the keys; they are taken with the moment the tick measures a `"final"`
+        // sequence's end by, under the queue's lock.
+        let drain = body(QUEUE, "pub fn drain(");
+        let taken = drain.find("let (keys, _taken) = KEYS.take();").expect("the moment noted with the keys");
+        let handed = drain
+            .find("events.on_hotkey(h.id, crate::backend::HotkeyPress { seq: h.seq, taps_seq: h.taps_seq, own: 1, at: h.at });")
+            .expect("own: 1");
+        assert!(drain.find("in HOTKEYS.with(|q| std::mem::take(").unwrap() < taken && handed < taken);
+        assert!(taken < drain.find("for k in keys {").unwrap() && taken < drain.find("events.on_key(").unwrap());
+        assert!(body(QUEUE, "pub fn taken_at() -> Option<Instant> {").contains("KEYS.taken_at()"));
+        assert!(body(QUEUE, "pub fn push_key(").contains("KEYS.push(make);"));
+        // A stop drops the stall's keys, and the hotkey presses the tap stamped during it however
+        // late Carbon hands them over.
+        let drop = body(QUEUE, "pub fn drop_pending(");
+        assert!(drop.contains("KEYS.drop_all()") && drop.contains("DROPPED_AT.with(|d| d.set(Some(Instant::now())));"));
+        assert!(drain.contains("if h.stamped && dropped_at.is_some_and(|d| h.at <= d) {\n            late.push(h.id);\n            continue;\n        }"));
+        assert!(drain.contains("events.on_stall_hotkeys_dropped(late);"));
     }
 }
 
@@ -4806,6 +5925,14 @@ mod permission_evidence_wiring_tests {
             assert!(GUI[from..from + 400].contains("look(Look::Forward);"), "{trigger}");
         }
         assert!(GUI.contains("recheck.on_click(move |_| look(Look::Recheck));"));
+        // A button's request that answered on its own thread: the page reads again and says it
+        // (the second Mac test's finding 19), and the press itself says nothing before the answer.
+        let answer = at(GUI, "if let Some(answer) = crate::backend::take_permission_answer() {");
+        assert!(GUI[answer..answer + 200].contains("look(Look::Answer(answer));"));
+        const PERM: &str = include_str!("macos/perm.rs");
+        let ask = body(PERM, "fn ask_for_input_monitoring() -> Asked {");
+        assert!(ask.contains("*PERMISSION_ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = Some(PermissionAnswer {"));
+        assert!(ask.contains("Ok(_) => Asked { open_pane: false, say: None },"));
         // Relabelled in place, and only where the text changed.
         assert!(GUI.contains("relabel(&head, &crate::backend::grants::head(&all));"));
         assert!(GUI.contains("relabel(line, &crate::backend::grants::line(p));"));
@@ -4813,5 +5940,268 @@ mod permission_evidence_wiring_tests {
         let start = at(GUI, "let start = crate::backend::grants::start(");
         assert!(GUI[start..start + 300].contains("moved.spoken().as_deref(),"));
         assert!(!GUI.contains("p.blocking && p.state == crate::backend::Grant::Missing"), "the start's own count is gone");
+    }
+}
+
+/// What a question not answered in full answers, on both platforms: what was found stands, nothing
+/// found is "not known" with why, and a dump its list with why beside it. And where a Mac says why —
+/// its quarantine, a read its application did not answer, a walk stopped at its bound — held where
+/// it is written, since only a Mac runs it.
+#[cfg(test)]
+mod not_known_tests {
+    use super::*;
+    use crate::errors::element;
+
+    fn node() -> DumpNode {
+        DumpNode { depth: 1, name: "FILE".into(), class: "AXButton//".into(), ctype: 50000, x: 1, y: 2, w: 3, h: 4 }
+    }
+
+    #[test]
+    fn what_was_found_stands_and_nothing_found_is_not_known() {
+        let why = || Some((HostError::of(&element::QUARANTINED), false));
+        for found in [
+            ElementAnswer::Found(true),
+            ElementAnswer::Index(Some(1)),
+            ElementAnswer::Point(Some((4, 5))),
+            ElementAnswer::State(Some((-1, 0))),
+            ElementAnswer::Within(Some(("Play".into(), 50000))),
+            ElementAnswer::Put(true),
+            ElementAnswer::Pressed,
+        ] {
+            assert_eq!(found.clone().settled(why()), Ok(found.clone()), "{found:?}");
+            assert_eq!(found.clone().settled(None), Ok(found));
+        }
+        for nothing in [
+            ElementAnswer::Found(false),
+            ElementAnswer::Index(None),
+            ElementAnswer::Point(None),
+            ElementAnswer::State(None),
+            ElementAnswer::Step(None),
+            ElementAnswer::Within(None),
+            ElementAnswer::Put(false),
+        ] {
+            assert_eq!(nothing.clone().settled(None), Ok(nothing.clone()), "a whole answer of nothing is no");
+            assert_eq!(
+                nothing.clone().settled(why()),
+                Err(ElementFailure { why: HostError::of(&element::QUARANTINED), unanswered: false }),
+                "{nothing:?}"
+            );
+            let late = Some((HostError::of(&element::TIMEOUT), true));
+            assert_eq!(nothing.settled(late), Err(ElementFailure { why: HostError::of(&element::TIMEOUT), unanswered: true }));
+        }
+        // A dump: its list, and why beside it; the reason it has already is the one kept.
+        let cut = Some((HostError::of(&element::MAC_DUMP_CUT), false));
+        assert_eq!(
+            ElementAnswer::Nodes(vec![node()], None).settled(cut.clone()),
+            Ok(ElementAnswer::Nodes(vec![node()], Some(HostError::of(&element::MAC_DUMP_CUT))))
+        );
+        assert_eq!(
+            ElementAnswer::Nodes(Vec::new(), None).settled(why()),
+            Ok(ElementAnswer::Nodes(Vec::new(), Some(HostError::of(&element::QUARANTINED)))),
+            "{{}}, err: nothing was read"
+        );
+        assert_eq!(
+            ElementAnswer::Nodes(vec![node()], Some(HostError::of(&element::TIMEOUT))).settled(cut),
+            Ok(ElementAnswer::Nodes(vec![node()], Some(HostError::of(&element::TIMEOUT))))
+        );
+        assert_eq!(ElementAnswer::Nodes(vec![node()], None).settled(None), Ok(ElementAnswer::Nodes(vec![node()], None)));
+    }
+
+    /// A Mac's question begins before its first read and is settled with what its reads noted; a
+    /// press and the host's put are answered before it begins. The application in the quarantine
+    /// is noted where it is not asked, one that did not answer a read where the read failed, and a
+    /// walk's bound where the walk stopped — the walk's own words, from what it is for (budget.rs).
+    #[test]
+    fn a_mac_question_says_why_it_was_not_answered_in_full() {
+        const MOD: &str = include_str!("macos/mod.rs");
+        const AX: &str = include_str!("macos/ax.rs");
+        // A function of the file, to its closing brace; the method, to its own.
+        let body = |src: &'static str, sig: &str| {
+            let at = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = src[at..].find("\n}\n").unwrap();
+            &src[at..at + end]
+        };
+        let ask = {
+            let at = MOD.find("fn element_ask(&self, ask: &ElementAsk) -> ElementOutcome {").unwrap();
+            &MOD[at..at + MOD[at..].find("\n    }\n").unwrap()]
+        };
+        let at = |s: &str| ask.find(s).unwrap_or_else(|| panic!("{s}"));
+        assert!(at("ElementAsk::Press { .. } | ElementAsk::FocusPut { .. }) {") < at("question::begin();"));
+        assert!(at("question::begin();") < at("ax::find("));
+        assert!(at("ax::focus_within(") < at("let why = question::end();"));
+        assert!(at("let why = question::end();") < at("answer.settled(why.map(|why| (why, false)))"));
+        // An application slow earlier in the turn is told so before the question begins, and a walk
+        // that ran out of time notes it after the question ends (`budget::SlowThisTurn`).
+        assert!(at("ax::slow_this_turn(p)") < at("question::begin();"));
+        assert!(at("let why = question::end();") < at("ax::ran_out_this_turn(pid);"));
+        assert!(body(MOD, "    fn pump_pending(&self, events: &mut dyn HostEvents) {").contains("ax::next_turn();"));
+        let root = body(AX, "fn root_of(hwnd: isize, what: &str)");
+        assert!(root.contains("Some(e) if skip_busy(e.pid, what) => {") && root.contains("not_known(HostError::of(&element::QUARANTINED));"));
+        let busy = body(AX, "pub(super) fn note_busy(pid: i32) {");
+        assert!(busy.contains("not_known(HostError::of(&element::NOT_ANSWERING));"));
+        // Every read that meets an application not answering goes through note_busy.
+        for sig in ["pub(super) fn attribute(", "pub(super) fn attribute_element_checked(", "pub(super) fn element_gone("] {
+            assert!(body(AX, sig).contains("note_busy(element_pid(el));"), "{sig}");
+        }
+        // At a node refused, at a node whose snapshot was not read for the deadline, and at the end
+        // of a walk one of whose reads was not (budget.rs, `may_read`): the same stop.
+        let walk = body(AX, "fn walk_from(\n");
+        assert!(walk.contains("if !budget.spend() {\n        stopped(budget);"));
+        assert!(body(AX, "fn walk(\n").contains("if budget.out_of_time() {\n        stopped(budget);"));
+        assert!(body(AX, "fn stopped(budget: &Budget) {").contains("if let Some(why) = budget.cut() {\n        not_known(why);"));
+        // Every question starts at root_of, so a quarantined application is noted for each.
+        for f in ["pub fn find(", "pub fn find_any(", "pub fn locate(", "pub fn locate_via(", "pub fn plugin_locate(", "pub fn dump(", "pub fn state_probe(", "pub fn class_nav_point(", "pub fn focus_step(", "pub fn focus_within("] {
+            assert!(body(AX, f).contains("root_of(hwnd, "), "{f}");
+        }
+    }
+
+    /// Every read a Mac's walk makes that the application could not complete is counted with its
+    /// element, and a walk that met one writes its line (`macos/unanswered.rs`, whose rules are
+    /// tested in `macos_unanswered`): the walk begins the count, its steps say where they are, the
+    /// reads' funnel notes each such answer, and the walk ends the count — going on past the reads
+    /// as before. Held where it is written: only a Mac runs it.
+    #[test]
+    fn a_mac_walk_counts_the_reads_its_application_did_not_complete() {
+        const AX: &str = include_str!("macos/ax.rs");
+        let body = |sig: &str| {
+            let at = AX.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = AX[at..].find("\n}\n").unwrap();
+            &AX[at..at + end]
+        };
+        let at = |f: &str, s: &str| f.find(s).unwrap_or_else(|| panic!("no `{s}`"));
+        let walk = body("fn walk(\n");
+        let begun = at(walk, "let counting = unanswered::begin(budget.kind().words());");
+        let walked = at(walk, "let on = walk_from(el, depth, max_depth, budget, visit);");
+        let ended = at(walk, "if let Some(line) = counting.end(Instant::now(), || element_pid(el), exe_for_pid) {\n            crate::logging::line(\"macos\", &line);");
+        assert!(begun < walked && walked < ended);
+        assert!(walk[walked..ended].contains("if let Some(counting) = counting {"), "only the walk that began the count ends it");
+        let from = body("fn walk_from(\n");
+        assert!(at(from, "let snap = snapshot(el);") < at(from, "unanswered::read(&snap.role, &snap.title);"));
+        assert!(at(from, "unanswered::read(&snap.role, &snap.title);") < at(from, "match visit(el, &snap, depth) {"));
+        assert!(from.contains(concat!(
+            "for (i, child) in children(el).into_iter().enumerate() {\n",
+            "        unanswered::enter(i);\n",
+            "        let on = walk_from(&child, depth + 1, max_depth, budget, visit);\n",
+            "        unanswered::leave();\n",
+            "        if !on {\n",
+            "            return false;\n",
+            "        }\n",
+            "    }\n",
+        )));
+        assert_eq!(AX.matches("walk_from(").count(), 3, "every walk is begun at `walk`: its definition, `walk`'s call, its own");
+        // Each such answer, through the funnel every read of a walk passes — the attributes one at
+        // a time, the batched read and each slot of it — and the one read of a walk that bypasses it.
+        assert!(body("fn note_error(err: AXError, what: &str) {").contains("AXError::CannotComplete => {\n            unanswered::note(what);"));
+        assert!(body("pub(super) fn attribute(").contains("note_error(err, &name.to_string());"));
+        let batched = body("fn snapshot_batched(");
+        assert!(batched.contains("note_error(err, \"multiple attributes\");"));
+        assert!(
+            batched.contains(concat!(
+                "if failed == Some(AXError::CannotComplete) {\n",
+                "            if let Some(name) = keys.get(i) {\n",
+                "                unanswered::note(&name.to_string());",
+            )),
+            "a slot whose own read was not completed"
+        );
+        assert!(body("fn ax_value_error(v: &AXValue) -> Option<AXError> {").contains("v.value(AXValueType::AXError, ptr)"));
+        assert!(body("fn is_focusable(el: &AXUIElement) -> bool {").contains("if err == AXError::CannotComplete {\n            unanswered::note(\"whether AXFocused is settable\");\n        }\n        return false;"));
+        assert_eq!(AX.matches("unanswered::note(").count(), 3);
+    }
+
+    /// A Mac's read of where the keyboard is, skipped for the not-answering quarantine or failed
+    /// into it, arms one focus round for the end of the quarantine (`queue::arm_after_busy`); the
+    /// drain runs it in the ladder's one round; and the end it is armed for is the instant `is_busy`
+    /// stops refusing from, read from the same entry. Held where it is written: only a Mac runs it.
+    #[test]
+    fn a_mac_focus_read_met_by_the_quarantine_is_read_again_when_it_ends() {
+        const AX: &str = include_str!("macos/ax.rs");
+        const QUEUE: &str = include_str!("macos/queue.rs");
+        let body = |src: &'static str, sig: &str| {
+            let at = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            let end = src[at..].find("\n}\n").unwrap();
+            &src[at..at + end]
+        };
+        let chain = body(AX, "pub fn window_focus_chain() -> Vec<ControlInfo> {");
+        assert!(chain.contains("if skip_busy(p, \"focus_chain\") {\n            focus_after_busy(p);\n            return Vec::new();"), "skipped");
+        assert!(chain.contains("note_busy(p);\n                    focus_after_busy(p);"), "the read of the focused element failed into it");
+        assert!(
+            chain.contains(concat!(
+                "Some(p) => focus_after_busy(p),\n",
+                "                    None => match front.filter(|&p| super::input::press_held_in(p).is_some()) {\n",
+                "                        Some(p) => super::input::focus_after_press(p),\n",
+                "                        None => note_focus_unreadable(front, \"no focused element and no front window\"),",
+            )),
+            "the window in front was not asked: for the quarantine, or for a press the host holds"
+        );
+        let last = chain.find("for p in front.into_iter().chain([pid]) {\n        focus_after_busy(p);\n    }").expect("a link's read failed into it");
+        assert!(chain.find("handles::adopt(&links, window);").unwrap() < last, "after every read of the chain");
+        assert_eq!(chain.matches("focus_after_busy(").count(), 4);
+        assert!(body(AX, "fn focus_after_busy(pid: i32) {").contains("if let Some(until) = busy_until(pid) {\n        super::queue::arm_after_busy(until);"));
+        assert!(body(AX, "fn busy_until(pid: i32) -> Option<Instant> {").contains("b.borrow().get(&pid).copied().filter(|until| *until > Instant::now())"));
+        assert!(body(AX, "pub(super) fn is_busy(pid: i32) -> bool {").contains("Some(until) if *until > Instant::now() => true,"), "the same comparison");
+        assert!(body(QUEUE, "pub fn arm_after_busy(until: Instant) {").contains("AFTER_BUSY.with(|a| a.set(Some(until)));"));
+        let drain = body(QUEUE, "pub fn drain(events: &mut dyn HostEvents)");
+        assert!(drain.contains("Some(at) if at <= now => {\n            a.set(None);\n            true\n        }"), "once, from its instant on");
+        assert!(drain.contains("if due > 0 || after_busy || after_press {\n        events.on_focus_change();\n    }"), "in the ladder's one round");
+        assert_eq!(QUEUE.matches("AFTER_BUSY.with(").count(), 2, "armed and taken, nowhere else");
+    }
+}
+
+/// A Mac's small region whose content crop CoreGraphics cannot draw is a failed reading with why,
+/// and a line in the log — never a reading of nothing. Held where it is written: only a Mac runs it.
+#[cfg(test)]
+mod mac_ocr_render_tests {
+    #[test]
+    fn a_crop_that_cannot_be_drawn_fails_the_read() {
+        const OCR: &str = include_str!("macos/ocr.rs");
+        let at = OCR.find("    fn climb(&self, neural: Option<&mut Neural>) -> Result<(Option<VisionRead>, Climbed), HostError> {").unwrap();
+        let climb = &OCR[at..at + OCR[at..].find("\n    }\n").unwrap()];
+        let refused = climb.find("let Some((tight, buf)) = render(self.native, self.plan) else {").unwrap();
+        let drawn = &climb[refused..refused + climb[refused..].find("\n        };").unwrap()];
+        assert!(drawn.contains("warn_once(\n                \"ocr-render\","), "said in the log, once a thread");
+        assert!(drawn.ends_with("return Err(HostError::of(&reasons::NOT_DRAWN));"));
+        assert!(climb.trim_end().ends_with("Ok(out)"));
+        assert!(OCR.contains("let (result, climbed) = rungs.climb(neural.as_mut())?;"), "the read's answer");
+        assert_eq!(crate::errors::ocr::NOT_DRAWN.code, crate::errors::Code::Failed);
+    }
+}
+
+/// A Mac's input calls answer an event the system would not make, and never leave a button or a key
+/// down for it: every event of a call is made before the first is posted, a character's two before
+/// either. Held where it is written: only a Mac runs it.
+#[cfg(test)]
+mod mac_input_answer_tests {
+    #[test]
+    fn a_mac_call_makes_every_event_before_it_posts_one() {
+        const INPUT: &str = include_str!("macos/input.rs");
+        let body = |sig: &str| {
+            let at = INPUT.find(sig).unwrap_or_else(|| panic!("{sig}"));
+            &INPUT[at..at + INPUT[at..].find("\n}\n").unwrap()]
+        };
+        for (sig, made) in [
+            ("pub fn mouse_move(x: i32, y: i32) -> Result<(), HostError> {", 1),
+            ("pub fn mouse_click(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {", 3),
+            ("pub fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, button: MouseButton) -> Result<(), HostError> {", 4),
+            ("pub fn mouse_down(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {", 2),
+            ("pub fn mouse_up(x: i32, y: i32, button: MouseButton) -> Result<(), HostError> {", 2),
+        ] {
+            let b = body(sig);
+            assert_eq!(b.matches("_event(").count(), made, "{sig}");
+            assert_eq!(b.matches(")?").count(), made, "every event made, or the call answers why: {sig}");
+            assert!(b.find("post_all(&").unwrap() > b.rfind(")?").unwrap(), "posted once all are made: {sig}");
+            assert!(!b.contains("post(&"), "{sig}");
+        }
+        let scroll = body("pub fn mouse_scroll(x: i32, y: i32, lines: i32) -> Result<(), HostError> {");
+        assert!(scroll.contains("let glide = glide_event(x, y)?;") && scroll.contains("post_all(&[glide, event]);"));
+        assert!(scroll.contains("Err(HostError::of(&input::NULL_SCROLL_EVENT))"));
+        let made = body("fn mouse_event(");
+        assert!(made.contains("Err(HostError::with(&input::NULL_MOUSE_SENT, said))") && !made.contains("post("));
+        let text = body("pub fn type_text(text: &str) -> Result<(), HostError> {");
+        assert!(text.contains("pair.push(event);") && text.contains("post_all(&pair);"));
+        assert!(text.find("return Err(HostError::with(&input::TEXT_CUT, said));").unwrap() < text.find("post_all(&pair);").unwrap());
+        for sig in ["pub fn key_send(", "pub fn key_post("] {
+            let b = body(sig);
+            assert!(b.find("built.push(event);").unwrap() < b.find("for event in &built").or_else(|| b.find("post_all(&built);")).unwrap(), "{sig}");
+        }
     }
 }

@@ -121,7 +121,7 @@ fn kind_of(ev: &Event) -> &'static str {
         Event::Pad { .. } => "pad",
         Event::Activate { .. } => "activate",
         Event::Initial { .. } => "initial",
-        Event::Focus => "focus",
+        Event::Focus { .. } => "focus",
         Event::After { .. } => "after",
         Event::Every { .. } => "every",
         Event::Read(_) => "read",
@@ -164,7 +164,7 @@ impl MailHost for Host {
                 let hook = lua.globals().get::<Option<Function>>("prewarm").unwrap_or(None);
                 window("window trigger", crate::initial_call(lua, win.as_deref(), reprime, hook))
             }
-            Event::Focus => window("focus change", crate::focus_call(lua)),
+            Event::Focus { entered } => window("focus change", crate::focus_call(lua, entered.as_deref())),
             Event::Setting { reg, key, new, old, setting_of } => {
                 crate::open_on_change(&self.settings, setting_of, reg, &key, &new, old.as_ref())
             }
@@ -281,6 +281,7 @@ fn vm_in(h: &Rc<Host>, idx: usize, lua: Lua) -> Lua {
     )
     .unwrap();
     host.set("log", log).unwrap();
+    crate::errors_lua::install(&lua, &host).unwrap();
     crate::install_window_prelude(&lua, &host).unwrap();
     lua.globals().set("host", host).unwrap();
     lua.globals().set("wait", task::test_wait(&lua, idx, h.clone()).unwrap()).unwrap();
@@ -462,6 +463,30 @@ fn a_handlers_error_after_a_wait_keeps_its_context() {
     assert_eq!(heard(&a), "next");
 }
 
+/// An error value a callback raises is reported by its message, as a sentence is: through a plain
+/// call (the `Function::call` every callback outside a mailbox takes), and through a handler's
+/// coroutine before a wait and after one — mlua's message handlers turn the raised value into text
+/// with `__tostring` on both paths. (Luau's `assert` takes a string message only; errors_lua.rs.)
+#[test]
+fn a_raised_error_value_is_reported_by_its_message() {
+    let h = host();
+    let a = vm(&h, 1);
+    let f: Function = a.load("error(host.errors.new('busy', 'raised in a plain call'))").into_function().unwrap();
+    let e = crate::call_plain(&f, ()).unwrap_err();
+    assert!(e.contains("raised in a plain call") && !e.contains("table: 0x"), "{e}");
+    call(&h, &a, 1, "error(host.errors.new('busy', 'raised at once'))", false);
+    let f: Function = a.load("wait('w'); error(host.errors.new('busy', 'raised after the wait'))").into_function().unwrap();
+    let d = mailbox::deliver(&*h, 1, &a, Event::Call { f, args: MultiValue::new(), input: true, what: "hotkey" });
+    assert_eq!(d, Delivered::Parked);
+    assert!(task::test_release(&*h, "w", Value::Nil));
+    mailbox::run_queued(&*h);
+    let errors = h.errors.borrow().clone();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].1 == "timer" && errors[0].2.contains("raised at once"), "{errors:?}");
+    assert!(errors[1].1 == "hotkey" && errors[1].2.contains("raised after the wait"), "{errors:?}");
+    assert!(errors.iter().all(|e| !e.2.contains("table: 0x")), "{errors:?}");
+}
+
 /// A callback's own `coroutine.yield` through to the host raises at the yield, with the message
 /// module-runtime-and-lifecycle.md gives: a `pcall` around it goes on; without one the callback
 /// ends with it, reported.
@@ -497,7 +522,7 @@ fn the_limit_drops_inputs_only() {
     assert_eq!(call(&h, &a, 1, "n = n + 1", true), Delivered::Dropped, "the 257th key");
     assert_eq!(say(&h, &a, 1, "a timer", false), Delivered::Queued, "not an input: never dropped");
     assert_eq!(
-        mailbox::deliver(&*h, 1, &a, Event::Focus),
+        mailbox::deliver(&*h, 1, &a, Event::Focus { entered: None }),
         Delivered::Queued,
         "a window event waits too"
     );
@@ -548,14 +573,26 @@ fn focus_and_axes_fold_into_the_last_one_only() {
     let a = vm(&h, 1);
     run(&a, "host.window.onFocus(function() heard[#heard + 1] = 'focus' end)");
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
-    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus), Delivered::Queued);
+    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus { entered: None }), Delivered::Queued);
     say(&h, &a, 1, "key", true);
-    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus), Delivered::Queued, "after the key: a recheck of its own");
-    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus), Delivered::Dropped, "folded into the last");
+    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus { entered: None }), Delivered::Queued, "after the key: a recheck of its own");
+    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus { entered: None }), Delivered::Dropped, "folded into the last");
     assert_eq!(h.mail.len(1), 3);
     assert!(task::test_release(&*h, "w", Value::Nil));
     mailbox::run_queued(&*h);
     assert_eq!(heard(&a), "focus | key | focus");
+
+    // A recheck that told of a module's own click, folded into a plain round queued before it:
+    // the one round that runs is handed the click; a plain round folded into it keeps it.
+    run(&a, "heard = {}; host.window.onFocus(function(info) heard[#heard + 1] = info.entered and ('entered ' .. info.entered.window .. ' at ' .. info.entered.x .. ',' .. info.entered.y .. ' by ' .. info.entered.module) or 'none' end)");
+    assert_eq!(call(&h, &a, 1, "wait('w2')", false), Delivered::Parked);
+    let click = std::rc::Rc::new(crate::Entered { window: 21, x: 205.0, y: 121.0, module: "com.platform.daw-hosts".into(), at: 7 });
+    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus { entered: None }), Delivered::Queued);
+    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus { entered: Some(click) }), Delivered::Dropped, "folded into the last");
+    assert_eq!(mailbox::deliver(&*h, 1, &a, Event::Focus { entered: None }), Delivered::Dropped, "folded, the click kept");
+    assert!(task::test_release(&*h, "w2", Value::Nil));
+    mailbox::run_queued(&*h);
+    assert_eq!(heard(&a), "focus | entered 21 at 205,121 by com.platform.daw-hosts");
 
     // Axes.
     run(&a, "heard = {}");
@@ -617,7 +654,7 @@ fn every_kind_of_handler_waits_at_a_read() {
     // A focus change.
     let a = vm(&h, 3);
     run(&a, &format!("host.window.onFocus(function() {} end)", read("focus", 9863)));
-    assert_eq!(mailbox::deliver(&*h, 3, &a, Event::Focus), Delivered::Parked);
+    assert_eq!(mailbox::deliver(&*h, 3, &a, Event::Focus { entered: None }), Delivered::Parked);
     modules.push((a, "focus 9863,5"));
     // A setting's onChange, from the dialog: in the queued phase.
     let a = vm(&h, 4);
@@ -656,7 +693,7 @@ fn every_kind_of_handler_waits_at_a_read() {
     let a = vm(&h, 7);
     let owner = reads::owner_of(&a, &h.gens.borrow(), 7);
     let p = crate::snapshot::test_request(&h.snaps, &a, owner, None, f(&a, read("snapshot", 9867)));
-    let ev = Event::Snapshot { p: Box::new(p), answer: crate::snapshot::test_failed("screen capture failed") };
+    let ev = Event::Snapshot { p: Box::new(p), answer: crate::snapshot::test_failed(crate::backend::capture_failed()) };
     assert_eq!(mailbox::deliver(&*h, 7, &a, ev), Delivered::Parked);
     modules.push((a, "snapshot 9867,5"));
     modules.push((answer, "answer 9869,5"));
@@ -823,7 +860,7 @@ fn a_busy_modules_snapshot_answer_runs_once_it_is_free_and_is_judged_when_it_run
     let a = vm(&h, 1);
     let owner = reads::owner_of(&a, &h.gens.borrow(), 1);
     let cb: Function = a.load("return function(snap, why) heard[#heard + 1] = tostring(snap) .. ': ' .. why end").eval().unwrap();
-    let answer = |p| Event::Snapshot { p: Box::new(p), answer: crate::snapshot::test_failed("screen capture failed") };
+    let answer = |p| Event::Snapshot { p: Box::new(p), answer: crate::snapshot::test_failed(crate::backend::capture_failed()) };
     let p = crate::snapshot::test_request(&h.snaps, &a, owner, Some("k"), cb.clone());
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
     assert_eq!(mailbox::deliver(&*h, 1, &a, answer(p)), Delivered::Queued);
@@ -837,7 +874,7 @@ fn a_busy_modules_snapshot_answer_runs_once_it_is_free_and_is_judged_when_it_run
     let _newer = crate::snapshot::test_request(&h.snaps, &a, owner, Some("k"), cb);
     assert!(task::test_release(&*h, "w", Value::Nil));
     mailbox::run_queued(&*h);
-    assert_eq!(heard(&a), format!("nil: screen capture failed | nil: {}", crate::snapshot::SUPERSEDED));
+    assert_eq!(heard(&a), format!("nil: screen capture failed | nil: {}", crate::snapshot::superseded()));
     assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
 }
 
@@ -877,7 +914,7 @@ fn a_busy_modules_profile_answer_waits_as_a_handler_and_its_key_is_out_until_it_
     let _newer = crate::snapshot::test_profile(&h.snaps, &a, owner, Some("area"), cb.clone(), rect, (2, 2));
     assert!(task::test_release(&*h, "w", Value::Nil));
     mailbox::run_queued(&*h);
-    assert_eq!(heard(&a), format!("3x2 77 at 1234/9 | nil: {}", crate::snapshot::SUPERSEDED));
+    assert_eq!(heard(&a), format!("3x2 77 at 1234/9 | nil: {}", crate::snapshot::superseded()));
     // Disabled while it waits: dropped, never run, and its key no longer out.
     let p = crate::snapshot::test_profile(&h.snaps, &a, owner, Some("late"), cb, rect, (3, 3));
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
@@ -886,7 +923,7 @@ fn a_busy_modules_profile_answer_waits_as_a_handler_and_its_key_is_out_until_it_
     mailbox::drop_owner(&*h, 1, Why::Disabled);
     task::drop_owner(&*h, 1);
     assert!(!pending("late"), "a disabled module's answers are dropped");
-    assert_eq!(heard(&a), format!("3x2 77 at 1234/9 | nil: {}", crate::snapshot::SUPERSEDED));
+    assert_eq!(heard(&a), format!("3x2 77 at 1234/9 | nil: {}", crate::snapshot::superseded()));
     assert!(h.discarded.borrow().iter().any(|d| d.1 == "snapshot" && d.2 == Why::Disabled));
     assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
 }
@@ -1487,7 +1524,10 @@ fn page(h: &Host, lua: &Lua, idx: usize, lane: Priority) -> (u64, u64) {
             "return function(v) heard[#heard + 1] = 'message ' .. tostring(type(v) == 'table' and v.n or v) .. ' ' .. lane() .. {as_handler} end"
         )),
         Some(f(&format!("return function() heard[#heard + 1] = 'ready ' .. lane() .. {as_handler} end"))),
-        Some(f(&format!("return function(why) heard[#heard + 1] = 'close ' .. why .. ' ' .. lane() .. {as_handler} end"))),
+        // The error value beside a failure, as `closeErr`, and how many values came after `how`.
+        Some(f(&format!(
+            "return function(how, ...) local err = ...; closeAfter = select('#', ...); closeErr = err and (err.code .. ': ' .. tostring(err) .. ' (' .. tostring(err.detail) .. ')'); heard[#heard + 1] = 'close ' .. how .. ' ' .. lane() .. {as_handler} end"
+        ))),
     );
     webview_lua::test_page(&h.pages, lua, idx, callbacks, lane)
 }
@@ -1508,14 +1548,19 @@ fn a_pages_events_run_as_handlers_of_its_module_in_their_lanes() {
     let (p, b) = page(&h, &a, 1, Priority::Background);
     webview_lua::hand_on(
         &*h,
-        vec![posted(p, b, 1), PageEvent::Loaded { page: p, build: b }, PageEvent::Closed { page: p, build: b, why: "user" }],
+        vec![posted(p, b, 1), PageEvent::Loaded { page: p, build: b }, PageEvent::Closed { page: p, build: b, why: "user", detail: None }],
     );
     assert_eq!(heard(&a), "message 1 Interactive | ready Background | close user Interactive", "prepared in the background");
+    assert!(yes(&a, "return closeAfter == 0 and closeErr == nil"), "onClose(\"user\") alone");
     assert!(h.mail.is_empty() && h.tasks.handler_of(1).is_none());
     run(&a, "heard = {}");
     let (q, c) = page(&h, &a, 1, Priority::Interactive);
-    webview_lua::hand_on(&*h, vec![PageEvent::Loaded { page: q, build: c }, PageEvent::Closed { page: q, build: c, why: "failed" }]);
+    webview_lua::hand_on(&*h, vec![PageEvent::Loaded { page: q, build: c }, PageEvent::Closed { page: q, build: c, why: "failed", detail: Some("its script closed its web view".into()) }]);
     assert_eq!(heard(&a), "ready Interactive | close failed Background", "shown by a key; nobody asked for the failure");
+    assert!(
+        yes(&a, "return closeAfter == 1 and closeErr == 'failed: the page failed (its script closed its web view)'"),
+        "onClose(\"failed\", err): the failure's error value, which failure it was in its detail"
+    );
     assert!(h.errors.borrow().is_empty(), "{:?}", h.errors.borrow());
 }
 
@@ -1534,7 +1579,7 @@ fn a_busy_modules_page_events_wait_in_order_with_its_other_events() {
             posted(p, b, 1),
             PageEvent::Loaded { page: p, build: b },
             posted(p, b, 2),
-            PageEvent::Closed { page: p, build: b, why: "user" },
+            PageEvent::Closed { page: p, build: b, why: "user", detail: None },
         ],
     );
     say(&h, &a, 1, "key after", true);
@@ -1598,7 +1643,7 @@ fn a_pages_messages_count_against_a_limit_of_their_own_and_its_life_never_does()
         assert_eq!(say(&h, &a, 1, "key", true), Delivered::Queued, "key {k}: the page's messages took none of the keys' places");
     }
     assert_eq!(say(&h, &a, 1, "key", true), Delivered::Dropped, "the keys' own limit");
-    webview_lua::hand_on(&*h, vec![PageEvent::Loaded { page: p, build: b }, PageEvent::Closed { page: p, build: b, why: "failed" }]);
+    webview_lua::hand_on(&*h, vec![PageEvent::Loaded { page: p, build: b }, PageEvent::Closed { page: p, build: b, why: "failed", detail: Some("its script closed its web view".into()) }]);
     assert_eq!(h.mail.len(1), 2 * n + 2, "the ready and the close kept");
     assert_eq!(h.discarded.borrow().as_slice(), &[(1, "page", Why::Limit), (1, "page", Why::Limit), (1, "call", Why::Limit)]);
     assert!(task::test_release(&*h, "w", Value::Nil));
@@ -1695,7 +1740,7 @@ fn a_page_event_runs_for_the_build_it_came_from() {
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
     webview_lua::hand_on(
         &*h,
-        vec![posted(p, b2, 3), PageEvent::Closed { page: p, build: b2, why: "failed" }, posted(p, b2, 4)],
+        vec![posted(p, b2, 3), PageEvent::Closed { page: p, build: b2, why: "failed", detail: Some("its script closed its web view".into()) }, posted(p, b2, 4)],
     );
     // The module shows it again before it hears of the failure: a build of its own.
     let b3 = webview_lua::test_rebuild(&h.pages, p, Priority::Interactive);
@@ -1707,9 +1752,9 @@ fn a_page_event_runs_for_the_build_it_came_from() {
     // Two failures while it waits: both builds are heard to the end, in order.
     run(&a, "heard = {}");
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
-    webview_lua::hand_on(&*h, vec![posted(p, b3, 6), PageEvent::Closed { page: p, build: b3, why: "failed" }]);
+    webview_lua::hand_on(&*h, vec![posted(p, b3, 6), PageEvent::Closed { page: p, build: b3, why: "failed", detail: Some("its script closed its web view".into()) }]);
     let b4 = webview_lua::test_rebuild(&h.pages, p, Priority::Interactive);
-    webview_lua::hand_on(&*h, vec![posted(p, b4, 7), PageEvent::Closed { page: p, build: b4, why: "failed" }]);
+    webview_lua::hand_on(&*h, vec![posted(p, b4, 7), PageEvent::Closed { page: p, build: b4, why: "failed", detail: Some("its script closed its web view".into()) }]);
     let b5 = webview_lua::test_rebuild(&h.pages, p, Priority::Interactive);
     assert!(task::test_release(&*h, "w", Value::Nil));
     drain(&h, 10);
@@ -1722,7 +1767,7 @@ fn a_page_event_runs_for_the_build_it_came_from() {
     // build runs — the module is done with the page.
     run(&a, "heard = {}");
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
-    webview_lua::hand_on(&*h, vec![posted(p, b5, 8), PageEvent::Closed { page: p, build: b5, why: "failed" }]);
+    webview_lua::hand_on(&*h, vec![posted(p, b5, 8), PageEvent::Closed { page: p, build: b5, why: "failed", detail: Some("its script closed its web view".into()) }]);
     webview_lua::close(&h.pages, p);
     assert_eq!(h.mail.len(1), 2, "both arrived before the close");
     assert!(task::test_release(&*h, "w", Value::Nil));
@@ -1779,7 +1824,7 @@ fn a_pages_callback_error_is_reported_under_its_name() {
     webview_lua::hand_on(&*h, vec![PageEvent::Message { page: p, build: b, text: "{not json".into() }]);
     assert_eq!(h.errors.borrow().len(), 1, "not JSON: dropped, nothing called");
     assert_eq!(call(&h, &a, 1, "wait('w')", false), Delivered::Parked);
-    webview_lua::hand_on(&*h, vec![PageEvent::Loaded { page: p, build: b }, PageEvent::Closed { page: p, build: b, why: "user" }]);
+    webview_lua::hand_on(&*h, vec![PageEvent::Loaded { page: p, build: b }, PageEvent::Closed { page: p, build: b, why: "user", detail: None }]);
     assert_eq!(h.mail.len(1), 0, "no callback, no event");
     assert!(task::test_release(&*h, "w", Value::Nil));
 }

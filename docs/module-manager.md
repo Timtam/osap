@@ -324,7 +324,12 @@ The log has a `[manager]` line for each, and one that counts what the reload did
 
 The combination is awkward on purpose: it rebuilds every VM in the application, and it
 has to be impossible to hit by accident while working in a plugin. If something else on
-the system already owns it, the app logs that at startup and carries on without it.
+the system already owns it, the app logs that at startup and carries on without it, and tries
+the key again whenever the host next works out who holds which key, as for the
+[quit key](#quit-key). That something is never a module: modules load before the application
+registers its keys, and [`host.hotkey.register`](api/hotkey.md#host-hotkey-register-errors)
+refuses the reload and the quit key to every module, in any spelling (`taken`, `… is Automation
+Platform's own key, …`), so none can hold either first.
 
 ### Quit: Ctrl+Alt+Shift+Win+Q, or Control-Shift-Command-Q on a Mac {#quit-key}
 
@@ -340,9 +345,10 @@ Quits the application from anywhere, on a **system-wide** key — the tray's **Q
 without the tray, for when you cannot find the icon or its menu does not answer. It
 quits exactly as that Quit does: the window loop ends, every module stops with it, the
 text recognisers are released and the log is closed. Before it goes it says one
-sentence, "Automation Platform is quitting.", the way the reload key's report is said:
-as a notification where there is one (Windows), and otherwise spoken, only while a screen
-reader runs (VoiceOver on a Mac).
+sentence, "Automation Platform is quitting.", spoken, only while a screen reader runs
+(VoiceOver on a Mac). Not as a notification, as the reload key's report is on Windows: the
+tray icon is taken away as the window loop ends, and Windows takes a notification away with
+its icon, so nothing is shown on the way out.
 
 With one of the module window's dialogs open — Details, Settings, a question such as
 Uninstall's, or the review before an install or an update — that dialog is closed first,
@@ -351,15 +357,15 @@ application quits. The tray's **Quit** does the same. The message that reports h
 install or an update went is the exception: while it is open the modules wait for it, and
 so does this key, which is answered once the message is closed.
 
-On the way out, whichever Quit it was, the settings are saved first, then every captured
-key and hotkey goes back to the program in front, and then the application waits, 15
+On the way out, whichever Quit it was, the tray icon goes first, as the window loop ends,
+so that none is left in the notification area until the pointer passes over it; on a Mac
+the menu-bar item goes with the application. Then the settings are saved, every captured
+key and hotkey goes back to the program in front, and the application waits, 15
 seconds at most, until what it had handed to speech — a module's last words, and the
 sentence above where it is spoken — has been taken by the screen reader or the voice.
 Taken is not said: a screen reader says it in a process of its own, but on a Mac the
 system voice, which says it unless "Speak through VoiceOver" is on, says it in this one
-and can be cut short as the application ends (not checked on a Mac yet). A notification
-is not waited for; whether Windows still shows it, and a screen reader still reads it,
-once the application has gone has not been checked yet either.
+and can be cut short as the application ends (not checked on a Mac yet).
 
 Pressed while a module's callback holds the application, it is not dropped with the
 keys Windows drops then: the application quits once the callback is stopped, as the reload
@@ -377,8 +383,25 @@ Among the log's start lines, the two keys are named one after the other:
 
 and a press writes `[keys] hotkey Ctrl+Alt+Shift+Win+Q arrived` and `[manager]
 Ctrl+Alt+Shift+Win+Q was pressed: the application quits, as the tray's Quit does`. If
-something else already owns the combination, the start line says `quit hotkey … unavailable`
-with the reason, and the tray's Quit is the way out.
+something else already owns the combination — another program, never a module, as for the
+reload key — the start line says `quit hotkey … unavailable` with the reason, and the tray's Quit
+is the way out. The key is tried again whenever the
+host next works out who holds which key — at any module's next hotkey registration or
+release, and at every change to the enabled set — before any module's claim, and the line
+`[manager] Ctrl+Alt+Shift+Win+Q quits the application — held now, refused at start` says
+when it is held; the reload key the same way. On a Mac it is also what follows a hotkey
+handler that could not be installed ([`host.hotkey.register`](api/hotkey.md#host-hotkey-register-errors)).
+
+**When Windows ends the session** — a shut-down, a restart or a log-off — the application is
+ended with it, without the way out above and without its lines. The log says so as Windows asks
+and as it ends the session, each in one line from then: `[system] Windows asks whether the
+session may end — a shut-down or a restart (WM_QUERYENDSESSION)`, then `[system] Windows is
+ending the session — a shut-down or a restart: the application ends with it, without the lines
+of a Quit (WM_ENDSESSION)`, with `a log-off` instead where it is one, and `the application asked
+to close (…)` or `forced` added where Windows says so; `[system] Windows is not ending the
+session after all (WM_ENDSESSION)` when the end is called off. A log that stops after the second
+line ended with the session, not in a crash. Nothing else is done about it, and the application
+does not object to the end.
 
 ### Uninstall
 
@@ -459,21 +482,47 @@ the review.
 
 Each module is **pinned** to the commit whose `module.toml` the review showed, and that commit
 is what is downloaded — a repository that changes between the review and the download does not
-change what is installed. Dependencies are written before the module that needs them, so a
-download that fails part-way leaves nothing installed that cannot load — though the
-dependencies already written stay installed.
+change what is installed.
 
-Each module is unpacked into a staging folder beside the others, `modules/.staging-…`, and
-checked there: it must be a readable module, and its `module.toml` must equal the one reviewed
-in every field. Only then is the folder of the same name, if there is one, moved aside and the
-new one moved into its place; the old one is deleted with the staging folder. So a module that
-fails anywhere on the way — a download that breaks off, an archive that breaks a rule, a
-manifest that differs — leaves nothing of itself behind, and the version installed before it,
-if any, exactly as it was; the message says *Nothing in modules/… was changed*. A staging
-folder left behind — by a crash, or because a file in it could not be deleted, which the log
-then names — is skipped at start-up like every folder whose name starts with `.`, and can be
-deleted by hand. A freshly installed module is **hot-loaded** into the running app — usable
-without a restart — and its new dependencies with it.
+An install is **all or nothing**. Every module of it is first downloaded and unpacked into one
+staging folder beside the others, `modules/.staging-…`, and checked there: it must be a
+readable module, and its `module.toml` must equal the one reviewed in every field. Only when
+every module has passed is any of them moved into `modules/`, dependencies before the modules
+that need them, each in place of the folder of the same name if there is one; that folder is
+moved aside into the staging folder and deleted with it at the end. So an install that fails
+anywhere on the way — a download that breaks off, an archive that breaks a rule, a manifest
+that differs, in any of its modules — leaves none of its modules behind, and every version
+installed before it exactly as it was; the message ends with *Nothing in modules/… was
+changed.* If moving a module in fails — on Windows, while a file in the folder it replaces is
+open — the modules moved in before it are taken out again, the last first, and the versions
+they replaced are put back, with the same message. Should one of those moves fail as well, the
+message ends with *Undoing the install did not finish:* and names what stayed installed and
+where a version that was installed before is now; the staging folder is kept while such a
+version is in it. A module that cannot be taken out stops the taking back: it and the modules
+moved in before it stay — they come before it in dependency order, so nothing that stays lacks
+a dependency.
+
+A staging folder left behind — by a crash, or because a file in it could not be deleted, which
+the log then names — is skipped like every folder whose name starts with `.`. **At start-up**
+the application removes each one that has not changed for an hour, and the log says how many:
+*removed 2 staging folder(s) that interrupted installs left in modules/*. A younger one is left
+alone, as it may belong to an install running in another process — the command line beside the
+manager, say: a running install changes its staging folder with every module it downloads, and
+a download gives up well within the hour (the limits are below). One that holds a version an
+install moved aside and did not put back, of a module that is not installed now, is kept
+however old it is, since that is the module's only copy. The log names it at every start, with
+the path as the system writes it — *kept `C:\…\modules\.staging-…\root\old`: it holds
+com.example.root, which an install moved aside and did not put back, and which is not installed
+now. To use the module again, move that folder into modules/ and rename it root* — the name of
+the folder it was moved out of: an update installs into that folder, and under another name
+the module would then be in `modules/` twice, only one of them loaded. For a staging folder of
+an earlier build that name is read from a `.source.toml`; when there is none, the line says to
+rename the folder after the module. A version moved aside whose module is installed — in its
+new version, or put back — goes with its staging folder. The hour is fixed; there is no setting
+for it.
+
+A freshly installed module is **hot-loaded** into the running app — usable without a restart —
+and its new dependencies with it.
 
 A module whose manifest declares `supported_os` without this system is **flagged in that
 same review** — *"it can be installed, but it will not be loaded here"* — and installed
@@ -519,10 +568,11 @@ newly needs are installed and hot-loaded before the updated module is reloaded �
 every module that depends on it through `dependencies`, directly or not, as **Reload** does;
 the message names them.
 
-An update that fails leaves the installed version in place, as a failed install does (see the
-staging folder above). On Windows a folder cannot be moved while a file in it is open, so an
-update fails, changing nothing, while the running module holds one of its files open — a
-sound it is playing, say; it can be tried again once that is over.
+An update that fails leaves the installed version in place and installs none of the modules it
+newly needs, as a failed install does (see the staging folder above). On Windows a folder
+cannot be moved while a file in it is open, so an update fails, changing nothing, while the
+running module holds one of its files open — a sound it is playing, say; it can be tried again
+once that is over.
 
 A module installed from a branch whose name holds characters a URL does not carry as they
 are — `fix#12`, say — is checked for updates with the branch percent-encoded in the address.
@@ -546,7 +596,20 @@ seam that shows the rest of the window nothing but a row index.
 The platform's own settings — the ones about the application rather than about any module.
 On every system:
 
-- **Detailed (trace) logging** — takes effect immediately.
+- **Detailed (trace) logging** — takes effect immediately. It does not spell out the text typed
+  into other programs. On a Mac, where the event tap sees every key typed into any application,
+  a key no module claimed
+  is named (`tap: saw vk 0x25 mask 0, nothing had claimed it`) only when it types no character —
+  an arrow, Tab, Return or the keypad's Enter, Escape, an F-key, Home, End, Page Up, Page Down,
+  Delete or Forward Delete — or is held with Command or Control. Every other key, also one held
+  with Shift or Option alone (which type characters on a Mac), and a key with no Windows
+  equivalent, is counted and never named, and the count is written at most every ten seconds —
+  the first after a quiet spell at once — so that it shows neither a field's length nor the
+  rhythm of the typing: `tap: 37 unclaimed character key(s) since the last count, not named (a
+  count at most every 10 s)`. On Windows the keyboard hook traces no key nothing claimed. The
+  line about keys that reached the keyboard hook or the event tap late, which is written with
+  trace logging off too ([host.keys](api/keys.md)), names a key by the same rule: `vk 0x09` for
+  Tab, and `a character key, not named` for a letter.
 - **Save the images OCR was given** — takes effect immediately.
 - **Load modules not meant for this system** (their `supported_os` excludes it) — restart to
   apply.

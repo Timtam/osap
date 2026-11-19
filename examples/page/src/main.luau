@@ -29,7 +29,7 @@ local LINE = 24
 
 local page -- described below; the functions before it reach it only when they run
 local target = nil -- the Notepad window the page was last shown beside, as a window table
-local wanted = false -- a show answered "not ready yet": shown from onReady, if still wanted
+local wanted = false -- a show answered `not_ready`: shown from onReady, if still wanted
 local ready = false -- the page is built and has loaded
 local prepareFailed = false -- a prepare failed: from then on only the key builds the page
 local trip = nil -- the click under way: { point, id, stage = "forward" | "read" }
@@ -47,15 +47,20 @@ local function inFront(id)
   return front ~= nil and front.id == id
 end
 
--- What a `show` that answered false is said as. Declined, Windows kept the keyboard where it
--- was: the page is shown without it — or hidden, where it would be over the window — and has
--- been seen to come to the front by itself a moment later, so the user is not told it is not
--- there.
-local function notShown(why)
-  if why == "declined by the system" then
-    return "Windows did not bring the page to the front; if it does not come by itself, the key brings it."
+-- What a `show` that answered false is said as, by its error value's code. Declined
+-- (`refused`), Windows kept the keyboard where it was. A page still shown without it, beside the
+-- window, has been seen to come to the front by itself a moment later, so the user is not told it
+-- is not there; one hidden again, where it would be over the window, cannot come by itself, so
+-- only the key is named. Any other code: its message.
+local function notShown(err)
+  if err.code == host.errors.REFUSED then
+    local key = host.keys.describe(KEY) or KEY
+    if not page:isShown() then
+      return "Windows did not bring the page to the front; " .. key .. " brings it."
+    end
+    return "Windows did not bring the page to the front; if it does not come by itself, " .. key .. " brings it."
   end
-  return "The page did not come to the front: " .. why .. "."
+  return "The page did not come to the front: " .. err .. "."
 end
 
 -- Window `w` as it is now — it may have moved — or nil when it is gone.
@@ -71,30 +76,31 @@ local function current(w)
   return nil
 end
 
--- The page beside `w`, with the keyboard.
+-- The page beside `w`, with the keyboard. `true` with an error value beside it is the page in
+-- front over part of Notepad, with no room beside it (`too_large`): shown all the same.
 local function showBeside(w)
   target = w
   page:post({ kind = "target", title = w.title })
-  local ok, why = page:show({ focus = true, avoid = w.bounds })
+  local ok, err = page:show({ focus = true, avoid = w.bounds })
   if ok then
     wanted = false
-  elseif why == "not ready yet" then
+  elseif err.code == host.errors.NOT_READY then
     -- The first show builds the page; onReady says when it has loaded.
     wanted = true
     host.speech.output("Building the page.", { interrupt = true })
   else
     wanted = false
-    host.speech.output(notShown(why), { interrupt = true })
+    host.speech.output(notShown(err), { interrupt = true })
   end
 end
 
 -- The page built ahead of the key. A build that failed is not started again from here, where
 -- nobody asked for it: the key builds the page from then on, and says why it cannot.
 local function prepare()
-  local ok, why = page:prepare()
-  if not ok and why ~= "not ready yet" then
+  local ok, err = page:prepare()
+  if not ok and err.code ~= host.errors.NOT_READY then
     prepareFailed = true
-    host.log.info("Page demo: the page was not prepared (" .. why .. "); the key builds it from now on.")
+    host.log.info("Page demo: the page was not prepared (" .. err .. "); the key builds it from now on.")
   end
 end
 
@@ -165,15 +171,17 @@ end
 -- status line and the keyboard focus on it (ui/page.js), so that the page comes back on the
 -- result — a page coming to the front is announced, and the announcement cuts off a sentence
 -- said just before it. Windows may refuse the page the front; then the host's own speech says
--- so, and the result, which goes to the log as well. The page keeps it, focused, for when it
--- comes by itself or by the key.
+-- the result — what the user waited for, so first — and then that the page did not come; the
+-- result goes to the log as well. The page keeps it, focused, for when it comes by itself or by
+-- the key.
 local function comeBack(w, text)
   trip = nil
   page:post({ kind = "result", text = text })
-  local ok, why = page:show({ focus = true, avoid = w.bounds })
+  local ok, err = page:show({ focus = true, avoid = w.bounds })
   if not ok then
-    host.log.info("Page demo: the page did not come back (" .. why .. "); the result waits on it: " .. text)
-    host.speech.output(notShown(why) .. " " .. text, { interrupt = true })
+    host.log.info("Page demo: the page did not come back (" .. err .. "); the result waits on it: " .. text)
+    local said = string.find(text, "[.!?]$") and text or (text .. ".")
+    host.speech.output(said .. " " .. notShown(err), { interrupt = true })
   end
 end
 
@@ -189,7 +197,7 @@ local function arrived(w)
   mine.stage = "read"
   local x, y = pointIn(w, mine.point)
   if host.window.ownsPoint(w.id, x, y) == false then
-    comeBack(w, "Something covers Notepad there; nothing was clicked.")
+    comeBack(w, "Something covers Notepad there, or it has closed; nothing was clicked.")
     return
   end
   host.input.click(x, y)
@@ -259,10 +267,10 @@ end
 
 -- The page's window went without the module asking: "user" (its close box, or Alt+F4 in it —
 -- only hidden) or "failed" (gone: built again by the next show, or when Notepad next comes
--- forward).
-local function onPageClose(why)
+-- forward), with an error value beside it that says how.
+local function onPageClose(how)
   trip = nil
-  if why == "failed" then
+  if how == "failed" then
     ready = false
   end
 end

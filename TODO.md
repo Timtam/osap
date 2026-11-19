@@ -3,9 +3,1100 @@
 Project backlog for the cross-platform automation platform.
 Architecture and feasibility foundation: [docs/architecture-feasibility-study.md](docs/architecture-feasibility-study.md).
 
+## The developer's Mac test and the Windows session (2026-11-11)
+
+Two sessions of 2026-11-11 on build 25a8a98 (VPS Avenger 0.17.0, overlay runtime 0.16.3): the
+avenger_control developer's Mac test (Logic on macOS 27.2, Avenger at 80 %, calibration pictures
+sent after it) and the Windows tester's session (REAPER, the VST3 at 80 %, JAWS; the same log holds
+a session of 2026-11-10). Analysed and adversarially verified (t11-steps, t11-heading, t11-ring,
+t11-drumsq, t11-winosc-health and t11-verified, in the session's notes; the logs stay local). Built
+on wip/avenger-1113 as VPS Avenger 0.18.0, with the host's part; the overlay runtime is unchanged
+(0.16.3). Tested headless, not yet run on either platform.
+
+What went wrong, in short (the developer's notes 1 to 7, then the trace):
+
+- **1. The drumkit's Back and Next were not in the ring.** The ring left them out by its own
+  comment, written when a step had nothing short to say; he searched for them for 23 s between Drum
+  lock and Drum slot.
+- **2. The ring offered Level, Pan, Transpose, Fine tune and Random pitch on the Drums and the Trig
+  tab**, where Avenger, the tool and the page show none.
+- **3. After a Save as, Next and Back did not load the next preset.** The module refused nothing:
+  all four ▶ presses were clicked, at the point that stepped 19 times later, and Avenger's name
+  stayed, without its loading bar — Avenger did not step from the file it had just saved (why is
+  not known). The module said "<name>, unchanged", which he heard as a refusal: there was nothing to
+  take out. And a Save as kept the database's names off until a ring step: on Windows a Save as
+  whose name stayed had the next page key read every tab's name off the screen.
+- **4. On the Mac the page's heading lacked the name and the XP after Next and Back, the browser's
+  heading the XP.** The state posted and the heading the page echoed both had them: the name reached
+  only the heading's live region, which changed while the page was away. Whether the name was not
+  announced or the heading was read stale is open (question 2). On Windows three real losses: the name before a step, read again in another case,
+  was taken for the step's ('VC find Me (female)', 137 posted where Avenger was on 138); a Load of a
+  name the catalog has twice (AR Blue Sky) lost its XP and said a false error; and 'AR forsaken o'
+  (2026-11-10) was not placed.
+- **5. DRUM SQ's menus**: he asked for no recognition his tool does not have. The drawn test saw
+  the pattern menu's popup and rejected it as not filled, so nothing was chosen; SPEED read its
+  field by OCR, which his tool never does.
+- **6. Auto Follow was sometimes silent.** The watcher looked only while the page was hidden, and
+  the page left open behind Logic — left for another application rather than with the page key —
+  kept it quiet for 87 s. His panel is quiet while it is shown too, but it floats over Logic; the
+  page does not.
+- **7. The Windows tester's OSC names were misread.** Every name crop held the tab's coloured rule
+  in its first row and the dot in its first columns, so the host cropped nothing and the recogniser
+  read a strip ('ecal', 'a', nothing; 'Pers ,', 'PArE' and '0501' on the Mac). That PC reads with
+  German only (de-DE), which may add to it.
+- **N1. The Mac event tap's trace logged every key no module claimed, system-wide** — the text typed
+  into another application among them, and a password would have gone the same way into a log that
+  travels. Nothing of it is quoted or kept anywhere but the local log.
+- Also, on the Mac: two stalls of 966 and 1012 ms, an accessibility frontmost-window question asked
+  of Logic while the host held its mouse button down for an amount gesture (M6).
+
+The maintainer's decisions of 2026-11-13:
+
+- **A1 to A12 and A14** built as t11-verified describes them; of A8 only the description on the
+  focus and H6's diagnostics, with the browser heading's equality guard — no fresh heading node
+  before the developer's answer.
+- **A13.** ◀ and ▶ whose name stays say "<name>, still in VPS Avenger" in the ring and "VPS Avenger
+  still shows <name>" on the page: no "unchanged", no "did not step".
+- **B1 (a).** DRUM SQ's pattern menu, sequence menu and SPEED like the original: the opener clicked,
+  80 ms from that click made (`host.timer.after`, through the generalised `pickFileItem`), the item
+  clicked once at the project's point, no drawn-menu test; the sequence menu keeps its dialog wait;
+  COPY, PASTE and CLEAR are said as clicked. D1's exception to the rule against timers widened to
+  exactly these three menus; every other right-click menu keeps the drawn test. CLEAR's point
+  unchanged (B7).
+- **B2 (a).** Auto Follow speaks whenever the plug-in is in front (`o.active and not o.away`), also
+  with the page open behind the DAW: a documented departure from the tool.
+- **B4.** The ring keeps its shape (`cache.tab`) across a page trip that loads nothing, and forgets
+  it only on the unseen paths (◀ and ▶, MENU, Undo, Load).
+- **B5.** The rule for the user's own file holds after Load's or Save as's dialog only where the
+  name after it differs from the one before it, case ignored.
+- **B8.** The host asks an application no accessibility frontmost-window question while it holds
+  that application's mouse button down.
+- Not built: B3 (b) and (c), B6 (a log after A4 first), B7 (CLEAR's point, the developer's to
+  agree), B9 (a signing identity, the maintainer's), B10 (the tester's answer first).
+
+Built (one line each, and the tests in `crates/host/src` below it):
+
+- [x] **A1, the tap's trace names no typed character** (host, macOS): a key held with Command or
+      Control and the keys that type nothing are named; the others counted, the count at most every
+      ten seconds so that it gives no field's length, `tap: N unclaimed character key(s) since the
+      last count, not named (a count at most every 10 s)` — Option and Option-Shift counted too,
+      since they type. The lines about late keys, written with trace off too, name a key by the same
+      rule on both systems (`a character key, not named`; the review of 2026-11-14):
+      `the_trace_names_no_typed_character`; `the_late_line_names_no_typed_character`;
+      `a_key_down_that_reached_the_hook_late_is_said_once_with_how_many_more`;
+      `the_mac_tap_writes_its_lines_from_the_observer`.
+- [x] **B8, no frontmost-window question while the host holds a button in the application** (host,
+      macOS: the window it last described served, one line per press; a focus chain read short of
+      its window during the press is read again once the press is let go):
+      `a_press_is_held_in_its_application_until_it_is_let_go`;
+      `a_focus_read_short_of_its_window_during_a_press_is_read_again_once_it_is_let_go`;
+      `while_the_host_holds_a_press_in_an_application_its_window_comes_from_memory`;
+      `the_amount_gesture_stalls_no_iteration_against_an_application_that_answers_after_900_ms`;
+      `a_mac_asks_no_frontmost_window_question_while_the_host_holds_a_button_down`.
+- [x] **A14 W8, a declined `host.window.focus` says which input came last** (host):
+      `a_declined_window_focus_says_which_input_came_last`.
+- [x] **A14 W13, a line as Windows ends the session** (host), which tells a shutdown from a WebView2
+      crash: `the_sessions_end_says_what_ends_it`.
+- [x] **A2, the oscillator's knobs leave the ring on Drums and Trig**:
+      `the_rings_oscillator_knobs_leave_the_ring_on_the_drums_and_trig_tabs`.
+- [x] **A3, the drumkit's Back and Next in the ring**, after Drum lock, one click, "Next drumkit
+      sent" (reversing the ring's own exclusion); a lock not read is said so in either mode:
+      `the_rings_back_and_next_send_one_click_and_say_it_sent`.
+- [x] **A12, Drums and Trig Mute and Solo name their tab**:
+      `mute_and_solo_read_their_leds_after_the_click_and_look_past_a_hover`.
+- [x] **B4, the ring's shape across a page trip that loads nothing**; a Select of the page's
+      browser that read another name forgets it, as a Load does:
+      `a_page_trip_that_loads_nothing_keeps_the_rings_drums_group_and_its_place`;
+      `a_select_on_an_avenger_that_loads_posts_the_name_read_after_it_and_says_nothing`.
+- [x] **B1 (a) and A9, DRUM SQ's three menus like the original, SPEED with nothing read**:
+      `copy_in_the_pattern_menu_is_kept_as_a_fact_and_paste_and_clear_are_said_as_clicked`;
+      `speed_opens_with_the_left_button_and_clicks_its_item_at_the_tools_row`;
+      `speed_is_chosen_without_reading_its_field`;
+      `the_sequence_menu_waits_for_its_dialog_and_reads_drum_sq_after`;
+      `drum_sq_menus_are_clicked_like_the_original_and_another_menu_keeps_its_drawn_test`;
+      `a_drum_sq_menu_item_waits_80_ms_from_the_openers_click_made`;
+      `a_drum_sq_menu_item_is_not_clicked_once_avenger_left_the_front`.
+- [x] **B2 (a), Auto Follow whenever the plug-in is in front**:
+      `the_watcher_does_not_look_while_away_in_a_menu_or_inactive`;
+      `the_watcher_speaks_after_the_page_was_left_for_another_application`.
+- [x] **A10, the watcher says why it stops**:
+      `the_watcher_logs_once_when_it_stops_and_starts_looking`;
+      `the_watcher_logs_a_run_of_reads_with_no_pattern_standing_out_once_and_counts_them`.
+- [x] **A4, the OSC name regions from 33, past the dot, at most 130 wide** (tables/strip.luau,
+      `T.nameSpan`: the page key, `Open.part`, a tab rename's read-back; the strip's whole read keeps
+      the tab's span): `the_osc_name_regions_leave_out_the_tabs_rule_and_the_meter`;
+      `the_osc_name_regions_leave_out_the_tabs_dots`;
+      `the_page_keys_name_regions_hold_neither_the_rule_nor_a_dot`.
+- [x] **A7, a name read again in another case is no change** (`DB.sameName`, in the watches and
+      wherever "unchanged" is decided; the catalog's spelling is not posted, fix (b) not built):
+      `a_name_read_again_in_another_case_is_no_change`;
+      `the_rings_step_takes_the_name_before_read_in_another_case_for_no_change`.
+- [x] **A5, the page's step, a Load and a Select of its browser end the rule for the user's own file**
+      where they read another name (`DB.leftOwnName`):
+      `a_page_step_to_another_name_after_a_save_as_takes_the_databases_rules_back`;
+      `a_load_or_a_select_of_another_name_after_a_save_as_takes_the_databases_rules_back`.
+- [x] **B5, the rule kept after Load's or Save as's dialog only where another name is read**
+      (`DB.afterFileDialog`): a name unchanged, or none read — the read failed, the overlay not in
+      front, the wait refused, the page's trip given up — sets it back to what it was before the
+      item, in the ring and on the page:
+      `a_save_as_whose_name_stays_leaves_the_next_page_key_on_the_databases_names`;
+      `the_rings_save_as_whose_name_stays_takes_the_databases_rules_back`.
+- [x] **A6, a loaded row whose name the read confirms is the database's position** (`DB.anchorAt`):
+      `a_loaded_row_whose_name_is_in_the_catalog_twice_keeps_its_expansion`.
+- [x] **A11, a trailing lone bullet word dropped from a preset's name**, logged once:
+      `a_preset_read_with_a_lone_o_after_it_is_placed`.
+- [x] **A13, the words of a step whose name stays**:
+      `previous_and_next_say_the_new_name_once_it_is_on_screen`;
+      `previous_and_next_from_the_page_click_watch_the_name_and_say_what_avenger_still_shows`;
+      `the_databases_position_is_forgotten_when_the_preset_may_have_changed` (▶ after a Save as
+      clicked once).
+- [x] **A8, the focus back with the heading as its description** (◀ and ▶, Undo, the redo list,
+      Load, Save as, Initialize, the browser's Load; a name that stays keeps the error region's
+      path), **and H6's echo and guard**:
+      `a_step_comes_back_on_the_button_with_the_heading_as_its_description`;
+      `a_restored_focus_is_described_by_the_heading_where_the_module_names_it`;
+      `a_focus_told_with_a_sentence_is_described_by_the_error_region_until_it_leaves`;
+      `initialize_from_the_page_reads_the_box_before_yes_and_no_clicks_nothing`;
+      `a_preset_is_loaded_at_its_place_and_confirmed_by_its_name`;
+      `a_step_moves_the_selected_row_of_the_open_expansion`;
+      `the_browsers_page_edits_read_the_new_keys_and_mark_in_aria_labels_only`.
+
+What the logs settled: on the Mac, once Logic was back, ◀ and ▶ walked Vocal Trance in the
+catalog's order (15 ring steps, each the database's neighbour exactly), and Avenger's loading bar
+was seen after 18 of 19 steps; ScreenCaptureKit took 1,405 snapshots, 14.3 ms on average and 30 at
+most.
+
+Open:
+
+- [ ] **For the next logs (host, av18)**: on a Mac, an amount gesture writes one `active_window: not
+      asking … while the host holds a mouse button down in it` line and no `answered the
+      frontmost-window question after …` line, and Page Up moves without bursts (B8), and a focus
+      round runs as the button is let go; with trace on, `tap: N unclaimed character key(s) since
+      the last count, not named (a count at most every 10 s)` stands where typed letters stood, at
+      most every ten seconds (A1), and a late key is `last a character key, not named` unless it
+      types nothing. On Windows, a declined `host.window.focus` says which input came last (W8), a
+      session that Windows ends stops on `[system] Windows is ending the session …` (W13), and a
+      late key-down's line names a letter as `a character key, not named`. The focus chain's
+      system-wide read is still asked during a held press: if a log shows it slow there, it is next.
+- [ ] **For the next logs (VPS Avenger 0.18.0, av18: the ring and DRUM SQ)**: on the Drums or the
+      Trig tab the ring has no Level to Reset random pitch (A2); Back and Next follow Drum lock and
+      say "Next drumkit sent" (A3, which reverses the ring's own exclusion of the drumkit's pair,
+      written when a step had nothing short to say); a page trip that loads nothing leaves the ring on
+      its control (B4); DRUM SQ's pattern menu, sequence menu and SPEED log `clicking … and 80 ms
+      after that click is made its item …` and no `drawn: armed` (B1 (a): D1's exception widened to
+      exactly these three), SPEED with no `sq speed` read (A9); Drums and Trig Mute and Solo say
+      "Drums Mute ON" (A12); the watcher speaks with the page left open behind the DAW (B2 (a), a
+      deliberate departure: the tool's panel floats over Logic, the page does not) and logs `[watch]
+      not looking — …` and `looking again …` once per change, and the first read of a run with no
+      pattern standing out (A10). Only a test settles whether 0.08 s is enough on an Intel Mac and
+      on Windows (KalliGui), and whether an item clicked during a playing sequence is taken. Still
+      lost across a page trip: DRUM SQ's group, kept by the central tab read, which B4 did not cover.
+- [ ] **For the next logs (VPS Avenger 0.18.0, av18: the names and the heading)**: the OSC tabs'
+      name crops cut to their caption, with neither the rule's nor the dot's marks read (A4); a step
+      from a name read in another case going on to the next name (A7); `reads are looked up by
+      similarity again: the page's '…' read another name` after a Save as and a step from the page
+      (A5), also after a Load or a Select of the page's browser; `the name after the dialog is the
+      one before it` after a cancelled Load or Save as, and `no name was read after the dialog` where
+      none was (B5); after a Select that loaded, `the ring's shape is forgotten, as after a Load`;
+      `the database's position is the row the page's browser clicked: …` after a Load row (A6); `ends
+      in a lone 'o'` once per text (A11); `answered — the focus described by preset-name` after each
+      step, and the echo's `the browser's heading '…' (shown|hidden), the page had|had not the
+      keyboard` (A8, H6). Only a test settles whether a description is read as the page comes back.
+- [ ] **B6. A one-letter check read marks a right database name** (winosc A4): wait for a log taken
+      after A4; the clean crops may make it moot.
+- [ ] **B7. CLEAR's point**: the measured label centres (270, 280.5, 294.5, 306.5, 317, 329 and 343
+      at 50 %; the first two the tool's) in place of the tool's 338, which lies about a pixel from
+      Clear's row edge — only if the developer agrees (question 4).
+- [ ] **B10. `aria-live` off the two headings**, only if JAWS says the name twice after A8 (the
+      tester's question 1); the original chose `aria-live`.
+- [ ] **What only a test settles** (t11-verified, §6):
+      - note 3: whether Avenger's own ◀ and ▶ load anything right after a Save as; ◀ after a Save
+        as; both on Windows; what brought AR Beach Mood back while the developer was in another
+        application;
+      - note 4: what VoiceOver says as the page comes back and on the heading; whether it reads a
+        description now (hints on); whether JAWS then says the name twice (B10);
+      - note 7: whether WinRT (de-DE, or en-US once installed) and Vision read the clean crops;
+        descenders ('Aro' for 'Arp'); the meter's rows at 80 % with a note held; the rule's and the
+        caption's rows at 50, 100 and 125 %; whether a long name in one of eight tabs loses a letter
+        to the inset; the trailing 'o' after AR Forsaken;
+      - note 5: whether Avenger's popups close when Logic loses the front; CLEAR at 338; where SPEED's
+        and the sequence menu's popups are drawn, and whether 0.08 s is enough on an Intel Mac and on
+        Windows; whether the other right-click menus pass the drawn test at 80 %;
+      - note 6: after B2, Command-Tab away from the page and back to the plug-in, the letters heard;
+      - health: whether a Screen Recording grant captures without a restart on macOS 27.2; whether
+        the 41 s Vision warm-up comes back with each new build; what covered the macro buttons in the
+        Windows tester's first session.
+- [ ] **For the developer (Mac)** — höchstens fünf Fragen:
+      1. Nach „Save as" hast du geschrieben, in Avenger könne man das nächste oder vorherige Preset
+         laden. Womit genau: mit Avengers eigenen Pfeilen neben dem Preset-Namen, mit den Pfeilen
+         oben im Plug-in-Fenster von Logic oder per Doppelklick in der Liste der Expansion? Und hast
+         du in den Ordner gespeichert, den der Dialog vorgeschlagen hat?
+      2. HTML-Modus nach Next oder Back: Was sagt VoiceOver, wenn die Seite zurückkommt? Und wenn du
+         dann mit Pfeil links auf die Überschrift gehst: Hörst du den neuen Namen, den alten, nur
+         „Überschrift" oder nichts? Wann fehlt die XP im Browser: nach Next/Back, nach dem Öffnen
+         einer Expansion oder nach einem Schritt in eine andere Expansion?
+      3. Drums: Meinst du Back und Next unter DRUMKIT / LOCKED / SEQUENCE (Drumkit bzw. Sequenz
+         wechseln) oder auch Back und Next eines einzelnen Slots?
+      4. Pattern-Menü, Sequence-Menü und SPEED werden jetzt wie in deinem Tool ohne Prüfung geklickt:
+         öffnen, 0,08 Sekunden warten, Eintrag klicken. Ist das für dich in Ordnung? Klappt „Clear"
+         in deinem Tool zuverlässig?
+      5. Auto Follow: Als VoiceOver still blieb, hattest du die Seite vorher mit Cmd+Tab verlassen
+         statt mit der Seitentaste? Auto Follow spricht jetzt auch, während die Seite offen hinter
+         Logic liegt: Ist das so richtig für dich?
+- [ ] **For the tester (Windows)** — höchstens drei Fragen:
+      1. Nach Weiter oder Zurück auf der Seite: Was sagt JAWS genau? Nur den Namen, den Namen mit
+         der Expansion, oder danach noch einmal den Namen der geöffneten Expansion?
+      2. Wärst du einverstanden, in Windows Englisch (USA) als zusätzliche Sprache hinzuzufügen? Die
+         Anzeigesprache bleibt Deutsch, aber die Texterkennung kann die englischen Namen in Avenger
+         dann mit dem englischen Modell lesen.
+      3. Kannst du beim nächsten Test die Kalibrierung einschalten (JAWS-Bildschirmvorhang aus), ein
+         Preset mit mindestens fünf Oszillatoren öffnen und danach Log und den Ordner „calibration"
+         schicken?
+
+## The third Windows session (2026-11-01)
+
+One session of 2026-11-01 on build 19e8f37 (VPS Avenger 0.16.0, overlay runtime 0.16.2): REAPER,
+the VST3 at 80 %, the display at 100 %, calibration off. Analysed and adversarially verified
+(avw3-grid, avw3-page, avw3-select, avw3-verified, in the session's notes). Built on
+wip/avenger-1101 as VPS Avenger 0.17.0 and overlay runtime 0.16.3, with the host's diagnostics;
+tested headless, not yet run on either platform.
+
+What went wrong, in short:
+
+- **Open "Vocal Trance" opened Funky House 4.** The grid's bottom scrollbar click moved nothing —
+  most likely it lay on the very end of the track, Avenger being drawn about 2 px left of and above
+  its child window's corner on Windows, which the second session's wrong factor had hidden — and
+  the tile was clicked all the same; the header check closed Funky House 4 again.
+- **The page did not come back after it.** Windows declined the show, the host hid the page again
+  over REAPER's FX window as designed, and the sentence promised a page that "might come by itself"
+  and did not name the key. The tester waited, pressed Alt+Tab and quit.
+- **A Select took 16.5 s and said nothing**: 12 s went on five change waits that ran to their 2 s
+  bound, two of them on lists already at their end.
+- **That Select loaded the preset** on this Avenger, and the page's heading said Init Preset for
+  15 s.
+- **Smaller misreads, the same likely cause**: Init Preset's Level 90 % and its macros 10 % where the
+  Mac reads 100 % and 0 %; FAV read ON from one lit star box that was dark 25 s later.
+- **The tester's own words** (via the maintainer): after opening an expansion he could not tell
+  whether it had worked — Factory opened and was confirmed, but only the page's focus moved to its
+  heading and nothing was said, where Close says a sentence; the last expansion of the list
+  certainly did not open.
+
+The maintainer's decisions of 2026-11-01:
+
+- **B1.** On Avenger's own window (its class's KalliGuiWin prefix, a property of the window) the
+  frame is (-2, -2); the geometry's comment holds the Windows measurements; the header's measured
+  line logs the comparison against +0,+0 as well. A DAW's panel on a Mac keeps (-2, +2).
+- **B2.** One silent name read after a page Select, posted as the preset and its loaded row, logged,
+  nothing said: the 2026-10-26 premise "a Select loads nothing" does not hold on this Avenger.
+- **B3.** Where the page cannot come back: the action's result first, then "The page did not come
+  back; <the page key> brings it." (at the key: "… did not come to the front; …").
+- **B4** (read the scrollbars' thumbs) and **B5** (FAV's "any light" rule, the tool's) not now; B5's
+  log of which row's box held the light is built.
+- Also built: A1 to A5 of avw3-verified, and from the tester's words "<name> opened" after an Open.
+
+Built (one line each, and the tests in `crates/host/src` below it):
+
+- [x] **A4 (c), the host's facts behind a declined show** (`webview_lua.rs`, `backend/windows.rs`):
+      the centre probe before the hide; the last input event, the host's own last injected input
+      and the last key from the keyboard, times only; `foreground lock timeout` among `[env]`:
+      `a_declines_line_says_which_input_came_last`;
+      `the_centre_is_probed_before_a_declined_page_is_hidden_again`;
+      `the_foreground_lock_timeout_line_is_in_milliseconds`; `the_inputs_are_measured_back_from_now`;
+      `every_send_input_and_every_key_from_the_keyboard_is_stamped`.
+- [x] **A2 and B3 in the runtime** (0.16.3, which VPS Avenger 0.17.0 depends on): a declined page hidden again names the page key, the
+      result first, no place kept for a late grant, `said:` in the log:
+      `a_declined_show_back_hidden_over_the_plugin_names_the_key`;
+      `a_show_declined_and_hidden_again_at_the_key_names_the_key_and_holds_no_place`;
+      `an_open_whose_page_does_not_come_back_says_the_answer_first_and_then_the_key`.
+- [x] **A2 at VPS Avenger's key** (page.luau, its own sentence, the key named):
+      `a_show_declined_at_the_key_names_the_key_and_a_hidden_page_promises_nothing`.
+- [x] **B1, the own window's (-2, -2)** (geometry.luau, header.luau); the Windows scenarios' child
+      at (250, 62) with Avenger drawn at (248, 60), where they always drew it:
+      `on_windows_avengers_corner_is_its_childs_two_pixels_left_and_up`;
+      `a_ring_drawn_two_pixels_left_of_and_above_its_window_reads_true_on_avengers_own_window`;
+      `on_windows_a_display_scaled_nowhere_gives_the_zoom_from_the_headers_size` (both comparisons).
+- [x] **A1, the travel's first scrollbar click must move**, or nothing more is clicked:
+      `a_first_scrollbar_click_toward_another_page_that_moves_nothing_clicks_no_tile`;
+      `a_first_presets_scrollbar_click_toward_another_page_that_moves_nothing_clicks_no_row`.
+- [x] **A3, the grid's top kept across a change of the list chosen**:
+      `the_grids_top_is_kept_when_the_list_chosen_changes`.
+- [x] **A4 (a), every change wait's numbers in its line** (settled, still changing at the bound, or
+      none): `a_scrollbar_verdict_says_whether_it_settled`.
+- [x] **A4 (b), the scrollbars' points marked in the browser's pictures, and where a wrong name
+      says the grid stood**: `a_calibrating_run_writes_the_browsers_pictures_once_per_view_and_zoom`;
+      `a_held_single_click_reaches_the_grids_last_page_where_a_paired_one_does_not`.
+- [x] **A4 (d) and B2, the strip's dots after a category's click and the name once after a
+      Select**: `a_select_on_an_avenger_that_loads_posts_the_name_read_after_it_and_says_nothing`
+      (nothing said of it where the page does not come back either);
+      `a_preset_selected_is_a_preview_with_no_name_watched_and_nothing_forgotten` (no name watch,
+      one read, nothing said).
+- [x] **A5, where a preset action looks, said once**:
+      `a_preset_action_that_scrolls_says_where_it_looks_once`.
+- [x] **B5's log line, the row whose star box held the light**:
+      `fav_read_off_a_lone_lit_box_says_which_rows_box_held_the_light`.
+- [x] **"<name> opened"**, with the focus on its heading and the error region as the heading's
+      description (ui/panel.js; a refusal at a limit the same), read where the focus lands as the
+      page comes back: `an_expansion_is_opened_by_its_place_confirmed_by_the_header`;
+      `a_focus_told_with_a_sentence_is_described_by_the_error_region_until_it_leaves`.
+
+Open:
+
+- [ ] **B4. Read the scrollbars' thumbs** (avw3-verified S-P2, G-F4), after the calibrated run: the
+      column must allow for the own window's offset, the thresholds from a Windows picture. It
+      saves the 2 s stood-still wait per reset and per categories' click, and makes A1 exact.
+- [ ] **C1.** The offset's exact value at the browser, the strip and the knobs: Windows'
+      `browser-grid-8-per-row-80pct.png`, `browser-open-80pct.png`, `strip-80pct.png` and
+      `macros-80pct.png` against the developer's, pixel for pixel; the grid's picture, marked at the
+      scrollbar's points now, shows whether the bottom point lies on the track.
+- [ ] **C2.** Constant in pixels, or growing with the zoom: the same pictures and the header's line at
+      a second zoom, 100 % say.
+- [ ] **C3.** What a Select draws on Windows: pictures before and after the category's click and the
+      row's; whether Arp's click highlights and loads row 1 (A4 d's line counts the strip's dots);
+      what the transient lit star box was (B5's line names its row).
+- [ ] **C4.** The thumb-press question (avw3-verified G7): only if the down-click still stands still
+      after A3 and B1.
+- [ ] **C5.** What kept the presets' bands changing for 2 s (S-F2): A4 (a)'s numbers answer it.
+- [ ] **C6.** The thumbs' extents and colours, for B4.
+- [ ] **Heard?** "<name> opened" as the page comes back after an Open, after the heading's name and
+      once; a refusal at a limit the same, with its target. The heading's description is the error
+      region until the focus leaves it: whether it is read again when the page key brings a page
+      that did not come back.
+- [ ] **For the developer (Mac)**: B2's read says nothing; it is not the spoken "unchanged, <name>" he
+      called unnecessary. Ask him alongside.
+- [ ] **For the tester (Windows)** — höchstens vier Fragen:
+      1. Nächster Test, bitte so: in den Einstellungen der Automation Platform „Kalibrierung“
+         einschalten und den Bildschirmvorhang von JAWS ausschalten, sonst sind die Bilder schwarz.
+         Dann Factory öffnen, in Arp ein Preset „Auswählen“, Factory schließen und „Vocal Trance“
+         öffnen. Danach bitte das Log und den Ordner „calibration“ schicken; er liegt neben der
+         Programmdatei unter modules\vps-avenger.
+      2. Welche Expansions hast du in Avenger installiert? Alle 129 der Liste, die du auf der Seite
+         gewählt hast, oder fehlen welche, oder kommen andere dazu?
+      3. Zu „AR A State of Trance“: Als du dort auf „Auswählen“ gedrückt hast, hat sich der Klang
+         schon geändert, ohne dass du „Laden“ gedrückt hast? Und hast du nach den 16 Sekunden Stille
+         Alt+Tab gedrückt, weil nichts kam?
+      4. Zu „Vocal Trance“: Hast du während des Öffnens eine Taste gedrückt, zum Beispiel Strg, um
+         JAWS zu unterbrechen? Was hast du danach gehört, als die Seite nicht zurückkam?
+
+## The second Windows session and the developer's Mac test (2026-10-31)
+
+Two sessions of 2026-10-31, both on build c70dacf (VPS Avenger 0.15.1, overlay runtime 0.16.0):
+the second Windows session (REAPER, the VST3 at 80 %, the display at 100 %, calibration off) and
+the avenger_control developer's Mac test (Logic, Avenger at 80 %), with his calibration pictures
+sent after it. Both analysed and adversarially verified (avw2-verified, mt-verified, in the
+session's notes). Built on wip/avenger-1031 as VPS Avenger 0.16.0 and overlay runtime 0.16.2;
+tested headless, not yet run on either platform.
+
+The maintainer's decisions of 2026-10-31:
+
+- **D1.** MENU's Load preset and Save preset as, in the ring and on the page, go like the original
+  (its `_pick_menu_item`): MENU clicked once, its `_MENU_OPEN_DELAY_SEC` (0.18 s) waited with
+  `host.timer.after` from MENU's click made (its callback: a click D4 holds would otherwise take the
+  item with it), the item clicked ONCE at its fixed point — no drawn-menu test, no second item
+  click, no clean-up click on MENU, no retry. The maintainer's documented exception to the rule
+  against timers: the drawn test missed a popup already open at the press, ten presses given up
+  after 8 s. Initialize stays on the drawn test.
+- **D2.** Save preset leaves the ring, as the project leaves it out; Save preset as stays.
+- **D3.** The OSC tabs' and the macros' names and the macro tabs' count come from the preset
+  database first wherever it places the preset; the screen is read for them once per page key, as a
+  check. This reverses 0.14's order for the ring's Oscillator stepper.
+- **D4.** Windows: a `host.input.click` with `clicks = 1` within the double-click time and rectangle
+  of this host's last press of the same button is made, from the input-gesture thread, once that
+  time has passed (docs/api/input.md, its Windows block).
+- **D5.** `host.screen.scaling` (docs/api/screen.md): the monitor's effective DPI / 96 and the
+  system's on Windows, 1 on a Mac. VPS Avenger takes its own window's display factor as 1 only
+  where both are 1. The width's factor stays logged only until a 75 % step is measured.
+- Also decided: B4 as its variant that claims nothing (the Drums controls kept, nothing claimed,
+  read again); B5 yes (the twelve fixed role names, no slot-label reads); B6 "Preset name not read
+  after Next; before it: …"; B7 the open expansion posted as not read after a step into another;
+  B8 keep reading names after ◀ and ▶; B9 no host OCR change. Not built: the open-popup record
+  (R1/R1b) and Escape for a popup left open (M2), both superseded by D1; the separate zoom-field
+  read (avw2 A3's 1b and 1c), superseded by D5.
+
+Built (one line each, and the tests in `crates/host/src` below it):
+
+- [x] **D4, the held single click** (host, `backend/held_click.rs`, its pure `wait_before_single`):
+      `held_click::tests`;
+      `a_held_single_click_reaches_the_grids_last_page_where_a_paired_one_does_not`.
+- [x] **D5, `host.screen.scaling`** (host), and `knownDisplay` (header.luau): 80 % seen, 1.6000:
+      `scaling_reads_a_point_or_a_window_and_answers_a_table_or_why_not`;
+      `on_windows_a_display_scaled_nowhere_gives_the_zoom_from_the_headers_size`.
+- [x] **A9, the page's OVER share with one decimal** (host):
+      `the_share_a_page_is_over_has_one_decimal`.
+- [x] **The drawn test's false "gone"** (runtime 0.16.1, mt-verified R2 as corrected):
+      `a_highlighted_row_in_a_four_row_popup_is_not_its_close`;
+      `a_sparse_popup_closing_over_a_redrawn_plugin_is_still_gone`;
+      `a_popup_of_one_band_closing_over_the_plugin_as_it_was_is_gone`.
+- [x] **`O:afterDialog` takes a window listed since the call** (runtime 0.16.1, R3):
+      `after_dialog_takes_a_listed_window_of_the_process_when_none_is_in_front`.
+- [x] **D1, Load preset and Save preset as like the original** (main.luau `pickFileItem`), its guard
+      logging what it decided where the popup could be a window of its own, the 0.18 s from MENU's
+      click made, and an item left unclicked because Avenger left the front said in the ring:
+      `menus_load_and_save_as_are_clicked_like_the_original_and_initialize_in_the_popup_seen`;
+      `menus_load_waits_from_menus_click_made_and_an_item_left_unclicked_is_said`;
+      `menus_file_items_are_clicked_once_at_the_projects_points_and_initialize_is_followed`.
+- [x] **A cancelled Load or Save as said "<label>: <name>, unchanged"** (F8):
+      `load_preset_cancelled_says_the_name_unchanged`.
+- [x] **D2, Save preset out of the ring**:
+      `menus_items_in_the_ring_are_load_save_as_and_initialize`.
+- [x] **D3, the database's names first, checked once per page key** (read/open.luau):
+      `the_databases_names_come_first_and_the_page_key_checks_them`.
+- [x] **The loading bar is no name, nor a reading only guessed** (F7; runtime 0.16.2 hands an OCR
+      button's `value` the reading):
+      `a_step_does_not_take_avengers_loading_bar_even_read_twice_alike`;
+      `a_bar_near_full_is_still_loading`;
+      `the_preset_read_out_says_no_guessed_name_and_drops_a_lone_bullet`.
+- [x] **The macros' dot, look-alike letters, default names and "UACRO 1"** (F12, avw2 A2 and A6):
+      `a_macro_fields_dot_is_no_part_of_its_name`;
+      `avengers_default_macro_names_are_taken_through_look_alike_letters`;
+      `the_macro_tab_count_comes_from_the_database_when_the_caption_reads_uacro`.
+- [x] **Reads nobody needed gone** (F13: the central captions, Browse Presets' first name, a macro
+      button's toggle):
+      `the_page_keys_first_text_read_holds_no_central_captions`;
+      `a_macro_button_toggle_reads_no_text`.
+- [x] **What a trip told the page, one log line** (avw2 A7: `'<label>': answered — …`).
+- [x] **The presets' place not known after a category's click** (avw2 A1, the developer's
+      correction): the reset from the end of the whole category, stored only once a series went
+      through. Where the list already stood at its top, its first up-click stands still for one
+      change wait's bound, 2 s (the tool spends 9 × 0.35 s):
+      `the_tools_tables_place_an_expansion_a_category_and_a_preset_and_their_scrollbars_clicks`;
+      `a_category_click_leaves_the_preset_list_not_known_and_it_goes_up_from_the_categorys_end`;
+      `a_give_up_mid_reset_leaves_the_presets_place_not_known`;
+      `the_stars_are_not_read_where_the_presets_place_is_not_known`;
+      `a_preset_far_down_its_category_is_reached_by_the_tools_scrollbar_clicks` (6 clicks planned).
+- [x] **The gap between two clicks at one point, in the log** (avw2 A4: `… ms after the click before
+      it at this point`), in the second test above.
+- [x] **FAV off a settled picture after an Open** (avw2 A5); where Avenger draws the open expansion
+      whole in its first picture, the wait runs to its bound:
+      `fav_after_an_open_is_read_off_the_settled_picture`.
+- [x] **The view's icon by its pixels, the caption read only where neither** (F10):
+      `the_view_icon_tells_an_open_expansion_from_the_grid_without_a_text_read`.
+- [x] **The SELECTED row moves with a step** (F3), the open expansion not read after a step into
+      another (B7), an unread step's name before said as that (B6), the heading's log lines:
+      `a_step_moves_the_selected_row_of_the_open_expansion`.
+- [x] **The selection by the band's floor, under the level meter** (F4B):
+      `the_level_meter_under_a_tab_moves_no_selection`.
+- [x] **A covered strip decides nothing** (F4A: OSC 1's dot, `O:menuOpen`, MENU's items' words):
+      `a_strip_under_avengers_menu_is_not_read_and_not_kept`;
+      `the_rings_strip_under_a_menu_is_read_again_at_each_press`;
+      `a_missing_first_dot_with_the_others_seen_is_covered`.
+- [x] **The Drums controls kept while the selection is not read; a tab's click held only on a decided
+      read** (F4C as B4's variant):
+      `an_undecided_read_keeps_the_rings_drums_group_and_reads_again_at_the_next_press`;
+      `an_undecided_read_before_a_drum_click_keeps_the_pages_drums_section`;
+      `a_tab_click_whose_read_after_decides_nothing_is_looked_on_from`.
+- [x] **Mute and Solo leave the selected tab alone** (avw2 A8):
+      `a_mute_whose_read_after_decides_no_tab_leaves_the_selected_tab_alone`.
+- [x] **The OSC names read from 32 to 38.3** (F11):
+      `the_osc_name_regions_leave_out_the_tabs_rule_and_the_meter`.
+- [x] **The drumkit's and a slot's Back and Next: one click, said as sent** (F5):
+      `back_and_next_send_one_click_and_say_it_sent`;
+      `a_slots_back_next_and_edit_sample_are_read_after`.
+- [x] **The twelve fixed role names, no slot-label read** (F6, B5); Browse and a slot menu's items
+      decided by the change wait on the rows:
+      `drum_reads_ask_no_slot_names_and_the_page_shows_the_fixed_roles`;
+      `browse_decides_by_the_change_wait_on_the_slots_row`.
+
+What the developer's calibration pictures of 2026-10-31 settled: D1's points land on MENU's rows
+at 80 % (Load on "Load preset…", Save as on "Save as…"); the band's floor and TAB_LEAD (on the
+second Mac test's `OSC Tabs` pictures and `strip-80pct.png`, MENU's popup over OSC 1's dot there);
+the view icon's box and thresholds (`browser*-80pct.png` with the second Mac test's 25
+`Expansions` pictures); the first picture after an Open still showing the grid's tiles
+(`browser-open-80pct.png`); the macro fields' dot; the drums' rows (15.5 apart from 49, within
+0.6 of a unit).
+
+Open:
+
+- [ ] **B3. ◀ and ▶ on Init Preset after a page Select** (avw2 X-F2): wait for the tester's answer
+      (question 1 below). If Avenger stepped from the Select's row: refuse only while this window
+      has had no page Select or Load row click since the overlay came (a per-window fact, forgotten
+      at Close and wherever `browserAt` is), otherwise click and watch. Test:
+      `previous_and_next_step_from_init_preset_once_a_select_has_clicked_a_row`; the existing
+      fresh-instance test stays.
+- [ ] **Initialize still on the drawn test** (D1 left it there): a popup already open at its press
+      is missed as Load's was. If a log shows it, the open-popup record (mt-verified R1/R1b) is the
+      fix, with its tests `a_popup_open_at_the_press_is_chosen_in_without_clicking_its_opener` and
+      `an_opener_is_not_clicked_when_a_test_sees_its_menu_open_at_the_press`.
+- [ ] **The 75 % step on Windows** (A2): with D5 the Zoom stepper works on a display at 100 %; one
+      step to 75 % and back shows whether the width follows the zoom (1307 ± 1 px at 75 %). Then the
+      width's factor (w / 871.25) may be taken on the own window, the header as a check
+      (avw2-verified B2(b)): the 110 % display test flips then.
+- [ ] **The pump blocked 1002 ms by `window.focusChain()`** (host) while Logic did not answer
+      accessibility (the developer's Mac test, around the Load Preset panel).
+- [ ] **D1's wait dropped with a disabled module** (the review of 2026-10-31): unticked during the
+      0.2-0.7 s between MENU's click and its item, the host drops the module's timer and callbacks,
+      so the busy flag stays and later Load / Save as presses are refused with a log line only, until
+      a reload. Since 0.18 the flag (`itemOut`, main.luau) is shared with DRUM SQ's pattern menu,
+      sequence menu and SPEED, whose 80 ms wait has the same gap and whose presses it then refuses
+      too (the review of 2026-11-14). 0.15.1's timer had the same gap. A flag kept per epoch or cleared at activation would
+      close it; a headless test that drops the timer and presses again.
+- [ ] **Unmeasured**: a KalliGui popup as a window of its own (D1's guard logs what it decided);
+      the loading bar on Windows; a popup that takes the front; the meter at 50 %, 100 % and 200 %;
+      Avenger's first picture after an Open on Windows; whether a state of Avenger draws OSC 1 with
+      no dot (it would read as covered).
+- [ ] **For the tester (Windows)**, the next session with calibration on and the screen curtain off:
+      1. How did you get from "AR A State of Trance" selected on the page to "VO Hey Mr Robo" —
+         Avenger's ◀ (JAWS cursor), the arrow keys in Avenger, or otherwise? How often?
+      2. Does your Avenger show all 129 expansions of the list chosen? Is "Vocal Dreams 1" second to
+         last on the last page of 8 per Row?
+      3. What did you hear at "Zoom", "Macro tab" and "Macro 1"? Did you leave Zoom, Undo, a macro
+         held and the renames out for that, or for time?
+      4. Was FAV on in Avenger when Factory opened? The page said on right after the open, off soon
+         after.
+      5. Load a preset, open Factory, then Vocal Dreams 1, and step the zoom once to 75 % and back.
+         Is Windows' double-click speed (mouse settings) at its default?
+- [ ] **For the developer (Mac)**:
+      1. Escape on Avenger's open MENU popup in Logic: does it close it without a file dialog? A
+         second click on MENU: does the popup close and open again, or nothing? (The menu pictures
+         say it stays open.)
+      2. Is there a state in which OSC 1 shows no dot at all, an oscillator switched off? Is the
+         bright bar under a tab's name, growing with the sound, the level meter?
+      3. **C4. Do "Copy to" and "Swap with" change the abbreviations on screen (CRSH … BD), or do the
+         abbreviations stay and only the samples move?** If they move: **B10**, a slot-label read once
+         per Drums visit to notice it (the original moves its names in memory on Copy, Swap and
+         Remove: panel/pages.py).
+      4. What does VoiceOver say on the page's heading right after Next: the new name with its
+         expansion, "Preset name, not read", or the old name? (The heading's log lines now say what
+         the page was posted and showed.)
+      5. A calibrating run with MENU closed and a note held, at 50, 80, 100 and 200 % zoom, once
+         with Drums and once with an OSC tab selected: the meter against the selection's band.
+
+## The first Windows session with VPS Avenger (2026-10-30)
+
+The maintainer's first session with VPS Avenger on Windows: REAPER, the VST3 in a track's FX chain,
+Avenger at 80 %, the display at 100 %, JAWS. The screen reader's screen curtain has to be off for
+captures: with it on, every picture and every read is of a blank screen. The window probe's lines
+gave the chain: REAPER's FX window (`#32770` at 24,25), an inner `#32770`, `reaperPluginHostWrapProc`
+in that, and in it Avenger's editor, `KalliGuiWin18360-000000000D72C850` at 242,129, 1394 x 894 at
+80 %. Not a JUCE window: the module's `^JUCE_%x+$` never matched, and the overlay never came up.
+
+Built 2026-10-31 on wip/avenger-kalli from the maintainer's decisions of 2026-10-30; tested
+headless, not yet run on Windows:
+
+- [x] **The class** (VPS Avenger 0.15.1): `control = { windows = "^KalliGuiWin" }` (main.luau), the
+      prefix only — the number and the hex after it look like a build and an address. The test
+      fixtures use the class the probe read.
+- [x] **A1. No read is a "no" on Avenger's own window** (header.luau; the module only, the runtime
+      untouched). The runtime keeps a verdict per control there for as long as the child lives, so a
+      first read of "Loading", a slow first paint or one read that mangled both captions kept the
+      overlay off that Avenger until the FX window was closed and opened again, which nothing told
+      the user. Now, on Avenger's own window: neither MENU nor UNDO read, blank or other text, is
+      "not yet", never `false`; `identify` raises for every "not yet", one message (`VPS Avenger's
+      header has given no verdict yet`), which the runtime takes as "could not tell yet, and not
+      counted" and logs once per control; every read that stays undecided asks for the next at once
+      through `again`; and the module bounds itself, at most 8 undecided reads per visit
+      (`VISIT_READS_MAX`, the runtime's own 8). A visit is the window in front changing — counted by
+      an onFocus callback registered at the first `identify` about Avenger's own window (a Mac never
+      registers it) and by `identify` itself — so Alt+Tab away and back reads again. `READS_MAX`
+      bounds only the re-reads of a state held as Avenger's. The cost: at most eight header reads
+      per visit to a KalliGui editor that is not Avenger; nothing for any other plug-in. The Mac
+      panel's rule is as it was. The log: `… — no verdict yet (read n of 8 in this visit)`, `8 reads
+      of the header in this visit gave no verdict …` once at the stop, `another visit — the header
+      is read again, up to 8 times` once at the re-arming. Tests (overlay_avenger_tests.rs): a first
+      "Loading" read again at once; twelve evaluations while a read is out never a "no"; a blank and
+      a half read read again through `again`; a mixed-case "Menu"/"Undo" editor read eight times a
+      visit, a moment with nothing in front no visit, and eight more after another window; a read
+      out while the user went away and back counted in the visit it landed in (the review of
+      2026-10-31: counted in the one it started in, the visit's eighth read stopped the new visit
+      before it had read once); seven undecided reads leaving a state held as Avenger's all its
+      `READS_MAX` re-reads; a Mac panel's "no" for the stay, with no callback.
+- [x] **A2. The width's factor, logged only**: on Avenger's own window the factor line adds `; by
+      the window's width <k> (<w> / 871.25), logged only` (geometry.luau `WIDTH_AT_50_MEASURED`).
+      The factor, the zoom and every refusal are as before. Not on a Mac's panel, whose width is
+      the DAW's window's.
+- [x] **A3. Clean-up**: comments and test names that took Avenger on Windows for JUCE say "a Mac
+      finding / JUCE-like, unmeasured on KalliGui" where they describe a mechanism (the behaviours
+      kept); amount.luau's warp attribution is ON:EAR's Width slider's, not Avenger's; the header's
+      log names REAPER's FX window rather than `window <id>`; `T.juce` is `T.kalliGui`.
+
+Open:
+
+- [ ] **The next Windows session's checks** (the screen curtain off; the log and the calibration
+      folder after it). The second Windows session of 2026-10-31 answered 1 (the identity: "not
+      yet" once, then the header matched); 3 to 6 left no trace (the section of that day above):
+      1. The first open: the FX window opened, the keyboard in Avenger — `attachEmbedded: matched
+         control [KalliGuiWin…] id=… identify=true` and `[avenger] 'FX: …' (1394x894): VPS
+         Avenger, the zoom field reads 80 % — zoom 80 % (read), factor 1.6000, display factor 1.00;
+         by the window's width 1.6000 (1394 / 871.25), logged only.` with the MENU and UNDO offsets
+         with and without (-2, +2); how many `no verdict yet` lines came before it.
+      2. A preset step (Next preset): the click lands, the new name said.
+      3. Zoom 80 % to 75 % and back to 80 %: the zoom list's entry chosen, the window resized, and
+         at 75 % the logged width factor — the child expected 1307 wide, give or take one.
+      4. UNDO, and its right-click list: whether the list is a window (`newWindow: a window
+         appeared …`) or painted inside (`drawn: a popup …`), and the screen reader in it.
+      5. A rename's Return: W1 below — whether REAPER hands Return to Avenger's text field.
+      6. A macro knob held from the page or the ring, Page Down twice, Return: HG1 below — whether
+         Avenger's knob follows the held press's motion, and the value read after.
+- [ ] **Avenger's height on Windows**: the child was 894 tall at 80 %, 558.75 at 50 %, against the
+      561 of `G.HEIGHT_AT_50` (from a Mac log, worked out, not measured). Left at 561, since it
+      moves the header's band wherever the height decides it; change it once a second zoom's height
+      agrees.
+
+## The second Mac tester's log (2026-10-30)
+
+A second Mac tester's log (build c9f403f, macOS 26.6.2, Apple silicon, VoiceOver on): REAPER with
+Kontakt 8 and sforzando, then about four and a half hours of Ableton Live. Three problems, each with
+a mechanism of its own (the diagnosis and its adversarial verification, in the session's notes):
+
+- **Return on a control that opens a plug-in menu did nothing.** Kontakt's Load instrument, Cmd+L
+  and Option+V, sforzando's Instrument: 10 times of 10, an application that named no window
+  (VoiceOver) became the active one within the second after our HID click; the overlay let go of
+  its keys and Kontakt gave up with a log line only. For 3 s to more than 56 s nothing the tester
+  could hear happened ("every key hangs"). The log does not say why it came forward. The Avenger
+  header's OCR read VoiceOver's caption text in the band where both click points lie, which favours
+  the click landing on a window of VoiceOver's (H1) over VoiceOver reacting to the popup (H2).
+- **The event tap ran on the main run loop.** Every stall of the main thread held every key of the
+  Mac, VoiceOver's included, and from about a second on macOS switched the tap off: 128 late-key
+  lines (up to 1447 ms) and 68 switch-offs in ordinary use, the condition the item "The event tap
+  on its own thread" below set.
+- **Keys "swallowed" in Live came late.** daw-hosts' Live entry took every titled Live window for
+  a plug-in window (the Set's, Settings, "Set Time to Insert", the system's Save panel), so every
+  embedded overlay walked Live's tree on the main thread at every activation, focus move and poll:
+  4,886 walks of 50 ms or more, about 380 s, the same `locate` once per VM. Space and the arrows
+  reached Live up to 1.4 s late, several at once. In the Save panel each walk ran 3-5.5 s past its
+  300 ms deadline, one turn of the loop took 36 s, the guard stopped a module, and its stop window
+  then held the keyboard for 12 s.
+
+Built on wip/mac-keys from the maintainer's decisions of the same day; tested headless, not yet run
+on a Mac:
+
+- [x] **F1. The event tap on a thread of its own** (`key-tap`, user-interactive, its own run loop;
+      tap.rs, tap_queue.rs, tap_front.rs). The watchdog's 2 s timer and a re-creation run there; the
+      main thread only signals a recheck after a wake. Nothing on that thread writes the log: its
+      lines are handed to an observer on the main loop. Taken keys go over in a `Mutex<Vec>`,
+      stamped and drained under the one lock, and wait there already suppressed while the main
+      thread stalls; the drain says `a captured key waited N ms for the event loop`, at most once a
+      second. **The application in front, asked per key:** for a key the tap would take for an
+      overlay pinned to a window, the window server's front application (`GetFrontProcess`, looked
+      up at run time, one call); another one in front lets the key pass. No timer decides. Its cost
+      is logged, and two answers of 250 ms or more in a row switch the check off until a wake, an
+      unlock or the session back. The tap decides at the press, so a key pressed before an overlay
+      coming up has set its captures goes to the plug-in, as on Windows (with the tap on the main
+      loop such a key waited, and was taken). Carbon hotkeys are stamped by the tap at their own
+      key-down, so their counts are right; their order against keys typed during a stall is bounded
+      and said (`N shortcut press(es) reached their module after captured keys pressed after
+      them`), not forced, which would need a timeout. New reasons `keys.TAP_THREAD` and
+      `keys.TAP_ENDED`. Docs: keys.md's macOS block, macos-port.md; the `HOT_DEADLINE` comment
+      (ax.rs) gives the right reason now.
+- [x] **F2. Live's file panels are no plug-in windows** (daw-hosts 0.3.1): its macOS entry leaves
+      out an identifier ending in `-panel`, as Logic's does. The Set's window, Settings and "Set
+      Time to Insert" are still taken. Test: `overlay_mac_test2_tests.rs`
+      (`lives_file_panels_are_not_plugin_windows`).
+- [x] **F3. `locate` and `locateVia` kept per epoch** (element_lua.rs `served`; the item
+      "`host.element.locate` is not epoch-cached" below): served from the epoch's store for a key,
+      a hotkey, a window or focus change, where every VM evaluates the same event; asked afresh by
+      a poll or a module loading, because ARC ON:EAR sees its choosers and its settings panel open
+      and close only by polling `locate` every 500 ms in a window that stays, and a tick does not
+      turn the epoch over. A poll's locates are not counted for `[observe]`. Tests: element_lua.rs
+      (two VMs, one walk; a poll asks again). Docs: element.md, window.md.
+- [x] **F4. A walk asks its deadline before every read** (budget.rs `may_read`; ax.rs `attribute`,
+      `snapshot_batched`, `children`): a read past it is not begun, and the walk ends as at a node,
+      "not known". About 1.3 s at most (the deadline and one read) instead of 3-5.5 s. Tests:
+      budget.rs.
+- [x] **F5. sforzando asks no tree on a DAW's panel** (sforzando 0.2.3): there only the wordmark is
+      read; the `PlogueXMLGUI` find (980 ms in a Live window) is asked of a control of its own.
+      Test: `sforzando_asks_no_tree_on_the_daws_panel`.
+- [x] **F6. Kontakt says when it gives its menu up** (Kontakt 0.1.7): "Menu not opened: another
+      program came to the front", interrupting, when that program came in the quarter second
+      after the click; "Menu item not chosen: …" when it came while the opened menu was read.
+      Still nothing clicked and no Escape. No
+      `menuOpen(false)` there: the overlay's leaving the front clears the flag already. Test:
+      `kontakt_clicks_its_menu_row_only_while_its_program_stays_in_front`.
+- [x] **F7. Three lines that tell H1 from H2** (click_notes.rs, input.rs, watch.rs; no screen
+      reader named, window metadata only, never a capture). At every `host.input.click` through the
+      input, before it is posted: the window the hit test names at the point (number, application,
+      pid, layer), and whether it is the module's window or one of the application in front. For
+      an application that comes to the front naming no window: its activation policy, its windows
+      on screen (number, layer, place, size, alpha, name) and which of them hold the last click's
+      point. And `<app> (pid P) came to the front N ms after this application's click at x,y`.
+      Docs: input.md's click macOS block.
+
+Open:
+
+- [ ] **F8. A1's fix, once the next log has F7's lines** (the maintainer: first the diagnosis, then
+      the fix). The `is_voiceover` exception in `number_owns_point` (ax.rs) stays until then.
+      - **H1**, the click lands in a window of the application that comes forward (`click at …
+        lands in window N of '<app>' …, not a window of the application in front`, and that
+        application's line has the last click in that window): the click is covered. Pass `window`
+        from the runtime's menu-opening clicks and from Kontakt's `uiaClick` and `openFileMenu`, so
+        a covered click is refused and said; drop `is_voiceover`, now that a window at the point is
+        shown to take clicks (the VoiceOver cursor's outline must still not refuse every click);
+        and where the plug-in takes them, `via = "post"` (no hit test, nothing activated): whether
+        Qt (Kontakt) and Plogue's GUI take a posted click is a Mac measurement.
+      - **H2**, the click lands in the plug-in's own window and the windowless application has no
+        window at the point: the click worked. An activation whose application names no window and
+        has none on screen then ends no stay, only for a pending menu press and holding no keys
+        (`_menuHold`: a windowless application, the Finder after Command-Tab, holds nothing
+        otherwise). The system still sends keys to the active application, and F1's per-key check
+        lets them go to it, so Kontakt's read-the-menu path would work, and sforzando's list, used
+        from the keyboard, would not.
+- [ ] **The tap's question names an application, not a window** (tap.rs `front_moved`). Another
+      window of the same application in front while the main thread is busy, one switched to with a
+      key no overlay takes or the told window closed, is not seen: a captured key is taken for the
+      window last told, and after the stall its overlay acts on it, or has let go and the key is
+      lost. The window server says which application is active, not its key window; only the
+      application says that (Accessibility, asked of the process that may be the busy one, inside
+      the callback), and the window list's order is not it (a floating plug-in window stays above
+      the window that has the keys). Two checks are possible, per key a pinned capture takes: the
+      told window no longer on screen (a list of window numbers, `CGWindowListCreate`; catches a
+      closed window, never passes a key wrongly), or a window of the same application above the
+      told one at its own layer (catches a switch, but can pass a key with no stall at all).
+      Decide with the first `the event tap asked the window server … took … µs` line from a Mac,
+      and with a log that shows the case.
+- [ ] **F9. A macOS accessibility thread**: the item "macOS has no accessibility thread yet" below.
+      After F1 a stall no longer holds the Mac's keyboard; it still delays what an overlay says:
+      Kontakt's 4.6 s `findAny` with a callback, and `window.active()` waiting 1 s on an application
+      that does not answer, once per 5 s quarantine, on focus changes in every application.
+- [ ] **Narrow Live's entry to its plug-in windows** once a tester sends the probe's lines
+      (Shift+Cmd+F9) from a Live plug-in window, from Live's main window and from Settings: their
+      subroles, identifiers and titles. Until then the entry takes the Set's window and Settings, at
+      one identity question per overlay and stay there.
+- [ ] **App Nap while the tap exists.** Decided not to hold it now (activity.rs): every late key of
+      this log sits beside a stall of our own. With F1, `… reached the event tap late … the tap's
+      own thread was late` measures the nap alone: such a line with no stall nearby while nothing
+      is captured is the case for holding the activity for as long as the tap exists.
+- [ ] **The tester's questions** (plain, few): with VoiceOver's caption panel switched off
+      (VoiceOver Utility, Visuals), Return on Load instrument in Kontakt once — did the menu open,
+      and was it read? After Return, how did the keys come back (waiting, Escape, Command-Tab,
+      something else), and about how long did it take? In sforzando, was an instrument loaded when
+      he pressed Return on Instrument (every read of that field was empty)? In Live, was a plug-in
+      window open at any point? With the next build: Shift+Cmd+F9 in a Live plug-in window, in
+      Live's main window and in Settings, and the log.
+- [ ] **Only a Mac confirms:** `event tap installed on its own thread`; no late-key line and no
+      switch-off beside `[pump]` lines of a second or more; the front check's first answer in µs,
+      and no switch-off of it; `GetFrontProcess` on macOS 26 naming an application in front that
+      names no window; Tab pressed during a stall reaching the overlay after it, a window switch
+      during a stall letting keys reach the new application, and VoiceOver's own keys prompt; a stop
+      dropping the keys and stamped hotkeys pressed during a stall (`drop_queued_input`); one
+      `uia.locate(Kontakt File Menu)` per interactive epoch instead of five; no single walk's
+      `blocked the pump` over about 1.3 s; no `[host-panel] panel of 'Save'` in Live; F7's three
+      lines around each menu-opening click; and whether "Menu not opened" is heard while the
+      application in front names no window.
+- [ ] **Watch the next Mac logs for keys pressed while an overlay comes up** (F1): Tab or Return at
+      once after switching to a plug-in's window now reach the plug-in, as on Windows. If a tester
+      finds that wrong, the tap could hold a key of a window it was just told of until the
+      overlay's captures arrive; that needs a bound, a timer, and is the maintainer's call.
+- [ ] **The guard's stop window took the keyboard** for 12 s in Live's Save panel (stops.rs). With
+      F2 and F4 that stop should not come there; whether a stop window should take the keyboard
+      from the application in front at all is the maintainer's call.
+- The item "`[observe] epoch served` is still a line per tick on a Mac" below matters more now:
+  locates asked in the interactive lane are counted.
+
+## Quick repeats of a key: once, twice, three times (2026-10-20, from the maintainer; built 2026-10-23)
+
+Asked for by the developer of the avenger_control tool (2026-10-20): bind a key's quick repeats,
+such as Numpad1 pressed once, twice quickly, three times quickly. The maintainer decided the design
+and to build it as soon as the usage allows.
+
+- [x] **A count on every press, with no delay (the default).** The callbacks of
+      `host.hotkey.register` and `host.keys.capture` get a further argument, `press`, with
+      `press.count`: 1 for the first press, 2 for the second quick one, and so on. It fires at once
+      on every press, as NVDA's scripts get their repeat count (once speaks, twice spells). Existing
+      callbacks are unaffected, since Lua drops an extra argument.
+- [x] **Only the final count, when asked: `opts.taps = "final"`.** For "once does A, twice B, three
+      times C, and A must not happen first". The callback fires once the sequence is over, with its
+      count. That costs one interval of waiting after the last press, and only for the bindings that
+      ask for it.
+- [x] **When a count starts again:** after the interval, which is the system's double-click time by
+      default (GetDoubleClickTime on Windows, NSEvent.doubleClickInterval on a Mac), so the user's
+      own setting holds; `opts.within = <ms>` sets it per binding. Also when another key goes down,
+      or when the modifiers change. A held key's auto-repeat never counts; it is already swallowed.
+      The interval is the gesture's own definition, taken from the user's setting, not a guess about
+      a program's state.
+- [x] **One counter in the host, platform-neutral,** fed by both paths on both platforms:
+      RegisterHotKey and the hook on Windows, Carbon and the event tap on a Mac. Then the overlay
+      runtime passes the count on to its controls' hotkeys.
+- [x] **Docs:** both entries' Returns and Errors as the template has them, the callback's `press`
+      argument, and a note that on Windows NVDA and JAWS use the numpad in their desktop layout. On
+      a Mac VoiceOver does so only with NumPad Commander on. Tests in the scripted host for each
+      count, the reset rules and `taps = "final"`. (The note on the screen readers' numpad was
+      taken out again on 2026-10-23: the maintainer decided it is not needed.)
+- [x] **Built (2026-10-23).** `crates/host/src/taps.rs` holds the one count: a press is counted as it
+      reaches the event loop — a hotkey in `hotkey_arrive_in` (lib.rs), after Windows has paired a
+      late hook's report with `RegisterHotKey`'s delivery; a captured key in `captures::arrive` —
+      and before its module's mailbox, so a press that waits behind a busy handler keeps its count.
+      It is timed by the press: on Windows by the key event's or `WM_HOTKEY`'s stamp on the tick
+      clock, a captured key by when the hook queued it; on a Mac by when Carbon or the tap handed it
+      over. A count starts again after the interval (from the press before it), at a press of
+      another combination, and when the count of key-downs let through to the program moved between
+      two presses (`Pressed::seq`) — by more than the press's own key-down on a Mac, whose tap counts
+      a hotkey's key-down before Carbon matches it, and on Windows for a press the hook let through
+      on purpose (a screen reader's modifier held), whose key-down the hook counted before
+      `RegisterHotKey` delivered it. A `"final"` sequence is kept until its deadline, which the tick
+      (`taps::tick`, from `fire_due_timers`) measures against the moment the pump took the queued
+      presses (`Backend::input_taken_at`), so a press still queued past the deadline goes on with it;
+      a sequence once heard ends its count, so a later press begins another and never makes it 1 and
+      then 2. A press of another key ends it at once, and the key then goes to the capture its
+      module holds after that sequence ran (its callback may have made the capture again). One whose
+      registration went before it was heard is dropped with a `[keys]` line, never passed on as one
+      key. `within` is 100 to 5000 ms, a fraction cut; a bad `taps` or `within`, or an unknown option,
+      raises. The overlay runtime 0.12.0 hands a control's hotkey press to `onActivate(overlay,
+      press)` (and `O:activate(index, press)`), and a hand-over's key to `onKey(…, mods, press)`.
+      Docs: hotkey.md "Quick repeats", keys.md's `capture`, overlay.md (O:group, the two `onActivate`s,
+      O:activate, `onKey`), building-an-overlay.md "A hotkey pressed twice". Tests: taps.rs (the rule,
+      the options), key_scope_tests.rs (every count, each reset, the system's interval changed,
+      `within`, auto-repeat, `"final"` by the tick and ended by another key, a press still queued at
+      the deadline, a key that ends a sequence whose callback captured it again, a busy module, a
+      registration gone), windows.rs (a press the hook let through has its own key-down, the tick
+      clock's stamp), the runtime's in overlay_runtime_marks_tests.rs and
+      overlay_handover_tests.rs.
+- [x] **The test module for these checks: `examples/taps`** (package 1 of the triage of 2026-10-24;
+      built 2026-10-24). Every key says its press's count: a count that goes on waits behind the one
+      before it, a 1 and a held key's repeat cut off. Windows / Mac: Ctrl+Alt+J / Cmd+Shift+F1, a
+      hotkey; Ctrl+Alt+K / Cmd+Shift+F2, `taps = "final"`, "final" and the count; Ctrl+Alt+L /
+      Cmd+Shift+F3 sends F13 at every press, its own keys still down; Ctrl+Alt+P / Cmd+Option+F1 the
+      captures, in turn: all of them (Ctrl+Alt+Y / Cmd+Option+F3 and Numpad1 saying the count,
+      NumpadEnter and Return their name and the count, in every window); Return without NumpadEnter,
+      and a hotkey on NumpadEnter (Windows refuses it, and that is said); that hotkey alone; off;
+      Ctrl+Alt+W / Cmd+Option+F2 reads the screen for two seconds in its handler, so presses made
+      meanwhile wait. Command+Shift with F4 to F12 are the window probe's (F9, F10), the other
+      tools' and the host's own on a Mac, hence Option+Command there (not F5: Accessibility
+      Shortcuts). Ctrl+Alt / Cmd+Shift with the keypad's Add, Subtract and Multiply, and off the
+      keypad Ctrl+Alt+D, R and V / Cmd+Option+F6, F7 and F8, say their count and, once the
+      modifiers are up (asked every 15 ms, three seconds at most, one press waiting at a time), send
+      Numpad5 (Numpad1 on a Mac, the key its check names), send NumpadEnter, and post NumpadDivide
+      to the control that has the keyboard (the focus chain's first link, else the window in front;
+      the log names it). An `onTrigger { initial = true }` on every window says and logs each report
+      and activation (`Trigger: <title>`, `trigger N`) and, a second later, asks for a picture of the
+      window, through desktop duplication on Windows (its manifest's `[screen]`), and logs the ask
+      and the wait: asked in the callback, the picture would wait for the rest of the opening the
+      host started just before it, as for one it started itself. The log lists the hotkeys in the
+      platform's words at load, and each captured key as it is captured. Tests: key_scope_tests.rs,
+      `the_taps_module_on_windows` and `the_taps_module_on_a_mac`: the module's own source and
+      manifest, with only the namespaces it declares, over the host's captures, count, `"final"`
+      tick and recognize wait, the window prelude, and each platform's hotkey rules; every key
+      pressed, and the paths a Mac without Accessibility takes first (no hook, nothing sent, no
+      window to post to). Its keys that hold a modifier are checked against every key another
+      shipped module, tool or example writes for that platform (`shipped_key_specs`, backend/mod.rs,
+      which reads a `host.os.pick` entry per literal now) and against `check`. They run in CI on both
+      systems (`cargo test`). The shipped-keys scan (`no_shipped_key_is_refused`) leaves the keypad's
+      Enter on Windows to the captures in examples/taps alone, which asks for the hotkey on purpose;
+      anywhere else a hotkey on it fails the scan. Not in the module: an overlay, which the last
+      sentence of the Windows item below needs, with a control that says the count.
+- [ ] **Windows, to try with NVDA** (a test module whose hotkey and whose captured key say
+      `press.count`): one, two and three quick presses say 1, 1 2, 1 2 3, and slow ones 1 each; a
+      slower double-click speed in the Mouse settings lets the presses come further apart, read at
+      the next press; a letter typed between two presses, or Shift+ the key, says 1; a hotkey held
+      down says 1 once; a captured key held down says the count of its press at every repeat; the
+      hotkey pressed three times quickly with the module manager in front (there `RegisterHotKey`
+      delivers it, not the hook) says 1 2 3; so does the hotkey pressed three times quickly while
+      NVDA's key (Insert) is held, which the hook lets through for `RegisterHotKey`, unless NVDA
+      takes that chord itself; should the log show a hotkey line ending "not dispatched a second
+      time" (the hook ran late), the press it is about was said once, with the next count; with
+      `taps = "final"` nothing is said until the presses stop, then the count once, and a press of
+      another key says it at once; presses made while the module waits for a read keep their counts.
+      An overlay control's hotkey pressed twice hands `onActivate` a 2.
+      With `examples/taps` (above): the hotkey Ctrl+Alt+J; the captured keys Ctrl+Alt+Y and Numpad1,
+      once Ctrl+Alt+P turned the captures on; `"final"` on Ctrl+Alt+K; the read on Ctrl+Alt+W. The
+      overlay's sentence needs an overlay of its own, which the module does not have.
+- [ ] **A Mac, to try with VoiceOver**, the same with a Command+Shift+F-key hotkey: three quick
+      presses say 1 2 3, with and without a module capturing a key; with no module capturing a key
+      (Carbon alone, no tap) a letter typed between two presses does not end the count; with a
+      capture in (the tap) it must end it, saying 1 — if it says 2, the tap does not count a
+      hotkey's own key-down before Carbon hands the press over, the letter was taken for it, and
+      `own` in `queue.rs` is to be 0; the double-click speed in System Settings (Accessibility,
+      Pointer Control) is the interval; a captured key held down says its press's count at every
+      repeat.
+      With `examples/taps`: Cmd+Shift+F1; Cmd+Option+F1 turns the captures on (the tap in) and,
+      pressed three more times, off; Cmd+Option+F3 and Numpad1 are the captured keys. The tap,
+      once in, stays in until the application quits, the captures off or not: do the part
+      with Carbon alone first, before the first Cmd+Option+F1 and with no other module that
+      captures a key loaded (html-probe captures Cmd+Shift+F12 as it loads), or after a restart;
+      the parts with the tap in after it.
+- [x] **Numpad keys in the key spec** (decided by the maintainer on 2026-10-23, with no note on the
+      screen readers' use of the keypad; built 2026-10-23). `Numpad0`–`Numpad9`, `NumpadEnter`,
+      `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`: the W3C
+      `KeyboardEvent.code` names, which a page reads too, one spelling each, any case (`key_to_vk`,
+      `vk_name`, backend/mod.rs). Windows' own virtual keys (`VK_NUMPAD0`.., `VK_ADD`..), and for
+      the keypad's Enter, which has none of its own, the host's 0x0E (`VK_NUMPAD_ENTER`): the hook
+      reads the extended `VK_RETURN` as NumpadEnter while a capture of that combination is in scope
+      for the window in front, and as Return otherwise (`keypad_enter_as`), so a capture of Return
+      still takes both Enters; `send` sends it as `VK_RETURN` extended, `post` with lParam bit 24, a
+      key passed on on Return's scan code, extended. `post` sets bit 24 for every key whose scan
+      code `MapVirtualKeyW` gives as extended, which of the key names is the keypad's Divide as well
+      (0xE035: without the bit a program reading the scan code reads the main row's key). A hotkey on NumpadEnter is refused on Windows
+      (`no_keycode` in `check`, `hotkey::NO_VK`, `not_supported`): `RegisterHotKey` would take both
+      Enters. macOS: the `kVK_ANSI_Keypad*` codes in keys.rs's table, the keypad's Enter
+      `kVK_ANSI_KeypadEnter` no longer folded into Return there but read by the tap's `decide` by
+      the same rule; what the host posts of a keypad key carries `kCGEventFlagMaskNumericPad`
+      (`keys::keypad_flag`: `send`, `post`, a key passed on). `describe` says "Numpad 1"/"Num 1" on
+      Windows and "Keypad 1" on a Mac, the operators by what they do ("Numpad Plus"). Num Lock off
+      on Windows: the digits and the decimal key arrive as the navigation keys printed on them, and
+      the spec then matches those (documented in keys.md's Windows section). A capture of Numpad0,
+      and a hotkey on it, take its key although numpad zero is one of the hook's screen-reader keys:
+      for that key the hook asks its record without the key's own key-down
+      (`SCREEN_READER_MOD_OTHER`), and the system, whether Insert or Caps Lock is held; numpad zero
+      sent with `host.input.send` is not entered in the record. Docs: keys.md
+      (Key names, the Windows and macOS sections of the spec, `describe`, `check`, `capture`),
+      hotkey.md, input.md; the numpad sentences of f8f2bcc taken out of keys.md and hotkey.md.
+      Tests: backend/mod.rs (the names, `normalize`, `describe`, `check`, the refusal,
+      `keypad_enter_as`), macos/keys.rs (the key codes and the flag, the parser's names mapped),
+      windows.rs (`os_key`, the keypad's Enter passed on, sent and posted; the hook's
+      `is_keypad_enter` and `captured_key`, the held records under either of its names, `scan_code`
+      and `post_lparams` against the system's own scan codes, numpad zero's record),
+      key_scope_tests.rs (Numpad1's quick repeats).
+- [x] **This application's own sent keys end no count** (decided by the maintainer on 2026-10-23;
+      built 2026-10-23). `host.input.send`'s events carry a mark of their own (`SEND_MARK`, "SEND",
+      in `dwExtraInfo` on Windows and in `kCGEventSourceUserData` on a Mac), beside the pass-on's.
+      The hook and the tap still take, match and count such a key as a typed one — a capture catches
+      it, a hotkey fires for it, and it counts as let through, so it still overtakes a key a busy
+      module let go of — but they leave its key-down out of a second count, `TAPS_THROUGH`, which
+      each press carries as `Pressed::taps_seq` / `HotkeyPress::taps_seq` beside `seq`, and which
+      the count of quick repeats is decided by (taps.rs). A count of its own, read with one load, so
+      that a `WM_HOTKEY` read on the pump never sees a key half counted. A sent key that a capture
+      or a hotkey takes is a press of its own as before, of another key, and ends the count as any
+      press of another key does. `host.input.text` is left as it was: its characters still end a
+      count (not asked; to be decided if it matters), as hotkey.md and input.md say. Tests: key_scope_tests.rs (a callback that
+      sends at every press counts on, a hotkey's and a `"final"` sequence's as well, a key typed
+      still ends it, a key sent still overtakes a key passed on), windows.rs and backend/mod.rs (the
+      mark on every event `send` makes and on no other, read by the hook and the tap before anything
+      is counted, `TAPS_THROUGH` moved only for an unmarked key-down).
+- [ ] **Windows, to try: the keypad** (with NVDA, a test module): Numpad1 captured, pressed once,
+      twice and three times quickly, says 1, 1 2, 1 2 3; with Num Lock off the key is End to Windows
+      and Numpad1's capture says nothing; a capture of NumpadEnter beside the overlay's Return takes
+      the keypad's Enter alone, and Return still takes the main one; `host.input.send` of Numpad5
+      types 5 in a text field with Num Lock off as well, and of NumpadEnter is the keypad's Enter to
+      a program that tells the two apart (REAPER's key list); `host.input.post` of NumpadDivide is
+      the keypad's divide to a program that reads the scan code; a hotkey's callback that sends a
+      key at every press says 1 2 3 for three quick presses.
+      With `examples/taps`: Ctrl+Alt+P for the captures (Numpad1, and NumpadEnter beside Return —
+      the module's own Return, not an overlay's); Ctrl+Alt with the keypad's Add, Subtract and
+      Multiply, or Ctrl+Alt+D, R and V on a keyboard without a keypad, send Numpad5, send
+      NumpadEnter (with the captures off, which would take it) and post NumpadDivide once Ctrl+Alt
+      are up — to the control that has the keyboard, Notepad's text field say, which the log names;
+      Ctrl+Alt+L sends at every press. Numpad1, the keypad's Enter and the keypad's hotkeys need a
+      keypad.
+- [ ] **A Mac, to try: the keypad** (with VoiceOver): a capture of Numpad1 and a Command+Shift
+      hotkey on a keypad key count 1 2 3; NumpadEnter captured takes the keypad's Enter and Return
+      the main one, and with no NumpadEnter captured Return takes both; `host.input.send("Numpad1")`
+      types 1 and a program that reads the keypad's flag (Logic's key commands) sees the keypad's
+      key; a key a callback sends at every press of a hotkey, with the tap in, does not end its
+      count; a hotkey on NumpadEnter does not fire while a capture of Return is in scope (the tap
+      takes the key first).
+      With `examples/taps`: Cmd+Option+F1 in turn — Numpad1 and NumpadEnter beside Return; Return
+      without NumpadEnter, and the hotkey on NumpadEnter, which must say Return; that hotkey alone,
+      which says hotkey; off. The keypad hotkeys are Cmd+Shift with Add, Subtract and Multiply, and
+      Cmd+Option+F6, F7 and F8 do the same on a keyboard without a keypad (a MacBook's own); the
+      first sends Numpad1, with the captures off (their capture of Numpad1 would take it).
+      Cmd+Shift+F3 sends at every press; with the tap in, that is after the first Cmd+Option+F1.
+      Numpad1, the keypad's Enter and the keypad hotkeys need a keypad.
+
+## The tray icon left behind on Windows after the quit key (2026-10-21, from users)
+
+- [x] **On Windows the tray icon stays after the quit key** (Ctrl+Shift+Alt+Win+Q), until the
+      pointer passes over it or it is clicked. Users report it. The likely cause is in
+      `crates/host/src/gui.rs`: the `TaskBarIcon` is `std::mem::forget`-ed after it is set up ("keep
+      the icon + its handlers alive", about line 1868), so its destructor, which removes the icon
+      (`RemoveIcon`, `Shell_NotifyIcon` `NIM_DELETE`), never runs. Every way out leaves the icon to
+      Explorer, which drops a dead one only when the pointer passes over it. After the tray menu's
+      own Quit the pointer is already there, which is why only the key shows it.
+
+      **Cause, read in the sources** (2026-10-23): not the `mem::forget` itself. wxdragon
+      0.9.16's `Drop` for `TaskBarIcon` destroys nothing, so the wxTaskBarIcon, whose destructor
+      calls `RemoveIcon`, was never deleted either way. wx's cleanup after the window loop deletes
+      the icon's hidden window with the other top-level windows (`wxTaskBarIconWindow`,
+      src/msw/taskbar.cpp; `wxAppBase::DeleteAllTLWs`), which makes the icon dead and leaves
+      nothing to remove it with.
+- [x] **The fix:** keep a handle to the icon and remove it on every way out (the key, the tray's
+      Quit, the window's Quit, a second start's quit request, a logoff), before the main loop ends.
+      Hold the handlers alive as now. Check it with the quit key while the pointer is elsewhere. On
+      a Mac the status item goes with the process; confirm that the same path does no harm there.
+
+      **Built** (2026-10-23, branch `wip/tray-exit`): `Tray` in `crates/host/src/gui.rs` holds the
+      icon for the process (leaked, its handlers bound as before) and takes it away once: in `quit`,
+      after `begin_quit` and right before `exit_main_loop`, the one end of the window loop for the
+      quit key, the tray's and the window's Quit, a Mac's Command-Q and a Quit that ended a dialog
+      first, never inside a dialog's loop; and as the module window is destroyed, for a session end
+      wx ends itself (`wxApp::OnEndSession` deletes every top-level window, the module window first
+      since it was made first, then calls `exit()`). Whichever comes first is the only one. There is
+      no quit request from a second start to wire: a second start only asks for the window
+      (`show-manager`). On a Mac the same path leaves the status item to the process: wx's
+      `RemoveIcon` there releases the `NSStatusItem` and its click target, inside which the tray's
+      Quit is still running. The tray shows no notification once a quit is asked for, since Windows
+      takes a balloon away with its icon; so the quit key asks first and then says its sentence,
+      which is now spoken where a screen reader runs, instead of shown, and waited for on the way
+      out (docs/module-manager.md, docs/prism-speech-design.md). Tests: `gui::tray_tests` (once,
+      nothing shown on the way out, a Mac's item left alone, and the one removal,
+      `remove_tray_icon`, run on the tray where `run_gui` puts it) and
+      `quit_key_wiring_tests::every_way_out_takes_the_tray_icon_away_once`.
+- [ ] **Check live (Windows, NVDA):** the quit key with the pointer away from the tray: no icon
+      left in the notification area (its overflow too), and NVDA says "Automation Platform is
+      quitting."; the tray's Quit and File > Quit leave no icon either; Quit with Details or
+      Settings open closes the dialog, then quits, with no icon left; the next start shows one
+      icon. On a Mac, at the next session: the menu-bar item goes on every Quit, and the
+      application ends without "quit unexpectedly".
+- [ ] **A logoff does not get that far.** On Windows the session's query reaches the module
+      window first (`wxApp::OnQueryEndSession`, src/msw/app.cpp: `Close(false)` on every
+      top-level window in turn), and its close handler refuses, as on a Mac (the item "On a Mac,
+      the Dock's Quit and a logout, restart or shutdown do not end the application" below), so
+      this application holds a logoff. Read in the sources, not seen. Should Windows end the
+      session all the same, wx's own end takes the icon away (above); at a logoff Explorer goes
+      too. A fix must not simply stop refusing: wx would then go on to close the icon's hidden
+      window, which destroys it, and a logoff that another program cancels would leave the tray
+      without its window.
+
+## Keys that must not reach a plug-in during a hand-over (2026-10-25)
+
+- [x] **Tab reaches the plug-in during a hand-over (2026-10-25, from the maintainer, oral report
+      from Windows).** VPS Avenger on Windows switches its oscillators on Tab. The ring captures
+      Tab, but a hand-over that lets the user work in Avenger directly does not: the knob hold
+      (`trip:handOver{ kind = "keys" }` / `O:holdKeys`: PageUp, PageDown, Return, Escape), a rename
+      (`kind = "typing"`: Return and Escape let through) and Browse (`kind = "browse"`: Return). A
+      Tab pressed then reaches Avenger and changes the oscillator by accident. The decision: Tab
+      does nothing then; it is swallowed and never reaches the plug-in, and the hand-over says once
+      how it ends ("Return confirms, Escape cancels" or the hand-over's own words). To build,
+      generally: an option of the runtime's hand-overs and holdKeys for keys held and swallowed
+      while it lasts, declared by the module (Avenger: Tab and Shift+Tab), with docs
+      (Returns/Errors) and tests. Built right after the third Mac test's fixes (`wip/fix-test3`),
+      which touch the same files.
+- [x] **Built (2026-10-25, `wip/fix-test3`; overlay runtime 0.16.0, VPS Avenger 0.13.0).**
+      - **The runtime:** `swallow = { keys, say }` on `trip:handOver` (every kind) and
+        `O:holdKeys`. Its keys, 1 to 8 and none of the spec's own `keys`, are captured for as long
+        as it lasts and handed to nobody: not the plug-in, not `onKey`, not the overlay's own
+        claims of them. In a hold they are the hold's over the overlay's Tab, as `keys` are. `say`,
+        the module's sentence, is said once per hold or hand-over, interrupting, at the first key
+        swallowed with the plug-in's window in front; every press is logged. Every end gives them
+        back with the rest, and in a hold the overlay takes its own Tab again. Code:
+        `Overlay._swallowOf`, `Overlay:_holdSwallowed` and `pg.handOverSwallowed`.
+      - **The host, for `"typing"` and `"browse"`:** while their menu flag counts, the hook lets
+        every captured key through, so `host.keys.capture` has a new option,
+        `menu = "through" | "taken"`, `"through"` the default. `"taken"` keeps the key the
+        capture's while a menu flag counts (`Captured::menu_taken`, `capture_decision`). It is not
+        recorded for `passedThrough`, which needs `menu_taken` in the Windows hook's record of
+        Return and Escape and `!taken` in the Mac tap's `decide`. A menu the system drew still
+        gets the key. A bad value raises.
+      - **VPS Avenger:** `Act.SWALLOWED = { "Tab", "Shift+Tab" }` on all six hand-overs:
+        - the page's knob and the ring's knob, "Return confirms, Escape cancels.";
+        - a rename, "Return keeps the name, Escape cancels.", and a sample field, "Return keeps the
+          value, Escape cancels.";
+        - Browse Presets, a drum slot's Browse, a row of the sample browser and the envelope's
+          Menu and Preset, "To return to Avenger Control, press Return.".
+
+        The ring's Tab no longer moves on while a knob is held.
+      - **Docs:**
+        - keys.md: `capture`'s signature, "In a menu" with an example, Raises, and `menuOpen`;
+          `passedThrough`, with its Windows and macOS blocks.
+        - overlay.md: `trip:handOver` (signature, the `swallow` paragraph, the call's line, Cost,
+          the example, the capture-errors row, Raises) and `O:holdKeys` (signature, a bullet, the
+          example, the errors row, Raises).
+        - building-a-page.md: a paragraph.
+      - **Tests:**
+        - `capture_decision_tests` and the Mac tap's source test;
+        - the Windows hook's source test;
+        - `captures::tests` and `key_scope_tests`, through the real binding;
+        - `overlay_handover_tests`: every kind on both systems, said once per hand-over, every end
+          giving them back, another window in front, the raises;
+        - `overlay_mac_test2_tests`: the hold, a menu flag, recapture, ended, replaced and left;
+        - the Avenger tests: the ring's and the page's knob, the rename, Browse, and the captures
+          made.
+      - **Open, live:**
+        - on Windows: that Avenger's oscillator stays put on Tab in all three hand-overs, and the
+          sentence;
+        - on a Mac: the same through the event tap; a Tab with VoiceOver's modifiers held is
+          VoiceOver's and never reaches it.
+
 ## API rule: failures are typed, not sentences (2026-10-11, from the maintainer)
 
-- [ ] **Replace every reason given as plain text with an error type.** The maintainer, on seeing
+- [x] **Replace every reason given as plain text with an error type.** The maintainer, on seeing
       `page:show()` answer `false, "not ready yet"`: "das ist höchst fehleranfällig. zukünftig
       stellen wir in allen solchen fällen auf error typen um." Today many calls answer a failure as
       a second value that is an English sentence, and a module that wants to react has to compare
@@ -26,6 +1117,989 @@ Architecture and feasibility foundation: [docs/architecture-feasibility-study.md
       same step, so the result is one consistent rule. New APIs built before the conversion (the
       click parameter of W10, host.element.press, the macOS page) keep the current style so the
       conversion catches everything in one sweep.
+
+      **Done** (2026-10-18 to 2026-10-19, the typed-errors series). Every reason is an error value,
+      `{ code, message, detail? }`, made from one table: crates/host/src/errors.rs for the host,
+      modules/overlay-runtime/src/errors.luau for the overlay runtime. `host.errors` holds the
+      host's 19 codes and `O.errors` the runtime's 8 beside them; a page has `platform.errors`. The
+      status words stay words. Every docs/api entry has Returns and Errors, and tools/api-index.py
+      holds each Errors table, and each group's section in docs/api/screen.md, to the table both
+      ways; a runtime row that hands on a host call's errors is held to the `handOn` calls of
+      main.luau (below). check-docs.ps1 lints the Luau of modules/,
+      tools/ and examples/ and every Luau block of docs/: a reason compared as a sentence, a status
+      word no page documents, an `O.errors` or `platform.errors` constant that does not exist, and
+      (since 2026-10-24) a reason formatted with `%s` or handed to `assert`. The
+      changelog entry is under "For the first release's changelog". What is left:
+
+- [x] **VPS Avenger's own sentences stay sentences.** About 250 page and speech texts inside
+      modules/vps-avenger, among them the new "… was not clicked: <message>" and "the menu cannot be
+      seen here; nothing was chosen", are compared nowhere outside the module, so they were left as
+      they are (core app first). Convert them if one is ever handed to another module or compared.
+      Decided by the maintainer on 2026-10-24 (triage): by design; a text is converted only if
+      another module is ever handed it.
+- [x] **macOS element reads never say "not known".** On a Mac every `host.element` question answers
+      what it found, or nothing, and never an error value: a walk stopped at its 300 ms deadline, an
+      application in the not-answering quarantine, and a dump cut at its 2000 nodes or 5 s all
+      answer as if the tree ended there (docs/api/element.md, the macOS blocks). Answer `nil, err`
+      as Windows does, and a cut dump its list so far with `too_large` or `timeout`.
+
+      **Built** (2026-10-24, stage B of wip/keys-and-followups), blind. A module's question notes
+      why it is not answered in full while it is asked (backend/macos/question.rs, borrowed into
+      the tests): the quarantine where `root_of` does not ask (`timeout`, `the program did not
+      answer a moment ago, so it is not asked for 5 s`), a read the application did not answer
+      (`note_busy`, `timeout`, `the program did not answer: it is busy, starting or not
+      responding`), and a walk stopped at its bound (budget.rs, `Budget::cut`: 1500 elements or
+      300 ms for a search, 800 for focusStep and focusWithin, 2000 or 5 s for a dump). `element_ask`
+      settles the answer as uia.rs does (`ElementAnswer::settled`, shared now): what was found
+      stands, nothing found is `nil, err`, a dump its list and `err`. The quarantine's answer is no
+      answer of the program's and is not kept for the epoch (element.rs, `asked`). Found on the way
+      and fixed: a walk past its deadline went on with the next sibling and was refused again only
+      64 nodes later, so the deadline dropped one node in 64 and the walk ran to its count; out of
+      time now stays out of time. The Windows reasons every question gives became the group
+      `question-errors` (element.md, "The errors every question can give"), so that `press`, which
+      a Mac does not have, can link to them without a Mac's. **What a Mac has to show** (none of it
+      has run): a find or a findAny against an application that is busy or starting answers `nil,
+      err` with the first message above and the next one within 5 s with the quarantine's; that a
+      healthy plug-in (sforzando, Kontakt in REAPER, Avenger in Logic) still answers its identity
+      checks — no `the program did not answer` on every recheck from a single element that answers
+      `kAXErrorCannotComplete`; whether Kontakt 8's tree in REAPER meets the 1500 elements or the
+      300 ms (`too_large` or `timeout` now, where it was `false`), and that its overlay comes up all
+      the same; a probe's dump of a large tree with its `err` beside the list and the dump line's
+      "STOPPED ON …"; focusStep in Kontakt standalone still steps; and, since the deadline fix cuts
+      the host's own control walk too (300 ms, where it ran on to its 600 nodes), `host.window.controls`
+      and embedded detection in Logic and REAPER on a slow (Intel) Mac — Avenger in Logic, Kontakt in
+      REAPER: that the plug-in is still found, and whether `window_controls`' line says "STOPPED ON
+      TIME" (it says how many nodes the walk read) where the list used to come back whole.
+- [x] **Windows element questions without the automation object.** When UI Automation's object
+      cannot be made, or a condition fails, every question but `press` answers "nothing found" with
+      no error value; only `press` says why (`failed`, "this system's accessibility interface could
+      not be reached"). Answer every question so: `element::NO_INTERFACE`'s entries become every
+      question's.
+
+      **Built** (2026-10-24, stage B). uia.rs takes the automation object through `reached` and
+      every condition, walker and true condition through `local`, which note `NO_INTERFACE` for the
+      question in progress: nothing found is `nil, err`, a dump `{}, err`, and a walk stops there.
+      A name of findAny whose condition cannot be built ends the search as an unanswered one does
+      (it went on to the next name). Only the press keeps its own words for the missing object.
+      `NO_INTERFACE` is one of `question-errors`. Not provoked on a machine: it needs a Windows whose
+      UI Automation cannot be created.
+- [x] **The input calls that only log.** `move`, `drag`, `scroll`, `text`, `mouseDown` and `mouseUp`
+      keep their rare macOS failures, an event the system would not make, in the log only; on
+      Windows the results of `SendInput`, `SetCursorPos` and `GetCursorPos` are not read at all. And
+      a call can leave half an input behind while it answers a plain `false, err`: a key-down posted
+      without its key-up, and on Windows a posted click's move and press without the release. Decide
+      what each answers, and whether a click refused after its press still posts the release.
+
+      **Built** (2026-10-24, stage B). Every call that acts answers `true` or `false, err`. Windows:
+      `SetCursorPos` read (`failed`, `Windows did not put the pointer there (error …)`, nothing
+      pressed or scrolled after it), `SendInput` read (`Windows did not take the input (error …)`,
+      and for `text` `… after … of … characters …`), a call's events in one `SendInput` where nothing
+      is paced between them, and a call Windows stopped taking part-way sends the releases it owes
+      on their own (windows.rs, `owed`, `send_with`): a key-down without its key-up, a press without
+      its release, is never left. `click` through the input and `send` answer those too, and the
+      no-activate click's thread. `GetCursorPos` read: `0, 0` with a line once. macOS: every event
+      of a call made before the first is posted (`CGEventPost` answers nothing), a character's two
+      before either, so a NULL sends nothing (`CGEventCreateMouseEvent(type …) returned NULL;
+      nothing was sent`, `CGEventCreateScrollWheelEvent2 …`, `… while typing; … of … characters
+      were sent`); key_send and key_post build both events first. The held record follows what was
+      made: a mouseDown not made holds nothing, a mouseUp, click or drag not made leaves a held
+      button held, and the host's own release at a stop logs one the system refused. **Decided**: a
+      posted click or key refused after its press is not posted again — what refused it (a window
+      gone, a full queue) refuses a second post — and the error's `detail` says what stayed posted.
+      Found on the way: `O.doubleClick` handed on `host.input.click`'s errors with no row and no
+      `passes` entry — a click through the input can fail now — and has its row. After review: a
+      no-activate click let go of a held button at the call, before the click was made on its thread,
+      so a click that failed there left the button down and out of `held()`; the record now waits
+      for the outcome (acting.rs, `Release`; lib.rs, `held_after`, which also keeps the button held
+      when a mouseDown came between the hand-over and the outcome). A click's or a drag's press
+      whose release Windows refuses twice is still down: it answers `failed`, `Windows took the press
+      but not its release (error …): the button is still down` (`input::LEFT_DOWN`), and the host
+      holds the button for the module as a mouseDown's, or lets go of it at once for a module that
+      no longer runs; the docs no longer say no call leaves anything down. `text` on Windows counts a
+      character once its press was taken, since the press delivers it (it reported one too few). Not answered still:
+      input Windows drops on its way into a program of higher rights (UIPI), which `SendInput`
+      counts as taken — since 2026-10-24 (the thirty answers) only for input with no target
+      window, which cannot know: a click given a `window` asks the rights of the window's program
+      first and answers `denied`, as a posted click does (click_win.rs, `higher_rights`).
+      **Decided** (the thirty answers): a Windows `mouseUp` whose movement was not taken answers
+      `false`, although the release then went out on its own — it did not land where it was asked,
+      and the button stays in `held()`, which is the safe direction (input.md says so).
+      **Windows try**: a module that moves, clicks or types while the lock screen
+      or a UAC prompt is up answers `false` with an error number (5 expected), and nothing is left
+      held; `cursorPos` there logs once; whether a drag begun just before the lock screen comes up
+      ever answers `the button is still down`, and its button is then in `held()`. **What a Mac has to show**: clicks, drags, the
+      press-glide-release, scrolls, `send` and `text` land as before (the events are only built
+      earlier).
+- [x] **A failed `render()` in backend/macos/ocr.rs reads as `"none"`, with no log line.** A small
+      region whose content crop CoreGraphics cannot draw answers a reading of `status = "none"`, as
+      if it held no text. It should be `"failed"` with an error value, as the macOS readings' other
+      hidden failures became; ocr.md's macOS block says so meanwhile. The inventory of hidden
+      failures missed it.
+
+      **Built** (2026-10-24, stage B). `Rungs::climb` answers `Err(ocr::NOT_DRAWN)`, `the picture
+      could not be drawn for the recogniser`, with a line once a thread (`warn_once`), and the read
+      fails with it. The whole-region retry's render, a later rung, still reads as that rung
+      reading nothing: the first rung's answer stands. Nothing a Mac can provoke; a small region
+      still reading is all it has to show.
+- [x] **The screen groups are coarser than the code.** `capture-errors` brings reasons to calls that
+      never give them: its two "failed inside the application" reasons to the image worker's calls,
+      and its 40-million-pixel and snapshot-round reasons to `host.ocr.recognize`.
+      `snapshot-source-errors` brings both "not inside" and "does not overlap" to every call in it,
+      though each call gives one. The pages say which call gets which, but the both-way check cannot
+      catch a wrong row inside a group. Split the groups, or name those reasons per entry
+      (errors.rs, `GROUPS`).
+
+      **Built** (2026-10-24, stage B), by naming per entry what only some give. `capture-errors` is
+      the ten screen calls' `screen capture failed`, every one of them; the 40 million pixels name
+      only the three searches, `save` and `saveMarked`, since every other call holds its region to
+      that or less before it captures (after review; windows.rs's
+      `only_the_calls_that_do_not_hold_their_region_meet_the_40_million` holds the limits to it);
+      the `screen-capture` thread's own failure names `snapshot`, `profile`, a text read, `pixel` and
+      `pixels`, the round's `snapshot` and `profile`; a text read names `screen capture failed`
+      itself. `snapshot-source-errors` is `does not overlap`, for the calls that read the part
+      inside; `not inside` names `cells`, `matchCells`, `template` and a snapshot's `crop`. Each of
+      those entries has its rows; errors.rs's test `a_group_gives_its_reasons_to_every_call_it_names`
+      holds the split. After review, the element group too: `focusWithin` asks a Windows program
+      nothing, so it is out of `question-errors` and its table lists the host's own reasons, the only
+      ones it gives there. The other groups were not found coarse.
+- [x] **Reasons that are never given.** `element::NOT_ASKED_DENIED` and `NOT_ASKED_GONE` (only a
+      timeout leaves the questions behind it unasked) and, on Windows, `ocr::CROP_OUTSIDE` ("region
+      outside the captured area", which looks unreachable, since the bounding box is made from the
+      same rectangles) have rows that say they are not given today. Confirm it, then give them no
+      entries, as `WRONG_THREAD` has, and drop the rows.
+
+      **Built** (2026-10-24, stage B). Confirmed: uia.rs notes a failure as unanswered only for
+      `UIA_E_TIMEOUT` and element.rs leaves questions behind only an unanswered one; a region cut
+      from its bounding box is inside it, as windows.rs's `ocr_crop_tests` shows over 2000 random
+      sets. Their entries are empty, each says why, and the rows are gone (element.md, ocr.md).
+- [x] **Messages kept word for word that should change.** The host's "cannot wait here" messages
+      name the callback's parameter `why` (task.rs); `hotkey::NO_HANDLER` says "no global shortcut
+      will work in this session", though the handler is installed again at the next refresh; a
+      missing default audio device reads `no audio output device: no audio output device`, because
+      sound.rs puts the error's own text after its own; the runtime's three "its `…` function"
+      messages hold backticks, which a table cell shows only between double backticks.
+
+      **Built** (2026-10-24, the thirty answers). The "cannot wait here" messages and the timer's
+      line name the callback's error `err` (`callback_form`, held to it by a test; screen.md shows
+      them). `hotkey::NO_HANDLER` says "no global shortcut works until it is installed, which the
+      next refresh tries again", after a check of every refresh path: each call of
+      `refresh_hotkeys` claims again every claim not held, and a Mac's `register` tries the handler
+      first; but the application's own reload and quit keys were registered once, in `run`, and
+      never again. They are tried again at every refresh now, on both systems, before any module's
+      claim (`own_keys_unheld`, `retry_own_keys`, tested; module-manager.md). A missing audio device
+      reads `no audio output device`, the audio system's words its `detail` and in the `[sound]`
+      line (`sound::no_device`). The runtime's three region messages read `its region function …`,
+      and api-index.py refuses a reason whose message holds a backtick.
+- [x] **Open questions the docs revision found.** Each page says what the code does today; these ask
+      whether it should:
+      - overlay: `trip:handOver` answers `not_in_front` at the call while `onGiveUp` hears
+        `moved_on` for the same moment (hand on the give-up's own error?); `O:calibrationCrop` does
+        not check that the overlay is active (`not_in_front`, as the capture methods answer?);
+        `O:calibrationVerify` raises inside the V key's handler for a crop never written (answer
+        `not_found`?); `O.menuTests.drawn`, a tab control's `onTab` and a trip's fields have no
+        entries of their own.
+      - window: `controls()` without `win` asks the backend afresh instead of taking the epoch's
+        `active()`; Windows `ownsPoint` answers `nil`, which reads as permission, for an id that
+        names no window; `find`, `findAll` and `test` hardly check the matcher, so a string matcher
+        matches every window.
+      - element: Windows `stateProbe` with an empty `name` matches only an element without a name,
+        and every other path any element of the type.
+      - gui and input: the stub's `page:post` answers `true` and posts nothing (`not_supported`, as
+        its `send` answers?); `send` turns over `host.inputEpoch()` when it answers `false` or
+        raises; a page's messages past 256 are dropped without a word; what WebView2, WebKit and the
+        module make of `platform.post` given a function or a symbol is not measured;
+        `platform.errors` has no entry of its own.
+      - keys and hotkey: `host.keys.release` does not check that the token is the calling module's,
+        as `host.gamepad.off` does; the stub's `register` answers a spec that does not parse with
+        `nil, err` instead of raising; that a module cannot register the application's own reload or
+        quit combination rests on RegisterHotKey's documented rule on Windows, not on a measurement,
+        and is not known on macOS.
+      - ocr: `resolveLanguage` on the build for other systems answers `unavailable`, where nothing
+        can do it there (`not_supported`).
+      - require, settings and arbiter: `host.require`'s data path returns any loaded module's data,
+        declared or not; `host.settings.set` lets NaN past `min` and `max`; `host.settings.define`
+        ignores misspelt or wrongly typed `opts` keys; `host.arbiter.setMatching` and `unregister`
+        do not check that the claim is the calling module's; a data dependency's arrays come back
+        with a protected metatable, so `setmetatable`, `table.clone` and `table.freeze` raise on
+        them, which no page says.
+
+      **The overlay's, built** (2026-10-24, the thirty answers; the runtime is 0.12.1).
+      `trip:handOver` answers the give-up's own error value at the call, `moved_on` or
+      `not_in_front`, the table `onGiveUp` is handed for the same moment, and a module tests
+      `trip.live` to know that the trip is given up (VPS Avenger's hand-overs and the pages'
+      examples do). `O:calibrationCrop` answers `not_in_front` on an overlay that is not active, as
+      the capture methods do. `O:calibrationVerify` answers `not_found` (`no crop of '…' was
+      written: … is not there`) where its search raised for a crop never written.
+      `O.menuTests.drawn`, `tabs:onTab`, `trip.label`, `trip.live` and `trip.overlay` have entries of
+      their own in overlay.md (api-index.py: three FIELDS and the `tabs` prefix). Left as they are,
+      and said in their entries: `drawn` reads no key it does not have, and `onTab` checks no `n`.
+
+      **The window, element, gui and input questions, built** (2026-10-24, the thirty answers).
+      `controls()` without `win` takes the epoch's `active()` (`Shared::epoch_active`, which both ask).
+      Windows `ownsPoint` answers `false` for an id that names no window (`IsWindow`), with `listed`
+      too, so every caller in the tree that says `covered` (the runtime's `refuseOutside`,
+      `_pickCovered` and prime, Avenger's clicks and warning box, the page example) says `…, or its
+      window is gone` as well.
+      `find`, `findAll`, `test` and `onTrigger` check the whole matcher at the caller's line: a
+      matcher that is not a table, a key no matcher has at any level (the other platforms' blocks
+      too) and a key of the wrong type raise, and `test` raises for a `win` that is not a table
+      (window_prelude.luau, `matcherProblem`). A DAW entry carries fields of its own beside its
+      matcher keys, so the overlay runtime (0.12.1, `entryMatcher`) and daw-hosts (0.2.3, its focus
+      key and the new `daw.matcher`, which the HTML probe uses) test an entry without them; the six
+      fields are named in both and in docs/daw-hosts.md. Windows `stateProbe` with an empty `name`
+      takes any element of the type, as every other walk does (uia.rs, `named`). The stub's question
+      was `host.input.post`, not `page:post`, whose build for other systems answered `not_supported`
+      already: `key_post` there answers `not_supported` now, as `send` does. `send` turns over
+      `host.inputEpoch()` only when a key event went out, after the send (`Backend::key_send` answers
+      a `KeySend`; Windows knows it from `SendInput`'s count). A page's messages past the 256 that
+      wait for `onmessage` are said in the log, once at the first drop and with their count when a
+      handler takes the rest, through the shim's note, which Windows' page takes for its log now as a
+      Mac's did. `platform.post` given a function or a symbol has a case in page-check (`odd_posts`,
+      data), whose first run ended the application on every Mac: the shim throws a `TypeError` for
+      such a value now (the item below). `platform.errors` has an
+      entry of its own in gui.md (api-index.py's FIELDS).
+
+      **The keys, hotkey, ocr, require, settings and arbiter questions, built** (2026-10-24, the
+      thirty answers). `host.keys.release` raises for the token of a capture another module holds,
+      and that capture stands (`Captures::owner_of`); a token no capture holds now is a no-op,
+      whoever it was given to. The stub's `register_hotkey` parses first, so a spec that does not
+      parse raises there as on Windows and a Mac. `host.hotkey.register` refuses the application's
+      own reload and quit keys to every module, on every platform and in any spelling, `nil, err`
+      with `taken` (`hotkey::APP_KEY`, `own_key_refusal`): modules load before `run` registers those
+      keys, so on Windows a module's claim took them from the application. On the build for other
+      systems `resolveLanguage` answers `not_supported` (`ocr::NO_RECOGNISER`,
+      `Service::has_recogniser`). `host.require`'s data path answers only an id the VM's code
+      declares — the module or a code dependency evaluated into it (`required`, `DECLARED_DEPS`) —
+      and raises `… is not a declared dependency: …` otherwise; `tryRequire` answers `nil` there.
+      `host.settings.set` raises for NaN (`Field::validate`), and `define` reads `opts` strictly
+      (`field_from`: unknown keys, wrong types, NaN bounds, `min` above `max`, bounds on a setting
+      that is no number, `oneOf` on one that is no string, or listing anything but strings, with
+      keys beside its list, or empty).
+      `host.arbiter.setMatching` and `unregister` raise for a claim another module holds
+      (`Shared::own_claim`). require.md says that a data dependency's arrays carry a protected
+      metatable (tested; the item below for later). The four points stage B raised: a Mac's walk
+      goes on after a read the application did not answer until a Mac session has counted (the
+      item below); `mouseUp` keeps `false` and a click given a `window` answers `denied` for a
+      program of higher rights (the input item above); the lint keeps `tostring` (the lint's item
+      below).
+- [x] **What `platform.post` makes of a function or a symbol.** `JSON.stringify` writes no text for
+      either, so the shim handed the engine's channel `undefined` and answered `{ ok: true }`.
+
+      **Measured and built** (2026-10-24, the thirty answers). page-check's case (`odd_posts`, data)
+      ran on CI's three Macs (run 40063741106: macOS 15.7.9 arm64 and x86_64, WebKit 20621; macOS
+      26.6.2, WebKit 21624), and on every one the application ended at the function's post: WebKit
+      hands the host a `WKScriptMessage` without a body for `undefined`, and wry's
+      `WryWebViewDelegate::did_receive` reads it with objc2-web-kit 0.3.2's `body()`, which panics on
+      `NULL` (`unexpected NULL returned from -[WKScriptMessage body]`) inside the delegate's
+      callback, and the process ends. So the shim throws a `TypeError` for a value `JSON.stringify` writes no text for — a
+      function, a symbol, an object whose `toJSON` answers `undefined` — before anything is sent
+      (webview.rs `SHIM_TAIL`, both engines, so WebView2 needs no measurement of it), and gui.md
+      says so under `platform.post`'s Raises. page-check's lines say what the page threw and that
+      the host was handed no message; an application that ends there fails the job.
+- [ ] **A page script that calls `window.ipc.postMessage()` itself ends the application on a Mac.**
+      The shim no longer sends `undefined` (the item above), but a page's own script can call
+      wry's `window.ipc.postMessage(undefined)`, or `window.webkit.messageHandlers.ipc.postMessage()`,
+      past `platform.post`, and wry aborts on the message without a body (`did_receive` calls
+      `msg.body()`, which objc2-web-kit declares non-null). Neither can be taken from the page: wry
+      defines `window.ipc` frozen and not configurable, and WebKit's handler is the page's. Report it
+      to wry (the body read as nullable, a message without one dropped). wry 0.57.1 does not change
+      it (read 2026-10-25): `WryWebViewDelegate::did_receive`
+      (src/wkwebview/class/wry_web_view_delegate.rs) is the same at 66cdfa1 and in 0.57.1 and
+      still calls `msg.body()` without a check, objc2-web-kit 0.3.2, still the newest, declares
+      `body` non-null, and no wry issue or pull request asks for it (GitHub search, 2026-10-25). So
+      a module's page must still not call the channel itself. On Windows what wry makes of a
+      non-string message is not measured.
+- [ ] **A data dependency's arrays: plain frozen copies?** `host.require` and `host.tryRequire`
+      hand a legacy data dependency's lists out with the conversion's protected metatable (mlua's
+      array metatable, `__metatable = false`), so `getmetatable` answers `false` and
+      `setmetatable`, `table.clone` and `table.freeze` raise on them (lib.rs,
+      `a_data_exports_arrays_carry_a_protected_metatable`; require.md says so since 2026-10-24).
+      Decide whether to hand out plain copies instead, frozen or not (`SerializeOptions` with
+      `set_array_metatable(false)`, then `table.freeze`). No module in the tree has a data
+      dependency, so nothing hangs on it yet; a freeze would make writing into the copy raise.
+- [ ] **Should one read a Mac application does not answer stop the rest of the walk?** On
+      Windows an unanswered read (`UIA_E_TIMEOUT`) ends the question and leaves the questions
+      behind it unasked; on a Mac the walk goes on, so every later read of a wedged application
+      can wait up to 1 s. The recommendation (the thirty answers, 2026-10-24) is to stop the walk
+      as Windows does — but only once a Mac session has counted how often a **healthy** plug-in
+      answers `kAXErrorCannotComplete` for a single element: if one element of a working plug-in
+      says it now and then, stopping would make its identity checks fail. To measure: in Logic
+      (Avenger) and REAPER (Kontakt, sforzando), with the plug-in idle and while it draws, the
+      number of `kAXErrorCannotComplete` answers per walk and per element, over some minutes of
+      rechecks; and whether those answers come from the same element each time. No line says that
+      yet: the one line there is, `[macos] accessibility could not complete reading <attribute> …`
+      (ax.rs, `note_error`), comes once every 5 s at most and names no element or walk, `note_busy`
+      logs nothing, and `the program did not answer: …` is the error value's message
+      (`element::NOT_ANSWERING`), not a line. So before that session a probe counter or a trace has
+      to be added — each `CannotComplete` with its walk, its element (role, title, path) and its
+      attribute, counted per walk — for the session to read. Change nothing in the walk before that.
+      **The count is built (2026-10-24, package 14); the question waits for the session.** A walk
+      that met such a read writes one line as it ends (ax.rs `walk`, `unanswered.rs`): `[macos] an
+      accessibility search walk in REAPER, under AXWindow 'FX: Track 1', met 2 read(s) the
+      application could not complete (kAXErrorCannotComplete) at 1 element(s): at 2.1, AXGroup
+      'Main': AXChildren ×2; 37 element(s) read — 1 of 412 search walk(s) in REAPER so far met
+      one` — each element by its place (the child numbers from the walk's root) with its role and
+      title as the walk read them, each attribute with how often, and the walks of its kind in that
+      application (by process) so far, those that met none counted too (kinds `search`, `focus`,
+      `dump`, `controls`; six elements named, the rest counted). One line in 5 s at most for a kind
+      in an application: the walks that met one in between are counted into the next line (`; N
+      more such walk(s) since the last line`), their elements named nowhere. Counted through
+      `note_error`'s `CannotComplete`, which every attribute read and the batched read of a walk
+      pass, in each slot of a batched read that answered (the slot holds its own read's error), and
+      in `is_focusable`, which noted it nowhere; the walk goes on as before. element.md ("Asking
+      without waiting", macOS) says the line. For the session: whether a working plug-in's lines
+      name the same place each time, and the rate from the "so far" counts — bearing in mind that
+      a read not answered on its own quarantines the application for 5 s, and the walks not made
+      in them are in neither count.
+- [ ] **`host.keys.check` and the application's own keys.** `check` answers `ok = true` with no
+      reason for the application's reload and quit keys, and `register` refuses them (`taken`,
+      `hotkey::APP_KEY`, since 2026-10-24); keys.md says so. Decide whether `check` gets a reason of
+      its own for them (a word for its table, `ok` false, and the overlay runtime's REFUSES_HOTKEY),
+      so that a module vetting a key with `check` hears it before `register`.
+- [x] **The lint's limits.** check-docs.ps1 takes a hook's `how` only inside the hook, found by its
+      indentation, and does not see a table keyed by host.keys.check's words (the runtime's
+      REFUSES_HOTKEY). `string.format("%s", err)` and `assert(ok, err)` raise for an error value,
+      and are not linted, because the runtime and ik-on-ear format sentences of their own under the
+      name `why`; renaming those to `word` would let the lint take both shapes.
+      Decided by the maintainer on 2026-10-24 (triage): closed; the two gaps (a `how` handed on, a
+      format put together from parts) belong in check-docs.ps1's comments, which name the first
+      already.
+
+      **Mostly built** (2026-10-24, stage B). A `%s` or `%q` given a reason's name — the format read
+      where the call has it, `string.format("…", …)` or `("…"):format(…)`, its string on the line
+      before too — and `assert` given one as its message are linted (`Test-Formats`); the 17 places
+      that formatted a sentence under `why` with `%s` — the runtime, ik-on-ear and five of VPS
+      Avenger's — pass it through `tostring` now, the idiom the code has elsewhere and errors.md
+      names, rather than a rename, so no scope had to be followed. A table looked up by a word of a
+      check's `reasons` has its literal's keys held to the words (REFUSES_HOTKEY). A hook given a
+      function by name (`onClose = closed`) makes that function's `how` the hook's. Left: a `how`
+      handed on to another function, and a format put together from parts (`(PREFIX .. "%s")`),
+      whose specifiers are not read. **Decided** (2026-10-24, the thirty answers): `tostring`
+      stays, where the item first asked for a rename to `word`. It is the idiom errors.md teaches
+      and needs no scope followed; a sentence is renamed only where a function's error and its
+      sentence share a name.
+- [x] **The runtime's `passes` is kept by hand.** errors.luau's `passes` says which host calls'
+      errors each runtime entry hands on, and api-index.py holds overlay.md's link rows to it both
+      ways; nothing holds `passes` itself to main.luau. A runtime method that starts handing on a
+      host error, with no `passes` entry, has no row and fails nothing. A test that follows each
+      method's returns to the host calls in it would close that, or a `fail`-like helper for
+      handing on that names the entry.
+
+      **Built** (2026-10-24, stage B), both ways. main.luau hands every host error on through
+      `handOn(entries, from, err)`, which answers `err` itself; errors.luau's `passes` is gone, and
+      api-index.py reads the `handOn` calls instead. And it follows the returns: in every top-level
+      function of main.luau, the error value of a host call that answers one — the call's second
+      value, the third through `pcall`, a local function of the function that answers a host call —
+      that leaves by `return`, a hook or a callback without `handOn` naming that call fails the
+      check, and so does a function named for an entry that hands on as another. Ten mutations of
+      main.luau were all caught. Its first catch was `O.doubleClick` (item c). After review it
+      follows more shapes, which it missed: every outermost function, `name = function` and those in
+      a `do` block (`O.menuTests.drawn`) included; a plain assignment (`ok, err = host…`); a host
+      callback's second parameter (`host.input.click(…, function(ok, err) cb(ok, err) end)`); and it
+      fails a call whose whole answer leaves at once (`return host.…(…)`, `cb(host.…(…))`) or is
+      packed into a table. An error made into something else on the way — `tostring(err)`, a
+      comparison, `err.code`, the argument of a local function that answers nothing — does not
+      leave. Eleven shapes in api-index.py (`HAND_ON_SHAPES`) are held at every `--check`. What it
+      does not follow: an error stored in a table's field or an upvalue and handed on from another
+      function, and one passed through a helper defined in another function.
+
+## The avenger_control developer's feedback on VPS Avenger 0.13.0 (2026-10-26)
+
+His report of the morning, on main d2ef50e (VPS Avenger 0.13.0), passed on by the maintainer:
+opening an expansion and loading a preset work now, and so do the reset buttons of the
+oscillator's knobs. Two changes asked for, built in vps-avenger 0.14.0, and two things for later:
+
+- [x] **F1. Select is a preview.** On the page's preset table the name is a single click
+      (`select_expansion_preset`) and the Load key a double-click (`load_expansion_preset`). The
+      single click lets the preset be heard and loads none — the header's name stays — so the
+      "unchanged, <name>" the page said after it told nothing: "Das ist auch nicht nötig. Das
+      kannst du rausnehmen." **Built.** Select is the tool's `action_select_expansion_preset`
+      (src/actions/browser.luau, `B.preset`): the category's and the scrollbar's clicks as before,
+      the row's click, a change wait on the presets' list from the picture before it (Avenger draws
+      the row selected; at its bound — the row selected already — it goes on all the same), the
+      stars with FAV on, and the strip and the macros read again with their text (the tool's
+      `_refresh_osc_panel_from_screen`). No name is read before or after it, none watched, no
+      "unchanged" and no error from the name, and nothing is forgotten: not the preset read, not
+      the database's position, not where the lists stand. Load is as it was. This answers T3-4's
+      D16 (below). Tests: `avenger_browser_tests.rs`
+      (`a_preset_selected_is_a_preview_with_no_name_watched_and_nothing_forgotten`, and Load in
+      `a_preset_is_loaded_at_its_place_and_confirmed_by_its_name`).
+- [x] **F2. The ring's Oscillator stepper by the tabs' names.** The page names each OSC tab as his
+      panel does, by the database's names for the preset; the ring's stepper — "der neue Bereich,
+      wo man die einzelnen Oszillatoren mit dem Slider mit Pfeil rechts und links auswählt"; the
+      page has no such slider — said only "OSC 1", "OSC 2". **Built.** `Osc.oscName`
+      (src/actions/osc.luau) says a tab by a read's words for it (`oscWords`, read/open.luau's
+      `wordsFor`): the name read off the screen, else the one the page last read under the same
+      preset's name, over the same count and since the preset last may have changed
+      (`Open.keptNames`, `S.changes`: ▶ and ◀ back to the same name load it again from its file),
+      else the database's for the preset read — only where it is placed by its words, not after
+      Load or Save as, where the strip shows as many tabs as the database has (a tab added or
+      deleted since would shift them), and where this session edited none of its tabs (a rename,
+      Paste, Initialize or Delete: `S.tabsEdited`, until a name read there differs) — else "OSC i".
+      Said plainly: the maintainer, the same day, "nimm den 'from the database' hinweis weg, das
+      ist genau der grund, warum es die datenbank überhaupt gibt" — for these names in place of the
+      mark of 2026-09-28 (src/presets.luau). The same words in Mute and Solo, their answers and a
+      "silenced by …'s Solo", the answer of a tab chosen, a Copy's name and the knobs' sentences
+      (src/amount.luau), each from the reads of that moment, never from what the page last read,
+      which keeps a name across a step; the page's `solo_by` keeps "OSC i", as the page words it
+      by its own tabs. No text is read on a step and nothing more is looked up: the strip's read
+      places the preset anyway. While ▶'s watch is out no name is known (main.luau's `lastName`),
+      and the ring reads its strip again, once, when the name has settled. The review of
+      2026-10-26 found the first build saying the database's names where the page shows others,
+      after the module's own tab edits, and the preset before's after ▶ and in a knob's sentence;
+      all four fixed. Tests: `avenger_osc_macros_tests.rs`
+      (`the_rings_oscillator_stepper_mute_and_solo_say_a_tab_by_its_name`,
+      `the_rings_oscillator_stepper_says_osc_i_where_the_database_names_no_tab`,
+      `the_pages_answers_say_a_tab_as_shown_and_an_edit_takes_the_databases_names_away`,
+      `the_rings_tab_names_wait_for_the_name_a_step_settles_on_and_take_none_after_load`),
+      `avenger_rename_tests.rs`
+      (`the_rings_stepper_says_a_tab_as_the_page_read_it_and_none_of_the_databases_after_a_rename`)
+      and `avenger_amount_tests.rs`
+      (`the_sentence_names_the_tab_by_the_database_and_never_by_the_preset_before`). **The Mac
+      tester confirms:** on a preset of the database's, the stepper's and Mute's words are the
+      page's tab names, and after a tab renamed from the page the stepper says its new name.
+      **The other marks (VPS Avenger 0.15.0, 2026-10-26).** Asked whether the rule takes the page's
+      marks away too, the maintainer the same day: "ja, mach die auch weg" — what the preset
+      database gives is said and shown plainly everywhere, in place of the rule of 2026-09-28.
+      Taken off: on the page the OSC tabs' headings, the count's column ("N OSC tabs" alone; "as
+      confirmed" stays, the user's word, not the database's), the macro slots, the expansions'
+      list, the open expansion's lists and heading and the preset heading's expansion, with the
+      state's keys that carried them (`names_from_database`, `labels_from_database`,
+      `expansion_from_database`, `expansion_lists_from_database`, `expansions_from_database`,
+      `selected_expansion_from_database`) and the values only they read (`oscSnapped`,
+      `macroSnapped`, `selectedFromDatabase`); in Preset info the expansion and category, the
+      oscillators, the macros and the expansions a name is in; Go to Category's "in another
+      expansion". Kept, because there the mark tells the screen's read from the database's guess:
+      a read taken for a catalog name by similarity, the neighbour ◀ and ▶ lead to where nothing
+      was read after the click or the read disagrees (both names said), and the last position's
+      name where Preset info reads nothing (src/presets.luau, WHAT IT MAY DO). The log keeps its
+      words. Tests: `overlay_avenger_tests.rs`
+      (`the_databases_values_are_said_plainly_and_only_its_guesses_are_marked`) and
+      `avenger_page_tests.rs` (`the_pages_state_and_script_mark_nothing_as_the_databases`), and
+      the older scenarios changed with them.
+- [ ] **F3. A knob and its reset as one element (his idea, for later).** "Wir könnten später mal
+      überlegen, ob wir die Regler und die Buttons zu einem Element mit unterschiedlicher
+      Bedienungsart zusammenfügen … würde ich aber später machen, wenn alles andere funktioniert":
+      each knob of the ring's and the page's and its Reset button, two controls now, as one element
+      with two ways to work it. Not before the rest works; to be talked over with him then.
+- [ ] **F4. His report on the scrollbars.** Awaited the same afternoon: whether and how the
+      scrollbars work, in the expansions' grid, the categories and the presets (T3-4's scrollbar
+      points and measured pages, below).
+
+## The third Mac test of the Avenger page (2026-10-25)
+
+The third Mac test of the Avenger page (build 0f0b19b, Logic, VPS Avenger at 80 % on one 1920x1080
+display at backing scale 1.00), with the tester's notes and the avenger_control developer's second
+comparison report beside it (its points §1 to §8). Two findings: no knob's reset took from a value
+off its default — Volume 160 %, Pan -75, Transpose +24 and +12, Fine Tune -100, each read the same
+before and after the reset — and no expansion opened: over the grid the header's name region read
+`none`, never `blank`, so the browser's state was not read and nothing was clicked, the place path
+behind that gate never reached (§5). The same day's correction of the maintainer: no text
+recognition in the expansion browser below its header — the developer of the tool tried it at length
+— the lists are the preset database's and the places the tool's tables. The fix: the host's
+double-click and O.doubleClick on it (the overlay runtime 0.15.0), the 1,034 ms block of
+`window.focusChain()` (MW17, below), and vps-avenger 0.12.0:
+
+- [x] **T3-1. A real double-click in the host (§3).** **Built.** `host.input.click(x, y, { clicks = 2 })`:
+      on a Mac the pointer moved, a press and release with `kCGMouseEventClickState` 1, about 20 ms
+      apart, 60 ms, then a press and release with click state 2, the button the call names, made on
+      the host's `input-gesture` thread, the window at the point read before each press (the clicked
+      program's windows only) and the second half not sent where it changed (`covered`); on Windows
+      two `SendInput` pairs at the same point within the double-click time; the callback once after
+      the whole gesture, and one `[input] double-click …` line with the times measured. O.doubleClick
+      is that one call (the overlay runtime 0.15.0). Docs: input.md, overlay.md. **The Mac tester
+      confirms:** a Reset's `[input] double-click at … click states 1 and 2 …` line, press to release
+      about 20 ms and press to press about 80; whether Avenger takes the second press as a
+      double-click (one reset from a value off the default, T3-2); and that no real double-click is
+      cut (`— the second click not sent`, with both window numbers, would say a window of Avenger's
+      came over the point between the halves).
+- [x] **T3-2. A reset said against the tool's default (§7).** **Built.** The oscillator's controls and
+      the macro knobs (src/act.luau, `Act.resetAnswer`): the knob read before and after the
+      double-click against its default, the tool's (Volume 100 %, Pan, Transpose, Fine Tune and Random
+      Pitch 0, a macro's amount 0; tables/osc.luau `DEFAULTS`, tables/macros.luau `AMOUNT_DEFAULT`):
+      "…, reset"; "…, already at its default"; "…, not its default …; the reset is not confirmed";
+      "…, unchanged; the reset failed"; "… cannot be read now; whether it was reset is not
+      confirmed". One log line a reset with the three values; what is posted is what was read, never
+      the default. Tests: `avenger_osc_macros_tests.rs` (`a_reset_is_said_against_the_tools_default`).
+      **The Mac tester confirms**, each once from the ring and once from the page: Volume from about
+      160 %, then Reset level — "Volume 100 percent, reset"; Pan far left and far right, Reset pan —
+      "Pan 0, reset"; Transpose +24 and -24, Reset transpose — 0; Fine Tune +100 or -100, Reset fine
+      tune — 0; a macro knob from 40 — 0; and the log's `[avenger] [act] '…': before …, after …, its
+      default … (the tool's) — reset` lines.
+- [x] **T3-3. The expansion browser by the database and by place (§5, §6 and the maintainer's
+      correction).** **Built.** Nothing below the browser's header is read as text any more: the
+      grid's names, the categories and the preset rows are not asked (src/read/browser.luau), and
+      **Read Avenger's List is gone** — from the module, the page, the settings' answer and the
+      docs; the lists are the tool's four rosters. The state, in this order (`Br.state`): a view's
+      caption; the header's name, one of the catalog's or the roster's; a **picture test** of the
+      header's title band and the categories' scrollbar, pixels only, measured on the second test's
+      22 pictures of the grid (0.00 % lit in the band, 0 to 5 % in the bar) and 3 of an expansion
+      open (3.0 to 7.4 %, 26 to 36.5 %) — a lit band is an expansion open whatever its name reads;
+      the header `blank` with no title, or `blank` or `none` with no title and the bar dark, the
+      grid; and **Confirm Expansion View**, which now confirms the grid with no expansion open for
+      its window, view and zoom (the tool's `action_confirm_expansion_view`, AVGExpansionOpen = 0),
+      forgotten where a read says an expansion is open, at an Open's tile click, where the user's own
+      Browse Presets had Avenger's browser (`Bw.forgetPlaces`), and for another view or zoom — never
+      by time; Set Expansion View confirms it too. It settles only a header nothing is read in
+      (`blank` or `none`), never one a text is read in, which is an expansion open whatever was
+      confirmed (the review of 2026-10-25). `none` alone never says the grid.
+      The name's crop (X.NAME_TEXT) now ends at 54, above the grid's first row of tiles, whose dark
+      outlines made the crop's ink on 21 of the 22 pictures of the grid: there it reads `blank` again.
+      Open goes by its place always (`B.byPlace`), confirmed by the header's name; a title lit and
+      no name read, the one at the place clicked, marked as the database's. A category by the tool's
+      row and its scrollbar's ends (`Pg.category`), a preset by the tool's measured pages for its
+      category's size and its scrollbar clicks (`Pg.presetPlace`, `Pg.presetScroll`), its category
+      clicked first where this session's clicks did not leave it shown; Select and Load confirmed by
+      the preset's name read after them (Select no longer since 0.14.0: a preview, which reads no
+      name — F1 above), another name said and where the lists stand forgotten; the
+      stars read at the rows this session's clicks placed. Correct open Expansion reads the header
+      only. Where nothing tells, the view list a Close may open is told by its pixels, never read
+      (`Br.listSeen`, below A10 part 3). The page key and every browser action log the gate's line
+      (`gate '<label>': window … at …, zoom …; view … (…); name crop …; picture: …; grid confirmed …;
+      state … from …; <the decision>`) — Set Expansion View, Close and FAV from the read
+      src/act.luau decides by (`Br.lastPart`), the page key as `gate 'the page key'` — and an Open
+      its path's (`path place … of …, clicked (x,y), the header confirms it`). Tests:
+      `avenger_browser_tests.rs` (31), `avenger_page_tests.rs`. **The Mac tester
+      confirms**, with Logic at 80 % and Calibrate ticked, the log and the calibration folder after:
+      1. the page key over the grid with nothing confirmed: `expansion: the header reads no name
+         (blank); title band 0.0 % lit, …` — the grid;
+      2. an expansion on the grid's first page opened from the page: its `gate 'Opening an
+         expansion': …; go on, by its place` and `path …, clicked (x,y), the header confirms it`
+         lines, and the page's heading the expansion Avenger opened; then Close;
+      3. one on a later page of Nyhdroe in 8 per Row: the `the grid's scrollbar clicked at …` lines,
+         and the header confirming it; then one the list puts elsewhere than Avenger — closed again
+         and said so;
+      4. where the header is not read over the grid (`state not read`): Confirm Expansion View, and
+         the next Open going on (`state the grid from confirmed`);
+      5. in an expansion of ten categories or more, a category of the first nine and one past them
+         (`the list of categories to its top|bottom first`), and whether Avenger shows it;
+      6. a preset of a category of twenty or more selected and one loaded (`… click(s) on the presets'
+         scrollbar`, the loaded one's `the name read is … — confirmed`; a Select says nothing of the
+         name since 0.14.0, F1 above), and one of another category from All;
+      7. FAV on, a star marked, FAV off; Correct open Expansion.
+      For each: what was heard, and whether Avenger shows what the page says.
+- [ ] **T3-4. Not measured, for the next Mac tests.** The picture test on a Retina capture, in the
+      views but 8 per Row, with the browser's search field open or the pointer over the header, and
+      with the shortest name ("PSY"); the categories' scrollbar points and the presets' measured pages
+      on this Avenger (the tool's tables, measured on the tool's), and how long a scrollbar click's
+      list takes to stand still (its change wait looks 2 s at most, with a still spell of 60 ms:
+      the `… clicked at … — the list moved | stood still` lines); whether a click on the category
+      shown takes its presets back to their top (the tool takes it so, and so did this module) —
+      **answered** by the avenger_control developer's correction of 2026-10-31: it does not, the list
+      stays where Avenger last had it; taken over in vps-avenger 0.16.0 (the section of 2026-10-31
+      above);
+      whether a single click on a row loads the preset (D16) — **answered** by the avenger_control
+      developer's feedback of 2026-10-26 on 0.13.0: it does not; it lets the preset be heard, and
+      the header's name stays, so Select watches no name since 0.14.0 (F1 above); and an
+      expansion the user opens in Avenger with its name unreadable is taken for the one this
+      session opened there by its place until a read names another (Correct open Expansion reads
+      the header only). And the view list's pixel rule (`Br.listSeen`): a filled change of a list's
+      size over `Pp.VIEW_LIST` with nothing changed right of it, from x 115 — no picture of the view
+      list over the grid has been seen; the log's `the view list by its pixels — …` line after a
+      Close where nothing told says what it saw.
+
+## The second Mac test of the Avenger page (2026-10-24)
+
+The second Mac test of the Avenger page (build acd8b8d, an M2 Max on macOS 26.6.1, Logic, VPS
+Avenger at 80 % on one 1920x1080 display at backing scale 1.00, three sessions in one log), with the
+maintainer's own points and the avenger_control developer's comparison report beside it. The
+findings are numbered as in the session's findings file; the report's points as R1 to R12. The
+report's reference pictures were measured locally and are never put in the repository (tests use
+synthetic numbers; comments name a picture by its file name only). The fix pass has two parts, by
+the plan's numbering: the core's (C1 to C16), with which the overlay runtime goes to 0.13.0 and
+daw-hosts to 0.3.0, and the avenger module's (A1 to A19), with which vps-avenger goes to 0.10.0 and
+vps-avenger-presets to 1.3.0. The avenger part's rest — A10's parts 3 and 6, A12's second half, A16
+and A19 — takes the overlay runtime to 0.14.0 (O:afterDialog, a page's `openLater`) and vps-avenger
+to 0.11.0. The core part, in the plan's order:
+
+- [x] **DirectML.dll ships with its terms (the maintainer's decision of 2026-10-24).** The Windows
+      package keeps `DirectML.dll` (1.15.4, from `ort`'s download of ONNX Runtime ms@1.22.0) and
+      carries Microsoft's terms for it. **Built, and held back on the local branch
+      `wip/directml-licence`** (one commit on main 93b9844): `crates/host/licences/directml/SOURCE.txt`
+      names the release (`version=1.15.4`), its NuGet package (Microsoft.AI.DirectML 1.15.4) and the
+      SHA-256 of the DLL `ort` delivers; `package.ps1` takes `LICENSE.txt` and
+      `ThirdPartyNotices.txt` from that folder into `licences\directml-LICENSE.txt` and
+      `licences\directml-ThirdPartyNotices.txt`, refuses to package — before it builds — while
+      either is missing or SOURCE.txt names no version or hash, refuses a DLL whose FileVersion is
+      another release's or whose hash is not SOURCE.txt's, and says in `licences\README.txt` that
+      the DLL is Microsoft's redistributable, Windows only, under its own terms and not the GPL.
+      Checked: `package.ps1 -NoBuild -NoZip` on a copy with placeholder terms ships both and the
+      README paragraph, and refuses no terms, another version, another hash and no hash. Held back
+      because without the two files it refuses every package, the CI's package step included.
+      **Left: the two files themselves.** They are in the NuGet package only, and downloading it
+      (nuget.org, Microsoft.AI.DirectML 1.15.4, about 30 MB) waits for the maintainer's go (the
+      plan's question 4): take `LICENSE.txt` and `ThirdPartyNotices.txt` from it unchanged into
+      `crates/host/licences/directml/` on that branch, compare its `bin\x64-win\DirectML.dll` with
+      SOURCE.txt's hash, and merge it.
+      **Merged (2026-10-24, f435c88 and c521e07):** both files are in `crates/host/licences/directml/`,
+      unchanged from the NuGet package (202 MB, not 30 MB), and its DLL has SOURCE.txt's hash.
+- [x] **The stale entry for Accessibility and Input Monitoring (finding 1).** Two sessions went by
+      with Accessibility switched on in the list for an earlier ad-hoc build, and Re-check said only
+      "Nothing has changed". **Built.** On an ad-hoc build (`codesign`'s `Signature=adhoc`, asked
+      once a process) a missing Accessibility, and an Input Monitoring that reads denied, get the
+      sentence "If it is in the list and on already, that entry is an earlier copy's: remove it
+      with the minus button, or run `tccutil reset Accessibility com.automationplatform.app` (or
+      `ListenEvent`), then quit and reopen." — in the start lines (`accessibility earlier copy`,
+      `input monitoring earlier copy`, and after the prompt's own lines), at the end of its line on
+      the Permissions page, and in Re-check now's answer once its pane was opened from its button
+      and it is still missing. Tests: `enrol.rs` (the sentence), `grants.rs` (the line and
+      Re-check). **Left:** step 1 of the Mac tester's guide (`docs/macos-test-protocol.de.txt`, not
+      in the repository; where it lives is the maintainer's choice) gets the same line.
+- [x] **Logic's file panels are no plug-in windows (finding 5).** daw-hosts' Logic entry took
+      "Load Preset..." for one, and seven VMs ran their identification in it. **Built (daw-hosts
+      0.3.0):** `axIdentifier = { ["not"] = { suffix = "-panel" } }` in Logic's macOS block (a
+      plug-in window's identifier is empty; the system's open and save panels are `open-panel` and
+      `save-panel`). Test: `overlay_mac_test2_tests.rs`, `logics_file_panel_is_not_a_plugin_window`.
+      **The Mac tester confirms** with the probe (Shift+Cmd+F9) on the open Load Preset panel that
+      its class ends in `/open-panel`, and that no `identify` line comes while it is open.
+- [x] **An application whose walk ran out of time is not walked again in that turn (finding 5,
+      R4).** **Built.** After a walk of a module's question (a search, `focusStep`, `focusWithin`)
+      ran out of its 300 ms in an application, its later questions in the same turn of the event
+      loop answer `timeout`, "the search took longer than 300 ms", at once (`budget::SlowThisTurn`,
+      `ax::slow_this_turn`, checked in `element_ask`, reset at the start of `pump_pending`), with
+      one line for the turn that skipped (`accessibility: N question(s) of modules in one turn were
+      answered 'too slow' without a walk …`). A dump is walked all the same. Documented in
+      element.md. Tests: `macos_budget` (the bookkeeping), `not_known_tests` (the wiring).
+      **The Mac tester confirms:** with Logic's panel open, no pump line of seconds.
+- [x] **The focus key's own click begins a stay (finding 9, the maintainer's decision (a)).**
+      **Built.** `host.window.recheck(opts?)` takes `opts.entered = { window, x, y }`; the round it
+      asks for hands every onFocus callback `info.entered`, with the calling module and the time,
+      and no other round does (folded rounds keep it). daw-hosts calls it in the click branch when
+      Logic reports an empty chain after its click with the window still in front, and says the
+      title. The runtime begins a stay on an empty chain in that round only, the window in front
+      the one named and the point in the binding's panel: `identify` asked, the line `[overlay]
+      '<label>': com.platform.daw-hosts's click into 'Inst 1' at x,y begins a stay — Logic Pro
+      reports no focus after it`. Any other empty chain begins none. Docs: window.md (recheck,
+      onFocus), overlay.md (the stay). Tests: `mailbox_tests.rs` (the fold),
+      `overlay_mac_test2_tests.rs` (the click begins a stay; no other empty chain does). The plan's
+      question 2 — click also when the chain is empty BEFORE the press — is not built: decided
+      only for the key's own click after a readable chain. **The Mac tester confirms:** Shift+Cmd+F6
+      in Avenger brings the overlay up at the first press, without dragging the window.
+- [x] **The page key opens the page from the plug-in window in front (M6, R5).** **Built
+      (O:addPage, case 5).** With the overlay not in front, the page key looks at the window in
+      front: a plug-in window of the page overlay's binding, with the DAW's panel in it, whose
+      `identify` says yes on that panel — asked in the key's handler, as at a stay's start — and the
+      group comes up on the panel through a hold of the key's (a held context, as a trip's arrival),
+      and the page opens. Where the keyboard is is not asked. Not for a binding without `identify`
+      or with a `control` function; never on Windows (no DAW panel there). The hold goes when away
+      ends, and at once when nothing was shown. Tests: `overlay_mac_test2_tests.rs` (the page from
+      the window; over Logic's header; identify no, another application, no identify; Windows).
+      **The Mac tester confirms:** the page key right after a click into Avenger (keyboard read as
+      nowhere) opens the page.
+- [x] **The plug-in window comes back after a dialog closes (finding 8).** **Built.** When the
+      window held first after an item of the press's menu was clicked — a dialog the item opened,
+      Logic's Load Preset panel — has gone, is listed no more, and the keyboard is in another shown
+      window of the same process that the binding's entries do not take as a plug-in window
+      (Logic's main window), the window of the press is brought back, once per press, while it is
+      listed with its class, title and size. A menu's own window closing over the main window still
+      brings nothing back, as before. Tests: `overlay_mac_test2_tests.rs` (brought back; not to
+      another plug-in window, not while the panel is listed, not once resized, not without an
+      item's click). **The Mac tester confirms:** after loading a preset in the ring's Load preset
+      dialog, the overlay is back in Avenger without Shift+Cmd+F6.
+- [x] **A frozen drawn popup is a click pending, not one the menu missed (finding 7).**
+      **Built.** `O.menuTests.drawn`'s answer carries `print`, how the popup's lines read; after an
+      item's click, a popup drawn exactly as at the click — or a reading that could not be taken —
+      is waited for, never clicked again, up to the press's bound, and `untaken` if still so then;
+      only a popup drawn again and still open is clicked again, and the click made again is the one
+      a popup frozen after it is compared with. Before any click made again, a new window of the
+      plug-in's process over the item's point (`host.window.list`, against its list taken just
+      before the item's click) is the item taken. `retries` keeps its meaning. Tests:
+      `overlay_drawn_menu_tests.rs` (frozen, then gone; frozen to the bound; frozen after a click
+      made again; a new window over the point, one listed as the click returns included).
+      `avenger_osc_macros_tests::macro_tabs_are_counted_before_a_click_and_read_after` scripted a
+      popup that does not take Delete as a picture that never changes, which is now a click pending:
+      it expects Delete clicked once and `untaken` at the press's bound, then Escape, where it
+      expected four clicks in 11 ticks. **The Mac tester confirms:** the ring's Load preset clicks its
+      item once (`[menu item] … clicked 1 time(s)`); a second click at most, if the picture of the
+      popup a Mac takes shows the pointer, which then sits on the item after the click.
+- [x] **`O:holdKeys`: keys held for the module outside a trip (for the ring's knobs, the
+      maintainer's decision (b)).** **Built (runtime 0.13.0).** `O:holdKeys{ keys, onKey, onEnd }`
+      from a control's `onActivate` while the overlay is in front: the keys (1 to 8) reach `onKey`
+      over every claim of the overlay's own — Return does not activate the focused control, a
+      control's hotkey of the same key is the hold's — the overlay's other keys work on; `true` from
+      `onKey` ends it, and `onEnd` is told once, "ended", "left" (the front left: another window,
+      the page, a disable; or, since 0.14, the overlay in front on another window it also matches,
+      a second Avenger, which the hold's keys scoped to the first would never reach) or
+      "replaced"; the keys go after it, and the overlay, still in front, takes its own
+      captures of them again, since the host keeps one capture of a key per module (a key the overlay
+      captures again while the hold stands is taken back for the hold at once). `true`, or `false` and
+      `not_in_front`, the host's capture error or `failed`. Docs: overlay.md, O:holdKeys. Test:
+      `overlay_mac_test2_tests.rs`, `hold_keys_takes_the_keys_over_the_overlays_own_and_gives_them_back`,
+      `a_hold_of_keys_ends_when_the_overlay_is_in_front_on_another_window`.
+- [x] **Large regions at 1x enlarged, and the small ladder by line (finding 4, the host part).**
+      **Built.** A region larger than 400x200 handed on as captured is enlarged three times, or
+      twice within 4 million pixels, without a crop, when the capture is at one pixel a point (a
+      scale under 1.125: a Mac's backing scale 1, a Windows monitor at 100 %; 125 % is read as
+      captured) or, on a Mac at 2x, its
+      tallest line of ink is under 16 pixels (`policy::pass_through_up`). A small region's upscale on
+      a Mac comes from its tallest line of ink (`paddle_pre::tallest_line`), not its whole block, held
+      to the same budget; `ocr-bench` hands its pictures the same way. Windows' small path is
+      unchanged (it enlarges at least three times). On Windows it costs, measured 2026-10-24 on an
+      i7-8700K in a release build: a 344x268 region 110 ms instead of 22, a 900x700 one 261 instead
+      of 58 (the enlargement 41 and 146 ms of it); the 900x700 one read 73 words instead of 31. Docs:
+      ocr.md, both blocks, with that cost. Tests: `ocr::policy`, `ocr::paddle_pre`. **Not enough
+      alone for the expansion grid:** its names are about 5 pixels tall at 80 % (6 at 100 %, the
+      report's `Avenger 80 closed.png` and `Avenger 100 closed.png`), 15 pixels three times over;
+      a crop of that grid read 2 words on Windows enlarged, none as captured. A10's regions a row
+      at a time are what read it. **The Mac tester confirms:** the trace says `handed on as
+      captured … enlarged 3x` for Avenger's List / Expansion View area at 80 % on the 1x display.
+- [x] **Look-alike letters from another script in Latin reads (finding 12).** **Built, in part**
+      (the rest in the next entry).
+      Where the language handed to Vision is written in the Latin script (CLDR's likely subtags,
+      `lang::latin_script`), a line whose best candidate holds a letter of another script
+      (`lang::non_latin_letter`, Unicode's Script property) takes the first of Vision's next two
+      candidates that holds none, with its own word boxes; otherwise the best is kept. One line once
+      a region. Docs: ocr.md, macOS. Test: `ocr::lang`. **The Mac tester confirms:** the macro names
+      read "Macro 2", "Macro 3" (the log's `letters of another script` line says which was taken).
+- [ ] **Look-alike letters: the two other ways the plan named (finding 12).** Not built: Paddle's
+      reading in Vision's place (it carries no word boxes, so a region's words would go), and a fold
+      by Unicode's confusable skeleton — `unicode-security`, which is not in the lock and would be a
+      new download; and its skeleton does not cover "т" for "r" anyway. Only if the Mac tester still
+      hears letters of another script after the candidates.
+- [x] **The Input Monitoring button says its own answer (finding 19).** **Built.** The request
+      thread posts its answer (`take_permission_answer`); the GUI's tick has the Permissions page
+      read the permissions again and say what changed, and — only where the answer was not granted —
+      the next thing to try. The press itself says nothing before the answer. Tests: `grants.rs`
+      (`answered`), the wiring test in `backend/mod.rs`.
+- [x] **No false "post-event access DENIED, restart it" (finding 20).** **Built.** The post-event
+      check and Accessibility both decide (`post_click::PostAccess`): "denied" with Accessibility
+      granted is a disagreement, logged as one, and no refusal; a `via = "post"` click is refused
+      only when both say no; the line is said again whenever the state changes; no line says
+      restart. Docs: input.md. Test: `macos_post_click`.
+- [x] **Three log lines (findings 26, 27, 28).** **Built.** The page's "on top at its centre: NO"
+      names the window there (on a Mac its number, owner and level; on Windows its handle and pid);
+      the pump's line counts a Mac's subscriptions to an application's notifications on their own
+      (`subscribing to applications' notifications N`); and `[host] quitting — the tray's Quit` (the
+      module window's Quit, the quit key, Command-Q in a page) as the window loop ends. A signal
+      ends the process without that line: there is no signal handler. Tests: `instance.rs` (the way
+      out), the quit test in `lib.rs`.
+- [x] **The event tap on its own run loop (finding 5, R4: keys not captured during a stall).** The
+      maintainer decides whether it goes in now (the plan's question 3). Decided and built on
+      2026-10-30: "The second Mac tester's log (2026-10-30)", F1, at the top.
+- [ ] **The focus guard while VoiceOver moves through the page (finding 29).** Only if the tester
+      confirms that VoiceOver jumped back while moving through the page (findings' question 14).
+      Not built.
+
+The avenger part, in the plan's order:
+
+- [x] **A1. The fixed Retina factor.** The project's pixels per pixel of the picture are the zoom's
+      scale over the factor (read/picture.luau, `pl.t`): one on a Mac at any zoom and backing
+      scale, where a fixed factor of two counted every box four times over. **The Mac tester
+      confirms:** the reads' "(the project's N of M …)" counts are a box's pixels at 1x.
+- [x] **A2. The oscillator count after a Mute (finding 1).** The dots are counted in every colour
+      Avenger draws them — playing, silenced by a Mute, under a Solo — off one grid over their band
+      and the pixels of its lit cells only, as parts; a part cut by the band's edge is dropped, and
+      a count is taken only where every dot lands on a tab's place for that count (within a quarter
+      of a step), never where a tab's name says more. Where the dots give none: the count of the
+      page's new **Confirm OSC Count** (Settings; the tool's action_confirm_osc_count), kept for the
+      preset read until another name is read, by the window the page keeps its values by (on Windows
+      the DAW's, not the plug-in's own child window), else the preset database's for a preset placed
+      by its words, never by similarity — each marked as such on the page. Tests in
+      avenger_osc_macros_tests.rs. **The Mac tester confirms:** with an oscillator muted, and with
+      one soloed, the strip still reads ("strip: N oscillators by their spacing"); Confirm OSC Count
+      fills in where it does not.
+- [x] **A3. The knob reader re-validated.** Every pixel of a ring, measured from the pixel's
+      corner as the tool does, off its grid's lit cells' pixels (equal to the tool's reading on all
+      33 Sliders pictures): one grid for the three macro knobs and one for the oscillator's three,
+      so the page key waits for two, not six. A ring the picture does not hold whole is not read —
+      a window below the screen's edge cut the macro knobs'. **The Mac tester confirms:** Level,
+      Pan, Transpose, Fine Tune, Random Pitch and the macro amounts read as Avenger shows them, at
+      100 % and at 200 %.
+- [x] **A4. The selected tab: one stands out, the rest are alike.** The darkest strip is the
+      selected tab only where it leads by 5 and by at least the others' spread. **The Mac tester
+      confirms:** "darkest selected: … by …, the others within …" names the tab shown.
+- [x] **A5. Reads taken during a redraw.** An action's read after its click that shows a redraw
+      (the Drums tab no longer read selected after a drumkit's step) is no answer: looked on from
+      (src/act.luau, `holds`), and at the bound "VPS Avenger was still redrawing; what it shows now
+      was not read". **The Mac tester confirms:** Back and Next of the drumkit say the kit, never
+      "the Drums tab is not selected".
+- [x] **A6. The Drums tab: names, Back and Next (finding 5).** The names' column from 271 and the
+      kit's Back and Next at (616, 224.5) and (623, 224.5) (`Drum SQ/Avenger 100% Pattern On.png`);
+      the names read with the tab, a row whose name was not read said as that; Back and Next named
+      "Previous/Next drumkit" or "Previous/Next sequence" by the mode. **The Mac tester confirms:**
+      Previous steps back as Next steps on, in both modes; the slots' names read.
+- [x] **A7. DRUM SQ's selected pattern.** The pattern whose two brightest rows lead its median row
+      by 20 or more, every other's by at most half of that: on the `Drum SQ/Pattern Chain/…`
+      pictures the selected one 37.8 to 71.5, the others 6.3 to 15.3 (the letter in every box),
+      0.40 of it at most. **The Mac tester confirms:** the "sq rows" lines name the
+      pattern shown.
+- [x] **A8. DRUM SQ's LENGTH.** Set from the page by a double-click (64) and a drag to the steps
+      asked, and said "set, not read": its text is not read. **The Mac tester confirms:** Length
+      set lands on the steps asked.
+- [x] **A9. The sample editor's tab.** Told by its caption: every pixel of each caption's box read,
+      the mean of its brightest 3 %, the selected one's the brightest by 10 or more (186 to 201
+      against 159 at most on the `Sample Editor/Avenger 50% …` pictures, 15 apart at the least with
+      the corner 2 points off; 217 against 199 at 95 %). Points every second or third pixel, and the
+      mean of all its text pixels, led by 2 to 8 only. **The Mac tester confirms:** "editor:
+      the tabs' captions …" names the tab shown.
+- [x] **A10. The expansion browser (findings 2 and 4), its parts 1, 2, 3 and 5.** Open or closed
+      from the header's name (X.NAME_TEXT): a name of the catalog's or Avenger's own list read there
+      is that expansion open; nothing drawn there (the host's `blank`) is the grid — this Avenger
+      draws an icon where the view's label was. Something drawn there that no name is read in
+      (`none`, a name the recogniser missed, or a header too large for the host's crop, from 165 %
+      on a Mac) settles nothing: the area decides then. On the grid the view is the one stored: a
+      new module setting, "8 per Row" by default, stored as set by Set Expansion View once the list
+      takes the choice, or by the page's new **Confirm Expansion View**, and shown as "set",
+      "confirmed" or "as stored", never as read. The area is read only where neither the header nor
+      a label settles it. FAV from the star column, only while an expansion reads open: on where a
+      star is drawn — a marked one light, an unmarked one dim (with FAV on and nothing marked it
+      still reads on) — off where none; a star is looked for in the middle of its box, which the
+      selected, lit row does not reach (with the corner 1.5 units off it reaches 0.06 to 0.14 into
+      the next row's whole box, and read FAV on). A category's faded initials ("AR" behind "Arp")
+      are dropped before it is placed. The page key's calibration pictures gain
+      `browser-<zoom>pct.png`, and `browser-unsettled-…` where nothing settled it. Close clicks
+      where an expansion reads open, and where nothing tells (below, A10 part 3's last case); never
+      where the browser reads closed. A view stored as set or confirmed and then changed in the
+      settings dialog or reset is "as stored" from then on. **The Mac tester confirms:** the log's
+      "the header reads '…' — … open" and "the header reads no name"; opening an expansion, loading
+      an expansion preset, Close, FAV and a star; Set and Confirm Expansion View. The third Mac test
+      read the header `none` over the grid, its crop reaching the tiles' outlines; since then the
+      crop ends above them, the area and the columns are not read, and a picture test and the
+      user's word decide where the header does not (above, T3-3).
+- [x] **A10, part 3's last case: Close where nothing tells whether an expansion is open — the
+      maintainer's decision.** **Built.** Where neither the header nor the area tells, Close is
+      clicked as the tool clicks it (src/actions/browser.luau, `B.close_expansion`'s `unsure`), the
+      browser read again after the change, and then the view list the click may have opened on the
+      grid is looked for where it is drawn (`Pp.VIEW_LIST`) (`B.listAfterClose`). **Since the
+      maintainer's correction of 2026-10-25 by its pixels, never as text** (`Br.listSeen`): its place
+      and the browser right of it, profiled off the picture before the click (src/act.luau's
+      `pictured`) and off one after it; seen where a filled change of a list's size came over its
+      place and nothing right of it changed — an expansion that closes changes the whole browser.
+      Seen, it is closed by a click on its field, as a left opener's popup is, and seen gone after a
+      change wait: "no expansion was open; the view list the click opened is closed again", the grid
+      posted in the view stored; still there, "…, and it is still open". Not the drawn test armed on
+      that click: where the click closes an expansion, the grid redrawn under the list's region
+      would read to it as a popup that never goes — which the browser right of it tells apart.
+      Readings only, each bounded by a change wait; nothing clicked where the browser reads closed.
+      Tests: `avenger_browser_tests.rs` (`close_where_nothing_tells_closes_the_view_list_its_click_opened`,
+      and the nothing-tells case of `no_view_is_chosen_and_no_expansion_closed_where_the_header_says_otherwise`:
+      the open expansion closed). **The Mac tester confirms:** with the header unreadable, Close on
+      the grid says no expansion was open and leaves no list open (the log's `the view list by its
+      pixels — …`).
+- [x] **A10, part 4: one text region per row.** The grid's tile rows, the categories and the
+      presets each read as a region per row, so the host crops and enlarges them. **Obsolete
+      (2026-10-25, the maintainer's correction after the third Mac test):** nothing below the
+      browser's header is read as text any more — the lists are the preset database's and the
+      places the tool's tables (above, T3-3).
+- [x] **A10, part 6: opening by position where the names are not read.** **Built.** Where the
+      grid's words name no expansion, Open goes by place, as the tool does (`B.byPlace`): the page's
+      index into the list it was posted (the roster; Avenger's own list is gone), the view read or
+      stored, and the tool's page tables, ported into src/tables/pages.luau (its
+      `_expansion_list/8/6/5/4/3_page_starts`, `_expansion_8_visible_start`,
+      `_expansion_page_for_index`, `_click_expansion_page_scroll`, `expansion_cell_pos`,
+      `expansion_list_cell_pos`, `expansion_scroll_pos` and `expansion_list_scroll_pos`). The grid
+      is taken to the page by the tool's clicks on its scrollbar, each followed by a change wait — a
+      click at a point that moved nothing is not made again there; where its page is not known this
+      session, its top first; the page placed is kept by window, and forgotten where the grid is
+      moved by its words and where the header does not confirm the one asked (another, none, the
+      grid unchanged), so the next Open takes the grid to its top first again rather than click the
+      same wrong tile. Then the tile is clicked at the tool's point, and **the header's name
+      confirms it**: another name, that expansion is closed again and said so; none, said as the
+      names path says it. Two deviations, each said in the file: a grid of one page is not scrolled,
+      and a short last page is moved to the area's bottom only where the grid scrolls at all.
+      Tests: `avenger_browser_tests.rs` (`a_grid_whose_names_are_not_read_opens_by_place_confirmed_by_the_header`,
+      `the_tools_page_tables_place_an_expansion_and_the_scrollbars_clicks`). **The Mac tester
+      confirms:** with the grid's names unreadable (80 % at 1x), Open Expansion opens the one chosen
+      on a later page of Complete; the log's `placed by its place …` and `the scrollbar clicked at
+      …`. The third Mac test never reached it (the state's gate refused first); since then every
+      Open goes by place, and a category and a preset row too (above, T3-3).
+- [x] **A11. The lists exactly as the tool offers them (finding 3).** Factory Standard, Complete
+      (the tool's 124), and the tool's two personal rosters by their names, Nyhdroe and Joyman — the
+      maintainer's decision of 2026-10-24, the one exception to naming a person; every other roster
+      stays out. The converter's allowlist, the data module 1.3.0 (`rosters` added, format 1), the
+      setting and the page; an expansion a roster lists without data is kept and marked "no presets
+      in the database". **The Mac tester confirms:** Expansions List offers the four, and each
+      shows its expansions.
+- [x] **A12, its first half: a Reset after each knob.** Reset level, Reset pan, Reset transpose,
+      Reset fine tune, Reset random pitch and Reset macro 1 to 3, the tool's separate buttons: a
+      double-click (the right button for Pan and Random Pitch), then the read. **The Mac tester
+      confirms:** each resets its knob and says the value read. The third Mac test: from a value off
+      the default none did — two plain clicks, both of click state 1 — and "unchanged" did not say
+      whether one had been needed; the host's double-click and the answer by the default since
+      (above, T3-1 and T3-2), to be confirmed there.
+- [x] **A12, its second half: the knob held with Page Up and Page Down, Return confirming.**
+      **Built (the maintainer's decision: exactly as avenger_control).** Return on Level, Pan,
+      Transpose, Fine tune, Random pitch and Macro 1 to 3 runs the page's own gesture
+      (src/amount.luau, one implementation: `Am.run` for a trip, `Am.hold` for the ring) with the
+      runtime's `O:holdKeys` for Page Up, Page Down, Return and Escape: the strip and the knob
+      pictured, the knob pressed and held (the right button for Pan and Random Pitch), the tool's
+      sentence behind the screen reader ("Please press Page Up or Down to set the volume of OSC 1.
+      To Confirm, press Return.", "… the amount of the Cutoff Slider …"), each key one move of a
+      point times the factor within the tool's travel, Slider.wav at the limit; Return lets go and
+      the knob is read after a change wait and said ("Volume 100 percent", "…, unchanged", "Volume
+      cannot be read now"), Escape lets go ("Cutoff 40 percent, unchanged", or "Cutoff let go, not
+      read" after moves). The overlay's other keys work on: Tab moves, and the press of another
+      control that would click Avenger — the ring's, and the header's ◀, ▶, MENU's items, Zoom,
+      Undo and the redo list (`Ring.stillWorking`) — says it is still working on the last press and
+      clicks nothing, since a click with the knob's button held would drag the knob; the overlay
+      leaving the front, or coming up on a second Avenger window, lets go once and says nothing. The
+      tool's Reset buttons are the first half. Test: `avenger_osc_macros_tests.rs`,
+      `the_rings_knobs_turn_with_page_up_and_page_down_and_return_confirms`. **The Mac tester
+      confirms:** Return on Level, Page Down twice, Return: the knob moves and its value is said;
+      Return on a ring button activates it again after (the core part's step 10).
+- [x] **A13. The ring says a busy press.** "<control>: still working on the last press", once a
+      press, without cutting into speech; everything the ring says is in the log ("[avenger] [ring]
+      said: …"). **The Mac tester confirms:** fast presses of Oscillator are said, never dropped
+      in silence.
+- [x] **A14. The last name read is kept only while it holds.** The reads place no name once the
+      preset may have changed with nothing read since (main.luau, `lastName`). **The Mac tester
+      confirms:** after a Load the ring no longer places "Init Preset".
+- [x] **A15. MENU's file items and its popup.** Load preset and Save preset as are clicked once
+      (`retries = 0`), from the ring and from the page: Avenger's popup stays drawn while the
+      dialog opens. Kept with the core part's wait on a frozen popup (above): a click that is
+      followed and still finds the popup so at the press's bound is given up, and the popup closed
+      by a click on MENU, which would land in the dialog. MENU's popup is looked for from 240.
+      **The Mac tester confirms:** one click of Load's row (one `choosing item` line, no `clicked
+      N time(s)`), and the popup found whole.
+- [x] **A16. The ring's Load says the loaded preset.** **Built (runtime 0.14.0, `O:afterDialog`).**
+      The runtime's new general wait for a press of the overlay's own outside a trip: the dialog
+      that comes next — a window of the application of the overlay's own window (the one in front,
+      or the window the press was made in where a choice's onDone comes while the overlay holds its
+      place over the press's menu or the dialog, or as it leaves the front for the dialog: retries
+      at their default), other than that window, in front at the call or after, whether the overlay
+      holds its place over it or leaves the front for it; not the press's menu held before its
+      item's click, nor the window its item was clicked in — then the overlay in front again on
+      that window, then
+      `fn(o, true)`; `fn(o, false)` when no dialog came within 8 s; dropped where the overlay comes
+      up on another window after it, or another wait begins. Docs: overlay.md, O:afterDialog. The
+      ring's Load preset and Save preset as call it in their item's onDone, then watch the name as
+      the page's Load does (watchName, settled as there) and say "Load preset: <name>", "…: the
+      preset name cannot be read now", or with no dialog seen "… — no file dialog was seen". Tests:
+      `overlay_mac_test2_tests.rs` (`after_dialog_waits_for_the_dialog_an_item_opened_and_the_plugin_again`,
+      `after_dialog_in_a_choices_on_done_notes_the_window_of_the_press`,
+      `after_dialog_does_not_take_the_presss_own_menu_window_for_the_dialog`),
+      `avenger_osc_macros_tests.rs` (`the_rings_load_preset_says_the_preset_loaded_after_its_dialog`).
+      **The Mac tester confirms:** the ring's Load preset, a preset loaded in Logic's panel: "Load
+      preset: <name>" once Avenger is back (the log's `[menu] 'VPS Avenger': a dialog came forward —
+      'Load Preset...'` and `… is in front again after the dialog`).
+- [x] **A17. A part off the screen is said as that.** "the macros are below the screen; move the
+      plug-in's window up" — by the page's error region, the ring's controls and every action's
+      refusal; past the right edge alike. **The Mac tester confirms:** with the window low on the
+      screen, the page and the ring say which part, and moving the window up brings it back.
+- [x] **A18. A Mute under a Solo.** Avenger lights every other tab's Mute while a Solo is on, as
+      a Mute pressed: those are said "silenced by OSC 1's Solo", never on, on the page and by the
+      ring. **The Mac tester confirms:** Solo on OSC 1, OSC 2's Mute is said silenced.
+- [x] **A19. The page key's second.** **Built (runtime 0.14.0, a page's `openLater`).** The
+      runtime's page takes a later answer from `open`: with `openLater = true` in O:addPage's spec,
+      `open(o, answer)` may return at once and the show waits for `answer()` — `answer(false)`, or
+      `false` returned, shows nothing — the place checked again then; a key pressed again before it
+      makes the earlier answer too late; nothing bounds the wait. Docs: overlay.md (O:addPage, "A
+      later answer"; Where a hook runs), building-a-page.md. The page's key asks the picture's 26
+      questions at once with callbacks and, beside them, the text read of the regions that need
+      none of their answers — the preset's name, the browser's view and header, the macro tabs'
+      captions and names, the central tabs' captions (key `vps-avenger page`); the rest — the OSC
+      tabs', the drum slots' and the sample browser's names — and the knobs' two grids in the last
+      answer's handler, then the state and the show (read/open.luau, page.luau). A press while
+      another's read is out reads afresh, and only the latest answer shows. Initialize's read in a
+      trip is waited for as before. The area's read was already gone where the header settles the
+      browser. Tests: `overlay_page_tests.rs` (`open_later_shows_the_page_when_its_answer_comes`),
+      `avenger_page_tests.rs` (`the_reads_of_one_picture_give_the_tools_state_keys`: 26 asked at
+      once, the first text read beside them, nothing posted in the key's handler;
+      `one_press_at_a_time_and_a_page_is_not_shown_after_the_user_moved_on`;
+      `a_press_a_disable_dropped_shows_nothing_and_the_next_press_reads_again`). Not measured: what
+      it saves on a Mac. **The Mac tester confirms:** the page key's `[page] … open answered N ms
+      after the key` and the `[read] … the questions N ms and the first text read M ms beside them`
+      line, against the second test's 0.91 to 1.06 s.
 
 ## The first Mac test of the Avenger page (2026-10-14)
 
@@ -320,14 +2394,33 @@ them:
       moves between steps. With 5 built: Size, Load, Initialize and the redo list from the ring and
       from the page with Calibrate ticked, and the log and the calibration folder sent back; with
       slice 5, its own steps ("What the Mac tester confirms for slice 5", VPS Avenger's page).
-- [ ] **7. Follow-ups of 2a (not built).** (a) The host's busy quarantine: when a focus read is
+- [ ] **7. Follow-ups of 2a ((a) built).** (a) The host's busy quarantine: when a focus read is
       skipped or fails for it, arm one focus round for when it ends (`BUSY_PENALTY`, ax.rs), as
       `arm_recheck_ladder` (queue.rs) places its last rungs past it — a bound on looking, so the
       visit to the DAW's chrome that 2a's residual leaves unseen is read once the DAW answers.
+      **Built (2026-10-24, package 14):** `window_focus_chain` arms one focus round for the end of
+      the quarantine wherever its read is skipped for it or fails into it — the front application
+      skipped, its focused element's read failing, no window in front while it is quarantined, a
+      link's read failing (`ax::focus_after_busy`, from the same entry `is_busy` compares with) —
+      and the drain runs it with the ladder's rungs, in one round (`queue::arm_after_busy`). One
+      round, the latest replacing it; an application that goes on not answering fails the round's
+      read too, which arms the next, so it is asked every five or six seconds while something
+      reads the chain (the quarantine's own rate, no cap). It repeats so too while the application
+      answers everything but one read of the chain, failing that one so each time — its focused
+      element's read while a drawn plug-in view has the keyboard, if the error Logic answers there
+      (not logged yet) is `CannotComplete`, or a remote view's link whose `AXParent` always fails so:
+      a focus round, with every overlay's `_recheck` and `watchStay`, every five or six seconds for
+      as long as the keyboard stays there (the review, 2026-10-24). Decide whether to cap it — one
+      round per stretch of not answering — once the Mac session has said which error that is.
+      window.md (focusChain "Read again when the quarantine ends", onFocus macOS) and overlay.md's
+      residual say so; pinned in backend/mod.rs
+      (`a_mac_focus_read_met_by_the_quarantine_is_read_again_when_it_ends`). The Mac session
+      confirms it with a visit to the DAW's chrome while the DAW is busy.
       (b) daw-hosts' focus key on an empty chain after focusing a Logic plug-in window says "could
       not tell" and does nothing (l.2102-2106): it could at least ask the overlays to look again.
       (c) An overlay never begins on an unreadable chain, so a reload with the keyboard already in
-      Avenger's view comes up only at the first readable round (l.1946-2140). (d) Kontakt's
+      Avenger's view comes up only at the first readable round (l.1946-2140). Kept so (decided by
+      the maintainer on 2026-10-24, triage: beginning would claim keys on a guess). (d) Kontakt's
       `control` functions read with callbacks too (kontakt detect.luau) and still call
       `host.window.recheck`; they could take `again` as a third argument. (e) l.2321: the first
       page trip's ◀ after the page opened gave up unchanged, possibly a swallowed first click
@@ -344,7 +2437,7 @@ them:
       after it begins none: the overlay is back only at the next readable round, as in (f). (i) A
       header read that answers nothing, half an answer or no factor does not call `again` (on
       purpose: re-asking at once would spend the 8 nils), so after a click with the chain empty it
-      waits for the next evaluation.
+      waits for the next evaluation. By design (decided by the maintainer on 2026-10-24, triage).
 
 ## CI without macos-14 (2026-10-16)
 
@@ -454,6 +2547,150 @@ into the changelog with that release.
   and its `profile ×…` clause, which counted the reads made on the event loop; and on Windows two
   reasons of `fallback = "none"`, `it is still opening` and `this turn of the event loop already
   waited its share for it`, which only a read on the event loop could get.
+- **A failure is an error value with a code, not a sentence** (2026-10-19, the typed-errors series;
+  docs/api/errors.md).
+  - Every call that answered `nil`, `false` or `{}` and a sentence now answers the same first value
+    and an error value, `{ code, message, detail? }`. It is read-only. `tostring` and `..` give its
+    message, which is the old sentence word for word, and `host.log.info` and `host.speech.output`
+    take it as it is.
+  - Callbacks get it in the same place, and a text reading's `error` is one.
+  - Compare `err.code` with a constant of the new `host.errors` (`host.errors.NOT_READY`). The
+    overlay runtime adds `O.errors`, and a page has `platform.errors`.
+  - Code that compares the second value with a string, such as `why == "not ready yet"`, no longer
+    matches, and says nothing. Code that only tests it, logs it or concatenates it keeps working.
+    `string.find(why, …)`, `why:find(…)` and the other string functions raise for it, and so do
+    `string.format("%s", err)` (write `%*` or `tostring(err)`) and `assert(ok, err)` (write
+    `tostring(err)`). A module that depends on the overlay runtime is not protected by its version:
+    dependencies are lower bounds.
+  - A partial answer has a value and an error: a dump's list so far (`list, err`), a hotkey claim
+    not held now (`id, err`), a page in front over the rectangle it was to avoid (`true, err`).
+    page:show's `"over the rectangle to avoid"` note is now that error, code `too_large`, with the
+    same words.
+  - New answers where there were none: `page:focus`, `host.window.focus` and `host.speech.use` say
+    why; `page:post`, `host.input.send`, `host.input.post` and `host.sound.play` answer `true` or
+    `false, err`; `host.input.post` on Windows reports a refused post; `host.gamepad` reports a
+    watcher that stopped after starting or has no XInput; the page's `platform.post` answers
+    `{ ok: true }`, or `{ ok: false, error }` with `too_large` for a message past 1 MiB;
+    `host.ocr.resolveLanguage` answers `nil, err` where it answered `nil` — `not_ready` while the
+    recognition languages are not known yet, `unavailable` when no language here reads the tag.
+  - On a Mac, two text readings that read `"none"` and were only logged now read `"failed"`: pixels
+    that could not be read back (`failed`, `the picture could not be read back`), and a request the
+    text recogniser refused (`refused`, `the text recogniser refused the request: …`).
+  - Returned now instead of raised: a page whose module was reloaded (`show`, `prepare`, `post`); a
+    file `screen.save` or `saveMarked` could not write; the snapshot and template budgets, for every
+    region form; `host.gamepad`'s watcher failing to start; `host.keys.capture` without the hook or
+    the tap, which then registers nothing; `host.input.post` and `send` for a key the layout does
+    not type; `host.hotkey.register` for a combination the system keeps or has no key code for;
+    empty corners in `host.ocr.recognize`; a template or sound file outside the module's package.
+  - Raised now instead of returned or silent: `host.settings.onChange` for a key never defined;
+    `O:pageKey` for a spec that is not a string; `O:chooseMenuItem` on an overlay without menu
+    tests; `host.sound.play` for a missing sound inside the package.
+  - `onClose` is `onClose(how, err)`: `how` is still `"user"` or `"failed"`, and an error value
+    comes beside `"failed"`.
+  - `host.keys.check`'s `no-keycode` is now `no_keycode`.
+  - The overlay runtime (0.11) answers error values: `O:chooseMenuItem`, now `false, err` at the
+    call too, and its `onDone`; `O:inPlugin`; `O:pageBack` and `onBack`; `O:pageKey`;
+    `trip:handOver`; `trip:afterMenu`; `O:stillHere`; `O:toScreen` and `O:toScreenRect`;
+    `O.doubleClick`, now `cb(ok, err)` (both clicks are made for no window, so neither is refused
+    today); the calibration and capture methods; `onGiveUp`. `onEnd` is
+    `onEnd(o, trip, how, info, err)`, `how` one of `ended`, `done` and `given_up`, with the
+    give-up's error value fifth. The 0.10 words are these codes now (each entry's Errors in
+    docs/api/overlay.md has every message):
+    - chooseMenuItem and onDone: `inactive` is `not_in_front` (or `moved_on` after the press's
+      reads), `unplaced` and `busy` stay, `refused` is `outside` or `covered`, `due` is `no_menu`,
+      `closed` and `covered` stay, `untaken` is `refused`, `no submenu` is `no_submenu`, `unfit
+      submenu` is `unfit_submenu`, `unfollowed` is `not_ready`, and `key`, `left`, `press` and
+      `moved` are `moved_on`; `no tests` raises.
+    - inPlugin and pageBack: `busy` and `gone` stay, `not in front` is `not_in_front`, `nothing
+      held` is `not_found`, `declined` is `refused` or host.window.focus's own error.
+    - onGiveUp: `another application` is `moved_on`, `key` is `cancelled`, `page closed` is
+      `closed`, `gone` and `failed` stay, `not in front` is `not_in_front`, `outranked` is `taken`.
+    - handOver: `not in front` is `not_in_front`, `busy` stays, `refused: …` is host.keys.capture's
+      own error.
+    - pageKey: `parse` and `tap` are `invalid`, `reserved` is `taken`, `no-keycode` is
+      `not_supported`, `a control's hotkey` is the new `clash`, `refused: …` is
+      host.hotkey.register's own error.
+  - `host.arbiter.winner` is documented as returning the claim's handle, which it always did.
+
+- **Every `host.input` call that acts answers `true` or `false, err`** (2026-10-24, the typed
+  errors' follow-ups). `move`, `drag`, `scroll`, `text`, `mouseDown` and `mouseUp` answered nothing
+  and answer `true`, or `false` and an error value where Windows did not take the input or put the
+  pointer there, or a Mac would not make an event; `click` through the input and `send` answer those
+  too on Windows, where they were always `true`. A `mouseDown` that is not made no longer counts as
+  held (`host.input.held()`), and a `mouseUp`, `click` or `drag` that is not made leaves a held
+  button held; a `click` or `drag` whose press Windows took and whose release it refused twice
+  answers `the button is still down` and puts the button in `held()`. Code that tested `== nil`
+  after them reads `true` now.
+- **A Mac's `host.element` answers `nil` and why** (2026-10-24), as Windows has since 2026-10-12: an
+  application that did not answer a read, one not asked for 5 s after it, and a walk stopped at its
+  bound that found nothing answer `nil, err` — `find` too, where it answered `false` — and a dump its
+  list and the reason. A walk past its 300 ms or 5 s stops there now. On Windows a question whose
+  automation object or condition cannot be made answers `nil` and `failed`, where it found nothing.
+- **A Mac's text read whose content crop cannot be drawn is `"failed"`** (2026-10-24), with the
+  error `the picture could not be drawn for the recogniser`, where it was `"none"`.
+- **The overlay runtime 0.12.1's answers** (2026-10-24, the thirty answers). A `trip:handOver`
+  refused because the plug-in is not in front answers the error value the trip's `onGiveUp` is
+  handed: `moved_on` where a window of another application is in front, which was
+  `not_in_front`. Code that returns on `NOT_IN_FRONT` alone goes on with a trip given up already;
+  test `trip.live`. `O:calibrationCrop` answers `false, err` (`not_in_front`) on an overlay that is
+  not active, where it cropped from the origin it last had. `O:calibrationVerify` answers
+  `nil, err` (`not_found`) for a crop never written, where it raised.
+- **Messages that changed, their codes as they were** (2026-10-24, the thirty answers). A missing
+  audio device's is `no audio output device`, the audio system's words in `detail`, where they
+  followed it (`no audio output device: …`). A Mac's hotkey handler that would not install says
+  `…; no global shortcut works until it is installed, which the next refresh tries again`. The
+  overlay runtime's region function's three name the field without backticks (`its region
+  function raised: …`). The "cannot wait here" messages and the timer's line name the callback's
+  error `err` (`function(snap, err) … end`).
+- **A window matcher with a mistake in it raises** (2026-10-24, the thirty answers).
+  `host.window.find`, `findAll` and `test` check the whole matcher at the caller's line, as
+  `onTrigger` does, and `onTrigger` checks the keys now as well as their types: a matcher that is
+  not a table (`host.window.find: the matcher is a table, not a string`), a key no matcher has at
+  any level — a `class` at the top level, a misspelt `titel`, `{ equals = … }` in a field matcher —
+  and a key of the wrong type raise. They matched every window, or nothing, without a word: a string
+  matcher, a string `app` and a misspelt key constrained nothing. `test` raises for a `win` that is
+  not a table. A matcher with extra fields of its own raises: the overlay runtime (0.12.1) and
+  daw-hosts (0.2.3) test a DAW entry without its six fields (docs/daw-hosts.md), so an entry with
+  another raises at its first test, and a module that tests an entry itself takes `daw.matcher(entry)`.
+- **Answers that changed** (2026-10-24, the thirty answers). `host.window.controls()` without
+  `win` lists the window the epoch's `host.window.active()` names, where it asked the system again
+  at every call, so in a poll it can be a window that has left the front since. On Windows
+  `host.window.ownsPoint` answers `false` for an id that names no window, where it answered `nil`,
+  which reads as permission, so the overlay runtime's `covered` (0.12.1) and VPS Avenger's say
+  `…, or its window is gone`; and `host.element.stateProbe` with an empty `name` takes any element
+  of the type, as on a Mac, where it took only an element without a name. `host.input.post` on the
+  build for other systems answers `false, err` (`not_supported`), where it answered `true` and
+  posted nothing, and raises for a key name that is not one, as everywhere, where it answered
+  `true`.
+  `host.input.send` turns over `host.inputEpoch()` only when a key event went out — not when it
+  raises, or answers `false` with nothing sent — and after the send rather than before it.
+  `host.ocr.resolveLanguage` on the build for other systems answers `nil, err` with
+  `not_supported` (`no text recogniser on this platform`), where it answered `unavailable`. On
+  Windows `host.input.click` given a `window`, through the system's input, answers `false, err`
+  (`denied`) when the program of the window it goes into runs with higher rights, where it
+  answered `true` and Windows dropped the click. `host.hotkey.register` answers `nil, err`
+  (`taken`, `… is Automation Platform's own key, …`) for the application's own reload or quit
+  combination, on every platform, where it made the claim — and on Windows took the key from the
+  application. `host.tryRequire` answers `nil` for a data dependency nothing in the module's VM
+  declares, where it handed over its data.
+- **Calls that raise for a mistake they let pass** (2026-10-24, the thirty answers).
+  `host.keys.release` given the token of a capture another module holds raises (`… is a capture
+  of module '…'; a module releases only its own captures`), where it released that capture; and
+  so do `host.arbiter.setMatching` and `unregister` given another module's claim (`… belongs to
+  module '…'; …`), where they moved the slot or withdrew it. `host.require` raises for an id
+  nothing in the module's VM declares, its data path too (`required module '…' is not a declared
+  dependency: …`), where it handed over any loaded module's data. `host.settings.set` raises for
+  NaN (`must be a number, not NaN`), which passed `min` and `max`; `host.settings.define` raises
+  for a key of `opts` other than `label`, `min`, `max` and `oneOf`, a value of another type, a NaN
+  bound, a `min` above the `max`, a bound on a setting that is no number and a `oneOf` on one
+  that is no string, or one with an entry that is not a string, keys beside its list or no entry.
+  Each was ignored but three, which were taken: a number `label` as its digits, a `min` or `max`
+  string that reads as a number as that number, and number entries of `oneOf` as their digits; an
+  empty `oneOf` set no choices, and the keys beside its list were dropped. In a page,
+  `platform.post` throws a `TypeError` for a value `JSON.stringify` writes no text for — a
+  function, a symbol — where it answered `{ ok: true }` and on a Mac the application ended. On the
+  build for other systems `host.hotkey.register` raises for a spec that does not parse, as Windows
+  and a Mac do, where it answered `nil, err`.
 
 ## Implementation
 
@@ -512,7 +2749,7 @@ into the changelog with that release.
       against the same control, with the reasoning written beside it. Worth looking there first
       for anything wx-or-native-control shaped: guessing in front of a blind tester costs his
       time, and a search costs mine.
-- [ ] **Module manager follow-ups:** CLI/IPC control surface; a **native macOS/GTK checkbox path** (`TVS_CHECKBOXES` is Windows-only — non-Windows currently shows no checkboxes). Out-of-process only for the untrusted-native-FFI tier. See [docs/module-runtime-and-lifecycle.md](docs/module-runtime-and-lifecycle.md).
+- [ ] **Module manager follow-ups:** CLI/IPC control surface; ~~a **native macOS/GTK checkbox path** (`TVS_CHECKBOXES` is Windows-only — non-Windows currently shows no checkboxes)~~ (the native macOS checkbox list is built, gui.rs:453-470 and 718-735; GTK means Linux, which comes later — triage 2026-10-24). Out-of-process only for the untrusted-native-FFI tier. See [docs/module-runtime-and-lifecycle.md](docs/module-runtime-and-lifecycle.md). The CLI/IPC surface is deferred by the maintainer on 2026-10-24 (triage): not before the first release; if wanted later, `reload <id>` over the existing instance pipe (S-M).
   - Lifted out of the completed entries below, where they were easy to lose:
   - [x] **Hotkey conflicts are resolved at registration only** — fixed 2026-09-03, and the
       entry understated it. The skipped registration was not merely inactive: `host.hotkey.register`
@@ -579,6 +2816,9 @@ into the changelog with that release.
   - [ ] **Application-side hotkey remapping — the feature the conflict actually points at.**
       Not urgent; written down while the reasoning is fresh. The user should be able to move
       a module's key rather than choose between two modules.
+      Deferred by the maintainer on 2026-10-24 (triage): after the first release, then as the first
+      core feature (L): it is the documented answer to screen-reader key conflicts, its UI a dialog
+      offered on the conflict itself.
       - The shape: the host already records every claim — `hotkeys` holds the spec, the
         owning module and whether it is live, and `refresh_hotkeys` already knows who lost to
         whom. So it can offer "module A wants Ctrl+Win+Alt+F8, which module B is using" and
@@ -605,8 +2845,8 @@ into the changelog with that release.
         `host.keys.describe`. What is left is the remap itself, and handing the remapped spec
         back to the module (from `register`) so the runtime announces that one instead.
 
-  - [ ] **`rollback_to` still has the active-overlay `onDeactivate` gap** that `purge_module` fixed for reload — it applies on uninstall and on a failed load.
-  - [ ] **Versioned dependencies: no version SELECTION.** Install fetches the default branch's latest, so a `>= x.y` constraint is checked at load but never used to choose what to fetch; reload does not re-verify constraints; and the `"id >= x.y"` syntax is undocumented in the module.toml docs.
+  - [x] **`rollback_to` still has the active-overlay `onDeactivate` gap** that `purge_module` fixed for reload — it applies on uninstall and on a failed load. Obsolete: uninstall no longer uses `rollback_to` (it calls `apply_enabled`, lib.rs:5933-5935), and `rollback_to` now gives everything back (lib.rs:2009-2077), triage 2026-10-24.
+  - [ ] **Versioned dependencies: no version SELECTION.** Install fetches the default branch's latest, so a `>= x.y` constraint is checked at load but never used to choose what to fetch; reload does not re-verify constraints; ~~and the `"id >= x.y"` syntax is undocumented in the module.toml docs~~ (documented now, docs/module-package-format.md:44 and 68 — triage 2026-10-24). Version selection is deferred by the maintainer on 2026-10-24 (triage): not before the first release; meanwhile `install_tree` could say when the latest does not satisfy a range (S). The reload's re-check stays open, as build work.
   - [x] **Hotkey conflict detection (bd53d02):** a cross-module global-hotkey clash is detected at registration (parsed `(vk,mask)` compare via `key_spec`, order/case-stable) and surfaced in the accessible no-TTS dialog naming both modules + the combo; first-come keeps it, the later module stays loaded with that binding inactive. An OS rejection (another app holds the combo) is reported distinctly; a malformed spec fails loudly with the real parse error. Captured-key duplicates are intentionally NOT flagged (window-scoped overlays legitimately share Tab/Return). Adversarially reviewed. **Follow-up:** dynamic re-resolution — a skipped/disabled binding doesn't activate when the owner is later disabled (needs a restart), and `apply_enabled`'s re-register on enable doesn't conflict-check/surface (silent). Conflicts are registration-time only.
   - [x] **In-place module reload (235f92d):** a "Reload" button rebuilds the selected module's VM in place from its source dir (edit a dev module + reload, no app restart, no loss of other modules' state). `populate_vm` (the VM build, extracted + shared with load) + `purge_module` (single-index registration teardown — like `rollback_to` but `== idx`, no vector truncation; fires an active overlay's `onDeactivate`) + `reload_module` (re-read manifest BEFORE purge so a broken manifest leaves the running module intact; store snapshot/rollback on a failed rebuild; fresh VM under the same index). Refreshes the row's settings/dependencies/label; a failed reload tells the user the module is now inactive. Adversarially reviewed (MEDIUM findings folded in). **Follow-ups:** live cascade to *dependents* (they hold a copy of the code in their own VM → still need a restart; = the "live hot-reload on update" item below); `rollback_to` (uninstall / load-failure) still has the active-overlay `onDeactivate` gap that `purge_module` now fixes.
 - [x] **Module crash protection + accessible error dialog (runtime callbacks):** a faulting module's callback — a Lua error OR a re-raised Rust panic — no longer takes down the app or sibling VMs. The hotkey / key / timer (one-shot + recurring) / window-trigger (activate + focus) / settings-`onChange` / arbiter dispatch all run through `call_guarded`/`guard` (`catch_unwind` + Lua-error capture, `crates/host/src/lib.rs`); the concrete Luau error (mlua's message + traceback where present) is logged **and** surfaced — attributed to the faulting module id — in the manager's accessible no-TTS dialog (`modal_message`; see [[accessibility-native-controls]]). The tick that shows it is re-entrancy-guarded (modal dialogs run a nested wx loop), and the dialog is deduped per (id, context) and reset on enable/disable so a fixed-and-retried module re-surfaces. Unit-tested (catches both a Lua error and a Rust panic) + adversarially reviewed (re-entrancy / dedup-flood / borrow-safety fixes folded in).
@@ -614,7 +2854,7 @@ into the changelog with that release.
 - [x] **Versioned dependencies (min-version constraints, 9ce375b):** a `module.toml` dependency may carry a space-separated semver requirement (`"com.x.y >= 1.2"`; a bare id is unchanged + backward-compatible). `module-manifest::dep_id`/`dep_constraint` split a spec; at LOAD the resolved dependency's version is verified against the requirement (`check_dep_version`) — an unsatisfied one fails the load with a clear error (`module 'A' requires 'B' >= 1.2, but the loaded version is v1.0`), a non-semver req/version is logged + skipped. The id-based machinery (`host.require`, sibling resolution, the install/uninstall graph) consumes the stripped ids stored on `Module`/`InstalledModule`. Verified headless (impossible constraint fails, satisfiable loads) + unit-tested (parser + version check). **Follow-ups:** install fetches the default-branch latest (no constraint-driven version *selection*); reload doesn't re-verify constraints; document the `"id >= x.y"` syntax in the module.toml docs.
 - [x] **Version-based update detection (6ed6860):** `registry::update_available` now compares the upstream `module.toml` `version` (semver) to the installed version — only a version bump signals an update; commits *between* releases no longer do. Falls back to the commit-SHA comparison when either version isn't valid semver. The CLI + the tray Updates list show the `vX → vY` transition. (Install still fetches the latest by SHA; only the signal changed. Added the `semver` crate.)
 - [x] **Live hot-reload on update (no restart):** updating or reloading a module now rebuilds its **transitive dependents** too, in dependency order, without a restart. A code module's source is copied into each dependent's VM when that dependent is built, so rebuilding only the changed module left every dependent running the OLD copy — which is why the manager used to say "restart to apply". `registry::reload_order` (pure + unit-tested, incl. a cycle) sorts the affected modules so a dependent is always rebuilt AFTER the dependency whose code it copies; `reload_module_tree` walks that order and reports per-module success/failure (a dependent that fails to rebuild is left inactive and named, rather than aborting the cascade). Wired into both entry points: the Reload button and the update flow, which now reloads in place instead of asking for a restart. The TODO's stated blocker ("needs a per-module unload that re-indexes") turned out not to apply — `reload_module` rebuilds in place under the SAME index, so nothing is dropped from the index-keyed vectors. ✓ (2026-07-26)
-- [ ] Finalize the host's license (currently the placeholder `GPL-3.0-or-later`; a permissive one might be more flexible for a module ecosystem).
+- [ ] Finalize the host's license (currently the placeholder `GPL-3.0-or-later`; a permissive one might be more flexible for a module ecosystem). Deferred by the maintainer on 2026-10-24 (triage): GPL-3.0-or-later stays (it is no longer a placeholder), perhaps with a stated exception for modules that only use `host.*`; decided before outside contributions arrive.
 - [x] **Packaging bundles the screen-reader clients** (already done; the entry was stale).
       `package.ps1` copies `nvdaControllerClient64.dll`, `SAAPI64.dll` and `DirectML.dll`, and
       **throws** naming any that is missing, with what each one costs — because every one of
@@ -680,7 +2920,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
   - Verified by running it: on Windows all three OCR regions return nothing, `ownsPoint`
       answers `true` inside and `false` outside, and the strip search finds 26 flat regions
       where the first version — searching the full window width — found none at all.
-- [ ] **`window_owns_point` on macOS: the obvious implementation is a trap.** Reaching for
+- [x] **`window_owns_point` on macOS: the obvious implementation is a trap.** Reaching for
       `CGWindowListCopyWindowInfo` costs no new FFI, no new permission and no coordinate
       conversion, and it answers **the wrong question**: what is *drawn* at a point, not what a
       click would *hit*. Clicks are posted by location, so the window server's hit test decides
@@ -696,6 +2936,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       enabled `objc2-app-kit` features and would go into both manifests, it needs a
       `MainThreadMarker`, and its `NSPoint` is **bottom-left** where everything else in that
       backend is top-left.
+      Done: e5b4440, NSWindow's hit test (backend/macos/ax.rs:1410-1460), triage 2026-10-24.
   - Two things any implementation must not do, both found by checking a draft rather than by
       running it. It must never turn an entry it could not parse into a verdict about a
       different window — skipping an unreadable window answers from whatever lies behind it,
@@ -706,13 +2947,15 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
   - Also blocked on this: `Entry.window_id` is **always 0** today — nothing interns a real one
       — and `ffi::ax_window_id` and `ax::window_id` are both dead code with no callers. Either
       would have to start being filled in first.
-- [ ] **Most of the untested list is not a testing job at all — it is blocked.** Scroll, drag,
+- [x] **Most of the untested list is not a testing job at all — it is blocked.** Scroll, drag,
       `editable`, `typingWhen` and the stepper are used by exactly one module, `ik-on-ear`,
       which declares `supported_os = ["windows"]`. No module that loads on a Mac can reach any
       of those code paths, so nobody can exercise them there however willing. `Overlay:watch`
       is the same in practice: its callers are `addHotspotToggle` and the stepper, and the only
       overlay that activates on a Mac is sforzando, built entirely from OCR read-outs and OCR
       buttons. These come off the list when a macOS-reachable overlay uses them, not before.
+      Obsolete: VPS Avenger runs on Macs and uses steppers, `O:watch`, scroll and drag; only
+      `editable` and `typingWhen` remain Windows-only, triage 2026-10-24.
 - [x] **The blank-region guard is on both platforms now** (2026-08-31). macOS had noticed the
       identical fact — one flat colour, nothing to crop to — logged it at *trace*, asked TCC
       whether it was a permission problem, and handed the rectangle to Vision anyway.
@@ -757,7 +3000,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       window returned `'1'`, `'2'` and `'0%'` as tokens of their own, so the second OCR engine
       does NOT have to become cross-platform for that reason. What the same session left open
       is narrower and is the next item.
-- [ ] **PB RANGE reads nothing at the value 1 in sforzando standalone; POLY. at 1 reads
+- [x] **PB RANGE reads nothing at the value 1 in sforzando standalone; POLY. at 1 reads
       fine.** Reported by the tester, and the module predicted it about itself: its macOS
       region for the pitchbend field `{576, 38, 607, 60}` was flagged in its own comment as
       "the one most likely to want a nudge", because the probe's box for RANGE overlapped
@@ -765,11 +3008,14 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       the recogniser. One probe of the standalone with PB RANGE set to 1 settles it — a state
       the tester CAN produce, through our own menu — and no log line for it exists yet,
       because the overlay logs a read's timing, never its text.
-- [ ] **Do Qt object names survive into `AXIdentifier`?** The strings the Kontakt and
+      Done: the region starts at 569 now (sforzando main.luau:45-56), and the tester confirmed it in
+      the second macOS session, triage 2026-10-24.
+- [x] **Do Qt object names survive into `AXIdentifier`?** The strings the Kontakt and
       Komplete Kontrol modules navigate by (`FileTypeSelector`, `WhatsNewScreen`) reach
       Windows through Qt's Windows accessibility provider; the macOS bridge is a different
       one. If they do not survive, those modules need a different anchor on macOS. The
       accessibility dump answers it.
+      Done: answered no in the third macOS session, triage 2026-10-24.
 - [x] **The macOS key vocabulary: keep the Windows one** (2026-08-20). **Superseded on
       2026-09-22** by the maintainer's decision that a spec's modifiers are roles, the Qt way:
       on a Mac `Ctrl` is Command, `Alt` Option, `Win` Control (see "Modifiers are roles, the Qt
@@ -851,7 +3097,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       a module can load cleanly on Windows for weeks and fail on the first real launch. The
       macOS job now runs the packaged app headless once and fails on "did not load", and
       `modules/**` is in its trigger list.
-- [ ] **The VoiceOver transport is unmeasured, and the measurement has to answer one thing
+- [x] **The VoiceOver transport is unmeasured, and the measurement has to answer one thing
       first** (2026-08-19): does `output` return when VoiceOver has the text, or block until
       the phrase has been spoken? If it blocks, per-line time is speech duration and NO
       change of transport buys anything — not a kept-compiled `NSAppleScript`, not a raw
@@ -863,6 +3109,8 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       Length-independent and over ~100 ms → build the direct Apple Event**, with the codes
       read from the `sdef` the tester is being asked for, on the existing worker thread,
       sent with `sendEventWithOptions:timeout:`.
+      Done: measured at 0 ms for 50 lines ("The VoiceOver transport is free", below), then rebuilt
+      as a direct Apple Event, triage 2026-10-24.
   - Ruled out on evidence, not taste: **`NSAppleScript` is not usable here.** objc2 binds
     `executeAndReturnError` / `executeAppleEvent:error:` as returning a NON-optional
     `Retained<…>`, while the real API returns nil on script error — objc2 0.6.4 panics on a
@@ -922,7 +3170,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
     `native_checkboxes::same()` always answered `false`.
   - Still to confirm on a Mac: the six questions U1–U6 (per-row state, whether one utterance
     carries name AND checkbox, whether Space actually toggles).
-- [ ] **Left standing after the adversarial review** (2026-08-13), each because the fix
+- [x] **Left standing after the adversarial review** (2026-08-13), each because the fix
       wants a measurement more than it wants a decision:
   - `focus_step` can in the worst case cost thousands of cross-process round trips per Tab
     press — it re-enumerates the ring on every step, which is a Windows-side invariant, and
@@ -939,9 +3187,13 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
     subscribing no longer sits in front of the answer the user is waiting for. It buys
     nothing for the switch happening now — it is about noticing the next change. Still six
     round trips, still once per application, but off the critical path.
+  - Done: the walk has time limits (ax.rs:130, 143), `focus_step` has a budget (ax.rs:3506), and the
+    inset was measured (28 pt, the ReaHotkey port's prerequisites), triage 2026-10-24.
 - [ ] **Developer ID + notarisation.** Ad-hoc signatures change on every rebuild, so every
       test build a tester receives asks for its permissions again. Survivable for testing,
       not for release.
+      Deferred by the maintainer on 2026-10-24 (triage): yes (the Apple Developer Program, and
+      signing and notarisation in the macOS CI job), before the first public release only.
 
 - [x] **The UIA tree walk was six process crossings per element** (2026-08-31). Measured on a
       53-element JUCE window: `uia_raw_dump` cost **211 ms**, because it asked the target for
@@ -1081,12 +3333,20 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       closing it only hides it (`gui.rs`). So nothing ends, and the window is hidden. A logout
       waits on this application; whether macOS then cancels the logout or ends the process is for
       a Mac to show. For a VoiceOver user that is a restart that stalls. The tray's Quit, File >
-      Quit and Command-Q are not affected. wxdragon 0.9.16 has no binding for
-      `wxEVT_QUERY_END_SESSION`. One way: `NSWorkspaceWillPowerOffNotification`, observed beside
-      the other NSWorkspace notifications in `backend/macos/system.rs`, sets a flag that makes the
-      window's close handler quit (`begin_quit`, `exit_main_loop`) instead of refusing. Windows
-      asks every top-level window to close at a logout as well (`wxApp::OnQueryEndSession`,
-      `src/msw/app.cpp`); whether it is held there too is not looked at here.
+      Quit and Command-Q are not affected. wxdragon has the bindings since 0.9.19 (the lock holds
+      0.9.23 since 2026-10-25; this said 0.9.16 had none): on macOS `app.on_should_terminate`
+      (`Fn() -> bool + Send`) and `app.on_will_terminate`, which once registered replace
+      wxWidgets' own `OSXOnShouldTerminate` and `OSXOnWillTerminate` (`WxdApp`, cpp/src/app.cpp
+      of wxdragon-sys) — the first is the step that asks the module window to close; on Windows
+      `app.on_query_end_session` and `app.on_end_session`, bound on the application object, which
+      is where wxMSW sends the query (`wxTheApp->SafelyProcessEvent`, src/msw/window.cpp). So the
+      crate's hook comes first; the other way, `NSWorkspaceWillPowerOffNotification` observed
+      beside the other NSWorkspace notifications in `backend/macos/system.rs`, would set a flag
+      that makes the window's close handler quit (`begin_quit`, `exit_main_loop`) instead of
+      refusing. Windows asks every top-level window to close at a logout as well
+      (`wxApp::OnQueryEndSession`, `src/msw/app.cpp`); whether it is held there too: "A logoff does
+      not get that far" under "The tray icon left behind on Windows after the quit key" at the top
+      (read in the sources, not seen).
 - [ ] **The neural recogniser around macOS 13.3.** Microsoft builds 1.22 for 13.3, and the
       application does not open the library on an older macOS at all (`RUNTIME_MACOS` in
       `backend/paddle_ocr.rs`; the log says "not available" with the version, and Vision reads
@@ -1099,6 +3359,58 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       `links = "onnxruntime"` in the whole project, across every target, so the Mac's `ort` is the
       same version as Windows'. The way on: both together to rc.13, the Mac with its `api-22`
       feature; rc.13 needs Rust 1.88.
+      The Windows package's ONNX Runtime notices go along (since 2026-10-24, package 13):
+      `crates/host/licences/onnxruntime` holds those of the release ort-sys 2.0.0-rc.10 links, and
+      `package.ps1` and a test refuse another ort-sys in Cargo.lock until its own notices and
+      `SOURCE.txt` are there.
+      **Tried and held back** (2026-10-26, the maintainer's decision). Package 2 moved both
+      platforms to 2.0.0-rc.15; that work is on the branch `wip/ort-rc15` (d0a6790; CI run
+      40248138435 green on 87004a2), not on main. Held back because pyke's Windows builds from
+      rc.11 on target x86-64-v3: the review disassembled the static initialisers of the ms@1.31.0
+      onnxruntime.lib rc.15 links and found 336 AVX instructions in 82 of them, which run before
+      `main`, where rc.10's ms@1.22.0 has none. So on a processor without AVX (the Atom-based
+      Celerons and Pentium Silvers Windows 11 supports: N4500, N5100, N6000; Core-based Pentiums
+      and Celerons before Alder Lake) the application would end at start with 0xC000001D and an
+      empty log. It brought users nothing else, and Windows' recogniser measured slower in that
+      run (the session 220 ms, was 128; 320-pixel inputs 25 to 27 ms, were 20 to 21; one run
+      each), with every reading the same. What the branch learned, for the next try:
+      - rc.11 made `GraphOptimizationLevel::Level3` ONNX Runtime's layout level 3, which 1.22
+        refuses; `All` is the old meaning.
+      - At `api-22` `ort` gives every builder a device-selection policy, and Microsoft's 1.22 for
+        macOS lists no CPU device for it ("No CPU based execution providers were found"), so no
+        Mac session is made; `api-21` sets none and keeps ONNX Runtime's own CPU provider.
+      - Microsoft's 1.23.2 is the last universal2 archive (macOS 13.4); 1.24 and later are arm64
+        only, so the Intel Macs stay on 1.22 or 1.23.
+      - `ort::init_from` drops `dlopen`'s own words from its error (libloading keeps them as the
+        source); the branch's `load_failure` adds them back.
+      - rc.14 is the first release whose `copy-dylibs` works under Rust 1.100's build-dir layout
+        (the item below).
+      The way on, when wanted: Microsoft's own onnxruntime.dll on Windows too, loaded at run
+      time as on the Mac (`load-dynamic`, `ort::init_from`); it chooses its kernels by processor
+      at run time, so no AVX floor. The session uses the CPU alone, so DirectML.dll and its
+      licence would leave the package. It needs Microsoft's archive, which waits for the
+      maintainer's go: onnxruntime-win-x64-1.22.0.zip (72,368,545 bytes, no digest on its
+      release) for the Mac's 1.22, or onnxruntime-win-x64-1.31.0.zip (82,887,349 bytes,
+      sha256:3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195), both from
+      https://github.com/microsoft/onnxruntime/releases.
+- [ ] **Rust 1.100 has come: Windows CI is pinned to 1.99.1 (2026-11-14).** GitHub's stable
+      became 1.100 on 2026-11-09, and the first Windows run on it (43529461007) failed before
+      compiling the host: rc.10's `copy-dylibs` goes three levels up from OUT_DIR, which in
+      Cargo's new per-unit layout (`<profile>/build/<package>/<hash>/out`) is `<profile>/build`,
+      so it places DirectML.dll there and then panics on `<profile>/build/examples`
+      (ort-sys build.rs:126, "The system cannot find the path specified"). Cargo keeps no way
+      back to the old layout. `windows-build.yml` now installs 1.99.1, the toolchain of the last
+      green run; the Mac job stays on stable (`load-dynamic`, it copies nothing). This PC breaks
+      the same way at its first 1.100 build, so it stays on 1.99 until one of the ways above is
+      taken (Microsoft's onnxruntime.dll loaded at run time, or rc.14 or later once the AVX floor
+      is settled); then the pin goes. Written before it came: ort 2.0.0-rc.14's notes: under the v2
+      build-dir layout, test executables no longer see the DLLs `copy-dylibs` places, and
+      Windows' test executables import DirectML.dll; rc.10, which main stays on, predates that
+      fix. Look again when the toolchain moves: if Windows' tests stop finding DirectML.dll, that
+      is the cause, and the way above (or rc.14 or later) is the cure. Also: Windows CI does not
+      cache `%LOCALAPPDATA%\ort.pyke.io`, so every run fetches pyke's archive again
+      (`ORT_CACHE_DIR` is a build-time variable an `actions/cache` keyed on ort-sys's version
+      could use).
 - [ ] **The dylib on a tester's Mac: first start, translocation, quarantine.** Whether the bundled
       dylib loads in a download opened with its quarantine flag still set, and after "Open
       Anyway": it may stay in quarantine. Does loading then fail quietly — the log's "not
@@ -1127,10 +3439,11 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       never warms — is for the bench's `paddle-first:with-vision` row to say.
 - [ ] **The fast level's first pass in a cold process, and the fast level and the recogniser after
       pauses**: on the CI's Macs from the next run, on the Air from its session.
-- [ ] **Revision 2: not taken for the lone digit** (2026-10-03: the recogniser answers it, by
+- [x] **Revision 2: not taken for the lone digit** (2026-10-03: the recogniser answers it, by
       Windows' rule); `rev2-tight` and `rev3>rev2` stay in the bench for comparison. Apple lists it
       as deprecated from macOS 15; macOS 26.6.2 still offers it. Its trial in a process of its own
       stays. macOS 12 has no revision 3, and the application reads with revision 2 there already.
+      Done: a recorded decision of 2026-10-03, nothing left, triage 2026-10-24.
 - [ ] **The counts from real sessions** — who answered each read, the recogniser's readings beside
       the ladder's, and where a fast pass ran beside the ladder, the fast level against both — the
       Mac's counterpart of O15. An Intel Mac's agreed answers meet no accurate pass in a session,
@@ -1189,14 +3502,42 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       against the plug-in's value range and against what Windows.Media.Ocr and the recogniser read
       (`tools/ocr-fixtures/real.toml`); `k8-voices` is misread by both Windows recognisers, and
       today's ladder on a Mac may well misread it too (a warning in CI).
-- [ ] **Licences in the Windows package**: ONNX Runtime linked in and the model embedded, without
+- [x] **Licences in the Windows package**: ONNX Runtime linked in and the model embedded, without
       their notices (`package.ps1` ships the GPL text and prism's). A task of its own.
-- [ ] **The bench's rounds**, set after the first CI run of this size so that the Intel Mac stays
+      **Built (2026-10-24, package 13).** `package.ps1` ships `licences\onnxruntime-MIT.txt`,
+      `onnxruntime-ThirdPartyNotices.txt`, `paddleocr-model-Apache-2.0.txt` and
+      `paddleocr-model-NOTICE.txt`, the names a macOS package gives them, with a paragraph in
+      `licences\README.txt`, and refuses to package, before it builds, when one of them is
+      missing. ONNX Runtime's two files are kept in `crates/host/licences/onnxruntime`, since
+      `ort`'s download carries neither: Microsoft's, unchanged, from the tag v1.22.0, the release
+      ort-sys 2.0.0-rc.10 links (`ms@1.22.0` in its `dist.txt`). `SOURCE.txt` there names that
+      ort-sys; `package.ps1` and a test (`backend/paddle_ocr.rs`) refuse another one in
+      Cargo.lock. Built before package 2 rather than after it for that reason: an `ort` update
+      now has to bring the notices of its ONNX Runtime along. Checked: `package.ps1 -NoBuild
+      -NoZip` with placeholder binaries ships the four and refuses a missing notice, a missing
+      `SOURCE.txt`, one without its version, another ort-sys and a Cargo.lock without one, and
+      takes a Cargo.lock with CRLF.
+- [ ] **`DirectML.dll` goes out without its licence** (found 2026-10-24, package 13). The Windows
+      package carries `DirectML.dll` 1.15.4 beside the executable, from `ort`'s download, for the
+      second OCR engine. Its terms are Microsoft's "Microsoft Software License Terms" for DirectML,
+      the `LICENSE.txt` of the NuGet package Microsoft.AI.DirectML 1.15.4 (nuget.org shows it):
+      copies may be distributed in applications, for use on Windows and Xbox only, and Microsoft's
+      notices may not be removed. Neither that text nor its third-party notices are in
+      `licences\`, and `ort`'s download has neither. Whether a GPL-3.0 package may carry the file
+      at all, and on which terms, is for the maintainer to decide; then `package.ps1` ships the
+      text beside the others, or the file goes.
+      **Decided 2026-10-24:** the DLL stays, and its terms go with it. The change that has
+      `package.ps1` take them from `crates/host/licences/directml/` and check the DLL against
+      `SOURCE.txt` there waits for the two files from the NuGet package (see "The second Mac test of
+      the Avenger page").
+- [x] **The bench's rounds**, set after the first CI run of this size so that the Intel Mac stays
       under 30 minutes (`Plan::speed_pictures`, `samples`); every section prints its time. The CI
       job's limit is 45 minutes until then. The pipeline's verdicts lean on the engine's control
       (`prod-b`), which runs in another section at another time: should the pipeline's verdicts
       look noisy, a control of its own (prod under another name, about a minute more) is the next
       step.
+      Done: the Intel ocr-bench leg took about 22 minutes in run 40051316448, under the 30-minute
+      goal; lowering `timeout-minutes` from 45 to 35 is optional, triage 2026-10-24.
 - [x] **`paddle_pre::fold`'s dashes** (decided 2026-10-03): every dash U+2010 to U+2015 and the
       minus U+2212 are one hyphen, the en dash U+2013 among them — the form Vision is likeliest to
       give for a minus. A value's minus comes out of either recogniser as any of them, so a Vision
@@ -1208,22 +3549,73 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       measuring thread's priority now)? — the Apple-silicon recognise thread's counted fast pass,
       made after the answer (5 to 12 ms on the arm64 runners), and whether the debug pictures'
       limits (8 a region, 64 regions and 32 MiB a list, two lists) suit a test round.
-- [ ] **Name the neural recogniser's model exactly.** `crates/host/models/NOTICE.txt` says what is
+- [x] **Name the neural recogniser's model exactly.** `crates/host/models/NOTICE.txt` says what is
       known: an English recognition model of PaddleOCR's PP-OCR mobile series, converted to ONNX
       with paddle2onnx from a PaddlePaddle 3 program (its graph's names say so). Which model, and
       from which release, was not recorded when it came in (2026-06-21); the notice should say.
-- [ ] **wxDragon on wxWidgets 3.3.4 — look regularly** (2026-10-11): 3.3.4 gives VoiceOver better
+      **Done (2026-10-24, package 13).** It is PaddleOCR's `en_PP-OCRv5_mobile_rec`, which came
+      with PaddleOCR 3.2.0 (2025-08-21), in the ONNX conversion that `monkt/paddleocr-onnx`
+      publishes on Hugging Face: its `languages/english/rec.onnx` has this file's SHA-256, and its
+      `dict.txt` and PaddleOCR's `ppocrv5_en_dict.txt` are both ours byte for byte, compared by the
+      digests Hugging Face and GitHub list, without downloading the model; the model's name is in
+      that folder's `config.json`. NOTICE.txt says so, with both digests, and a test
+      (`ocr/paddle_pre.rs`) holds the two files to them. Which revision of PaddleOCR's model was
+      converted the conversion does not say, and its `config.json` gives opset 11 and a height of
+      32 where the graph has 14 and 48.
+- [x] **wxDragon on wxWidgets 3.3.4 — look regularly** (2026-10-11): 3.3.4 gives VoiceOver better
       names on macOS. As of 2026-10-11 wxdragon-sys 0.9.22 on crates.io and wxDragon's main branch
       still build wxWidgets 3.3.3, and this application is on 0.9.16. Where to look: the newest
       wxdragon-sys on crates.io, and `WX_VERSION` in the build script (`build.rs`) of
       AllenDang/wxDragon. Once it is 3.3.4: update, and hear on a Mac whether the module manager's
       controls are named.
 
+      **Taken** (2026-10-25, wip/deps step A): wxdragon 0.9.23 (crates.io, 2026-10-15), whose
+      build script pins wxWidgets-3.3.4.zip (47,309,846 bytes) by its SHA-256. The application had
+      been on 0.9.16, which builds wxWidgets 3.3.2, not 3.3.3. Two changes came with it, both in
+      gui.rs: since wxWidgets 3.3.3 (#26270) a checkbox on Windows is named by its label, so the
+      `set_name` beside each checkbox is gone; and since wxdragon 0.9.23 (#238) a handler that a
+      nested event loop calls again is skipped, with a warning in the log, so the tick opens no
+      dialog itself any more and stops its own timer while a page is built. Also dropped for the
+      crate's own: the key codes (`WXK_SPACE`, `WXK_ESCAPE`) and the module window's check of the
+      destroy event's object. The hearing is the two items below.
+- [ ] **Live (Windows with NVDA, and the next Mac session): the tick's dialogs on wxdragon
+      0.9.23** (built 2026-10-25, none of it can run in a test). The install and update reviews and
+      their result messages ("Installed", "Updated", "Modules") are opened by `later`, a one-shot
+      timer, right after the tick that asked; a page's build runs with the tick's timer stopped
+      (`without_ticks`). To hear: while a review is open a module's hotkey still works, and the
+      quit key ends the review and then the application; a second start while an "Installed" or
+      "Updated" message is open brings the window forward; a module's page still opens the first
+      time it is shown; and the log has no `[dep:wxdragon] warn: Re-entrant invocation of
+      rust_event_handler_trampoline skipped`, after a page's build too — such a line names a
+      nested loop inside a handler that is not known yet. With NVDA as well: the Application
+      settings checkboxes and those of a module's Settings… still read their labels without
+      `set_name`, and the Installed tree reads, ticks and refuses Space as before (wxWidgets 3.3.3
+      and 3.3.4 changed its colours and its label-edit focus, src/msw/treectrl.cpp).
+      **Heard on Windows with NVDA** (the maintainer, 2026-10-26, build 6f9cd48), all fine: with a
+      review open the modules' hotkeys work, and the quit key ends the review and then the
+      application; the "Installed" and "Updated" messages; the Application and module settings
+      checkboxes read their labels without `set_name`; the Installed tree reads, ticks and refuses
+      Space. His log has a review open 29 s with 1,845 pump iterations inside it, and no
+      `Re-entrant invocation` line. **Left:** a second start while a message is open, a module's
+      page opened for the first time on 0.9.23 (the log then checked for that line after its
+      build), and the Mac half in the next Mac session.
+- [ ] **macOS: the module manager's fields named by the text before them** (wxWidgets 3.3.4, read
+      in the sources 2026-10-25, not heard). A native control with no label of its own, made right
+      after a StaticText, gets that text as its accessibility title (src/osx/window_osx.cpp,
+      `MacPostControlCreate`): the settings dialog's number, text and choice fields, the review's
+      text, the Terminal-line field on the Permissions page, the Browse tab's search box, and the
+      Installed list by its heading. Hear with VoiceOver whether each is named, and that no
+      checkbox or button takes the paragraph before it as its name: a control that has a title
+      already is skipped (`HasAccessibilityTitle`, src/osx/cocoa/window.mm), and a checkbox's or a
+      button's title is set before that check, which should cover the Application settings
+      checkboxes after the previous one's help text and the Permissions page's buttons after
+      their lines.
+
 ## Documentation
 
 - [x] **API-version-specific, web-based documentation:** a versioned **Docusaurus** site in `docs-site/` renders `docs/` — the guides plus the `host.*` API reference in `docs/api/` — with a version switcher (first snapshot `versioned_docs/version-0.1.0`) and a GitHub Pages deploy workflow (`.github/workflows/deploy-docs.yml`). Includes the step-by-step **[Building an overlay](docs/building-an-overlay.md)** tutorial, written because the vocabulary (cell, overlay, layer, slot, landmark) had grown faster than anything explained it. ✓
-  - [ ] **Single Source of Truth:** the API reference is still written by hand, so it can drift from the implementation. Generate what can be generated from the capability catalog / host-API surface.
-  - [ ] Cut a new docs version on each `engine_api` bump, so a module author reads the reference for *their* target version rather than the newest one. **The premature 0.1.0 snapshot was removed** (2026-08-31): it had been cut when the site was set up, before any release and before `engine_api` had ever moved, so the dropdown offered two stands of the same version and the archived one had quietly stopped being true — 14 overlay entries against the live 25, 6 UIA entries against 12, missing `O:watch`, `O:addStepper`, `O:group` and `O.layer` entirely. A version gets frozen when somebody is actually running it.
+  - [x] **Single Source of Truth:** the API reference is still written by hand, so it can drift from the implementation. Generate what can be generated from the capability catalog / host-API surface. Decided by the maintainer on 2026-10-24 (triage): covered by `api-index.py --check` and check-docs.ps1; generated prose would lose the behaviour the docs pin down.
+  - [ ] Cut a new docs version on each `engine_api` bump, so a module author reads the reference for *their* target version rather than the newest one. **The premature 0.1.0 snapshot was removed** (2026-08-31): it had been cut when the site was set up, before any release and before `engine_api` had ever moved, so the dropdown offered two stands of the same version and the archived one had quietly stopped being true — 14 overlay entries against the live 25, 6 UIA entries against 12, missing `O:watch`, `O:addStepper`, `O:group` and `O.layer` entirely. A version gets frozen when somebody is actually running it. Deferred by the maintainer on 2026-10-24 (triage): 0.1 is frozen at the first release, then a version is cut on every bump.
   - [x] **Every API entry has a worked example, the way AutoHotkey's reference does** (2026-08-31). Not a
         signature restated in prose but the call in use, in a `luau` block, taken from a real
         module where possible so it moves when the module does. Asked for on 2026-08-31, and it
@@ -1269,6 +3661,9 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       documentation (for example `docs = "<url>"` in `module.toml`); the module manager offers to
       open it when a module has one; it is hosted wherever the module's author likes, for instance
       on GitHub Pages from the module's own repository.
+      Deferred by the maintainer on 2026-10-24 (triage): after the release; then a `docs =
+      "https://…"` field (in module-package-format.md), the runtime's docs as a section versioned by
+      `com.platform.overlay`, a native "Open documentation" button, and the link in discovery.
 
       To discuss: (1) the field's name and form: a URL only, a package-relative path for
       documentation shipped in the package and readable offline, or both; (2) what moves out of this
@@ -1510,9 +3905,9 @@ reported by a test, because none of them fails loudly.
 
 ## Further open points (from the feasibility study)
 
-- [ ] Define hard **performance/footprint budgets** (hotkey latency in ms, baseline RAM, default binary size) — study §10.2.
-- [ ] Clarify **macOS distribution/MDM details** (Developer ID/notarization flow, possibly PPPC profiles for enterprise) — study §10.4.
-- [ ] Work out the **native-FFI security model** (out-of-process sandbox per OS, trust store/signature flow, macOS FFI policy) — study §11.1–11.2.
+- [ ] Define hard **performance/footprint budgets** (hotkey latency in ms, baseline RAM, default binary size) — study §10.2. Deferred by the maintainer on 2026-10-24 (triage): when taken up, three numbers: hotkey to speech at 50 ms or less on Windows, warm; baseline memory with the shipped modules; package size, with a CI warning above 10 % growth.
+- [ ] Clarify **macOS distribution/MDM details** (Developer ID/notarization flow, possibly PPPC profiles for enterprise) — study §10.4. Deferred by the maintainer on 2026-10-24 (triage): it goes with "Developer ID + notarisation" (before the first public release); a PPPC profile only when an MDM user asks.
+- [ ] Work out the **native-FFI security model** (out-of-process sandbox per OS, trust store/signature flow, macOS FFI policy) — study §11.1–11.2. Deferred by the maintainer on 2026-10-24 (triage): until a module needs native code.
 
 ## ReaHotkey port — prerequisites & tooling
 
@@ -1525,9 +3920,11 @@ Foundation: [docs/reahotkey-port-analysis.md](docs/reahotkey-port-analysis.md).
       session and surviving a rebuild under the local signing identity. Original text
       follows. macOS TCC onboarding (Accessibility + Screen Recording, Input Monitoring only with CGEventTap). **Hotkey strategy per VOCR:** registered hotkeys via Carbon `RegisterEventHotKey` + context scopes → **no** CGEventTap/Input Monitoring/silent-disable needed. CGEventTap + health watchdog (`tapIsEnabled`/`tapEnable`) only if suppression/remapping/hotstrings are required. Permission persistence across self-updates (stable team/bundle ID). Study P0-2 + P0-9.
 - [x] **Overlay calibrator (Windows):** armed with `AUTOMATION_PLATFORM_CALIBRATE=1` and captured (not registered), so the keys belong to whichever overlay is ACTIVE — the only thing that can answer where its own controls land, since the coordinate frame (origin, frame offset, `rawOrigin`, landmark anchoring) is its own. **Ctrl+Alt+Shift+S** writes a screenshot of the coordinate window with a crosshair on every control plus the pixel read there, and logs the active window, every control in enumeration order with the chosen origin marked, and the origin's named accessibility elements; **+T** crops a template around the focused control straight into the module; **+V** counts that template's matches. It replaced a workflow of three-to-six rounds of throwaway diagnostics per coordinate, and the roster/tree half exists because a wrong ORIGIN is invisible in a list of coordinates — they are all faithfully wrong together. ✓ (2026-07-27)
-  - [ ] The macOS counterpart, once there is a macOS backend to calibrate against.
-- [ ] Concretize the **capture+OCR performance budget** (max capture frequency, ROI size) — GTune polls at 4 Hz; more expensive under ScreenCaptureKit than Windows `PixelGetColor`. Part of study §10.2.
-- [ ] **MVP vertical-slice order:** runtime framework → FabFilter (1 hotspot) → GTune (OCR+timer) → u-he bundle (Diva/Hive2/Repro/Zebra, possibly 1 generic "u-he header" module) → later Engine2/Raum/Zampler/KompleteKontrol. **Dubler 2 family = very involved** (image-/coordinate-heavy; advanced audio routing via ASIO/BASSASIO — per the client also available for Mac), deliberately deferred.
+  - [x] The macOS counterpart, once there is a macOS backend to calibrate against.
+        Done: the calibrator is the overlay runtime's own setting now, on both systems
+        (overlay-runtime main.luau:188-247), triage 2026-10-24.
+- [x] Concretize the **capture+OCR performance budget** (max capture frequency, ROI size) — GTune polls at 4 Hz; more expensive under ScreenCaptureKit than Windows `PixelGetColor`. Part of study §10.2. Obsolete: overtaken by the measurements and by OCR leaving the event loop; the rest folds into the budgets item above, triage 2026-10-24.
+- [x] **MVP vertical-slice order:** runtime framework → FabFilter (1 hotspot) → GTune (OCR+timer) → u-he bundle (Diva/Hive2/Repro/Zebra, possibly 1 generic "u-he header" module) → later Engine2/Raum/Zampler/KompleteKontrol. **Dubler 2 family = very involved** (image-/coordinate-heavy; advanced audio routing via ASIO/BASSASIO — per the client also available for Mac), deliberately deferred. Obsolete: overtaken; the ports went another way, and the core app comes first, triage 2026-10-24.
 
 ## ReaHotkey port — sample libraries (in progress)
 
@@ -1604,22 +4001,24 @@ matrix. This is the cheapest remaining content on the backlog: a product is a da
       honour.** (Also worth keeping: `ocrLabel` was the wrong tool here. It reads a control's
       NAME off the screen and REPLACES the fixed one, for controls whose meaning the plugin
       changes — Cinematic Studio's mic switches. Here the name is fixed and the value moves.)
-- [ ] **Soundiron — the Voices of Wind family** is installed (Adey / Audrey / Kimba as separate
+- [x] **Soundiron — the Voices of Wind family** is installed (Adey / Audrey / Kimba as separate
       NI libraries, where ReaHotkey has one "Voices of Wind Collection" overlay) but unmeasured
       and deliberately not declared. Its ReaHotkey rack probe sits at y 663, which the Mimi
       Page finding makes suspect for the same reason.
+      Done: Adey, Audrey and Kimba are ported (soundiron main.luau:112-160), triage 2026-10-24.
 - [x] **Runtime: `reveal` on a graphical toggle** ✓ — the point whose colour says a panel is
       shut and which also opens it, plus a settle delay. Asynchronous (we cannot sleep through
       ReaHotkey's 250 ms), so the continuation re-checks that the overlay is still active on
       the SAME window; fails OPEN, because a control that silently stops responding is worse
       than one that clicks an already-open panel. Unused so far — see above.
-- [ ] **A tab row need not sit at the same height on every page it appears on.** Kontakt's
+- [x] **A tab row need not sit at the same height on every page it appears on.** Kontakt's
       does not: y 504..522 on the Performance page, y 497..512 on the FX rack. A click authored
       from the wrong page's shot landed 9 px low on background and did nothing — and the same
       slip produced a FALSE MEASUREMENT, reading the background under a tab and concluding the
       tab never changes colour. Worth remembering as a class: when two states of one UI are
       being measured, a coordinate taken from the other state's picture is not an
       approximation, it is a different place.
+      Done: a lesson, recorded where it applies (soundiron main.luau:326-327), triage 2026-10-24.
 - [x] **Audio Imperia — module started, Chorus measured and verified** (`modules/audio-imperia`,
       `com.platform.audio-imperia`). Its wordmark templates still match the current UI
       exactly, unlike its coordinates. ✓ (2026-07-27)
@@ -1669,14 +4068,16 @@ matrix. This is the cheapest remaining content on the backlog: a product is a da
         measurement.
   - **Audio Imperia is complete**: all eleven product overlays across two panel layouts and
     two Cerberus patch families.
-  - [ ] **A list control and runtime control-swapping are no longer needed for Audio
+  - [x] **A list control and runtime control-swapping are no longer needed for Audio
         Imperia** — but Zampler's four `OCRListBox`es and Dubler's `PopulatedListBox` still
         want the list, and arrow-key stepping now exists (the slider owns Left/Right), so
         that is the natural place to build on when either is ported.
+        Obsolete: only Zampler and Dubler would need it, and neither port is planned, triage
+        2026-10-24.
 
 ## Kontakt — open threads from the Soundiron port (2026-07-28)
 
-- [ ] **The status-bar toggles must report their STATE, not just act.** Side pane, info pane
+- [x] **The status-bar toggles must report their STATE, not just act.** Side pane, info pane
       and keyboard are toggles announced as plain buttons, so pressing one tells you nothing
       about which way it went — the same defect as a `readOnly` OCR control calling itself a
       button, and the same rule: a control must not be less informative than what it does.
@@ -1686,11 +4087,14 @@ matrix. This is the cheapest remaining content on the backlog: a product is a da
       height the same way. So the state is readable from the origin rather than from a pixel
       or a UIA property — no new measurement, and nothing that drifts with a theme. Verify
       before building: a window resized for another reason must not read as a toggled panel.
-- [ ] **In the instrument EDIT view the play-view overlay is shown.** The view probe reads
+      Done: kontakt header.luau:53-127, triage 2026-10-24.
+- [x] **In the instrument EDIT view the play-view overlay is shown.** The view probe reads
       Edit Mode as "classic" in a calibration shot (brightness 99), so this is not simply the
       probe being wrong — Edit Mode is a THIRD state the two-way classic/play question cannot
       express. The likely answer is the one the user proposed: its own overlay, which also
       gives the collapsed Insert / Send / Main Effects sections somewhere to live.
+      Done: the editor is a third view now (`EDIT_PROBE`, kontakt detect.luau:690;
+      cells.luau:188-193), triage 2026-10-24.
 - [x] **ReaHotkey's Soundiron probes fit a TALLER Kontakt window.** CONFIRMED, 2026-07-28. The
       hypothesis was right in full: Alt+9 grew the window from 664x679 to 664x965 and the
       "Performance | FX Rack" row appeared at y 675..694 — ReaHotkey's published 663 plus the
@@ -1712,12 +4116,14 @@ matrix. This is the cheapest remaining content on the backlog: a product is a da
       to keep the grip inside it, refusing with a spoken reason when there is no room.
       Resize controls are also gated on classic view now (8 of 27 shots have a grip, all
       classic; 13 play-view shots at the same height have none).
-- [ ] **The window currently open is still 965 px and still stuck.** The clamp prevents this
+- [x] **The window currently open is still 965 px and still stuck.** The clamp prevents this
       state, it does not undo it. Recovering an already-stuck window needs the host window
       lifted so the corner clears the taskbar, the grip dragged, and the host put back — which
       our own app can do (it acts only while the plug-in has focus, so it owns the foreground)
       but an outside script cannot: `SetForegroundWindow` from a background process is refused
       by Windows, which is what stopped the attempt. Only worth building if the state recurs.
+      Obsolete: the clamp prevents that state now (kontakt header.luau:261-276, 376-404), triage
+      2026-10-24.
 
 ## Soundiron — owed after Adey's reverb (2026-07-28)
 
@@ -1777,16 +4183,20 @@ matrix. This is the cheapest remaining content on the backlog: a product is a da
       Note what does NOT need this: Gaia's FX-rack tile matches a Bryn patch unchanged, because
       that page is flat Kontakt chrome with fixed slot graphics rather than the singer artwork.
       The exposure is specific to a library's own themed page.
-- [ ] **The hazard is halved, not gone.** A pump iteration still exceeds ~300 ms on a window
+- [x] **The hazard is halved, not gone.** A pump iteration still exceeds ~300 ms on a window
       switch. What is left is neither the OS calls (1 question per epoch reaches the system),
       nor Lua table conversion (0.0 ms at microsecond resolution across 5077 calls), nor
       pixels (zero), nor the arbiter — it is the COUNT of Lua/Rust crossings inside
       `pluginControl`. The next lever is fewer crossings there, not cheaper ones.
-- [ ] **The runtime is a code module, so per-VM state multiplies.** The scene is computed
+      Obsolete: the latency is no longer reproducible (2026-08-15), and the reads are off the loop,
+      triage 2026-10-24.
+- [x] **The runtime is a code module, so per-VM state multiplies.** The scene is computed
       once per VM per epoch, not once globally — three Kontakt-using modules, three
       computations. That is the price of the inheritance model, and it caps every
       module-level memo the same way. A host-side scene would not have it.
-- [ ] **Instrumentation to keep.** The pump reports its phases and event multiplicity, each
+      Decided by the maintainer on 2026-10-24 (triage): the per-VM origin is accepted, unless a
+      measured `[recheck]` cost shows otherwise.
+- [x] **Instrumentation to keep.** The pump reports its phases and event multiplicity, each
       epoch its hit ratio and pixel count, each dispatch its size, each recheck its two
       halves. It exists because SEVEN reasoned guesses about this were wrong in a row
       (arbiter, timer resolution, uncoalesced events, template cache, table conversion,
@@ -1794,6 +4204,8 @@ matrix. This is the cheapest remaining content on the backlog: a product is a da
       remembering: accumulating per-call time with `as_millis()` rounded every sub-millisecond
       cost to zero, and eighteen hundred zeroes summed to zero — a unit too coarse looks
       exactly like evidence of absence.
+      Done: all four lines are in place (`[pump]`, `[observe]`, `[dispatch]`, `[recheck]`), triage
+      2026-10-24.
 
 ## AutoHotkey translation audit (2026-07-27)
 
@@ -1817,12 +4229,14 @@ plausible wrong action rather than an error.
       SIZE, overshooting the right and bottom edges by a border width on any window that has
       one). The case the guard was written for still holds: Kontakt 7's arrow at x=704
       against a 649 px window is outside the frame too.
-- [ ] **Verify KK standalone's `-10` itself against a real window** — the guard was the bug,
+- [x] **Verify KK standalone's `-10` itself against a real window** — the guard was the bug,
       but the literal is still unconfirmed: Komplete Kontrol's application is not installed
       here, so nobody has checked that its menu bar is genuinely non-client rather than a Qt
       widget inside the client area. If it is a widget, the guard fix stands and the module's
       y needs re-measuring rather than copying. Re-measure x = 16/52/83/138/194 at the same
       time.
+      Done: confirmed on a shot, and the menus are pressed by UIA name now (komplete-kontrol
+      main.luau:269-311), triage 2026-10-24.
 - [x] **Impact Soundworks' invented Alt+P** ✓ (2026-07-27) — ReaHotkey binds NO key on
       either Juggernaut OCRButton; ours added Alt+P, which the inherited Kontakt header
       already owns for "Previous snapshot". A doubly-claimed spec resolves to the first
@@ -1944,7 +4358,7 @@ class IS the identity, so there is no landmark, no `identify`, and nothing to di
 - [ ] **Raum** (free, installed) and **GTune** (free, installed as VST2) are the small
       remaining ReaHotkey plug-in overlays. GTune is the one that settles whether we carry a
       SELF-UPDATING read-out (it polls at 2.5 Hz); every future level/meter display wants
-      that answer.
+      that answer. Deferred by the maintainer on 2026-10-24 (triage): after the release.
 
 ## ReaHotkey port — Kontakt (open threads)
 
@@ -2188,7 +4602,7 @@ asked; this is what was NOT, plus what the session found that nobody had asked.
       in `gui.rs` says the host "may still speak this one"; it cannot, with the defaults. The
       fix is the plain voice for this one line when there is no balloon, which is what the
       comment meant. Not done in this round — the owner chose F6 and the busy-skip first.
-- [ ] **F6 into the plugin: rewritten, and unrun.** Five of five presses failed in the
+- [x] **F6 into the plugin: rewritten, and unrun.** Five of five presses failed in the
       session, with the backend reporting every request accepted and the focus chain still
       three deep — REAPER keeps its keyboard on the FX list, and the plugin's view exposes no
       element to hand it to. `daw-hosts` now clicks three points inside the plugin's panel
@@ -2208,6 +4622,7 @@ asked; this is what was NOT, plus what the session found that nobody had asked.
       chain now answers EMPTY when the focus could not be read, instead of substituting the
       window and looking exactly like "inside". Whether REAPER moves its focus on the click,
       only the next session can say.
+      Done: confirmed in the second macOS session ("Keyboard focus arrived!"), triage 2026-10-24.
   - **Known limitation, and it needs a second plug-in to settle.** "The keyboard is on the
       host's chrome" is read from the chain being deeper than the window itself, which is
       only right for a plug-in whose view exposes nothing — sforzando, as measured. A plug-in
@@ -2215,7 +4630,7 @@ asked; this is what was NOT, plus what the session found that nobody had asked.
       be read as chrome, get clicked at its corner and be reported as a failure that is not
       one. The REAPER matcher is title-based, so every plug-in takes this path. Distinguishing
       the two needs an accessible plug-in on the tester's machine to look at first.
-- [ ] **Each F6 press cost a second and switched the tap off twice.** `host.window.find`
+- [x] **Each F6 press cost a second and switched the tap off twice.** `host.window.find`
       lists every window, `enumerate_windows` asked every application, one of them was not
       answering, and the loop never consulted the busy quarantine that
       `frontmost_window_element` has used since it was introduced. It does now — and the
@@ -2228,6 +4643,7 @@ asked; this is what was NOT, plus what the session found that nobody had asked.
       When an application IS in the quarantine, `find` is blind to its windows for five
       seconds; the log now names the application it did not ask, and the shortcut says "could
       not find a plugin window", which is what it knows.
+      Done: fixed with the third session (lib.rs:8459-8474; ax.rs:1747-1800), triage 2026-10-24.
 - [x] **`window.active()` was the biggest thing blocking the pump** — fixed 2026-09-04, and
       the fix needed two rounds because the first one moved the stall rather than removing it.
       It had stalled the pump **fourteen times**, worst case **2605 ms**; the worst had
@@ -2528,7 +4944,7 @@ control that has hidden itself acts on its hotkey sibling or says "not available
       Only after that: a viewport filter for macOS `focus_step` — clip by ancestors that SCROLL
       (AXScrollArea, AXList, AXTable, AXOutline, a group with an AXScrollBar child), never by
       every AXGroup, ignoring ancestors with no rectangle.
-- [ ] **The event tap on its own thread** — waits for the measurement, which is built
+- [x] **The event tap on its own thread** — waits for the measurement, which is built
       (2026-09-19). Both switch-offs were the probe's ~1.2 s synchronous hotkey callback, not
       focus handling; the ~1 s focus stalls did not trip it because no key was waiting. The tap
       now notes every key-down that reaches it 250 ms or more after it was pressed, and the
@@ -2537,6 +4953,8 @@ control that has hidden itself acts on its hotkey sibling or says "not available
       worth making (tap.rs's escape hatch, which needs queue.rs's pump-thread queues to become
       cross-thread). The timestamp's unit on Apple silicon is read two ways (`key_age.rs`,
       tested on Windows); if the line reports absurd ages, that reading is the first suspect.
+      **Built (2026-10-30):** the second Mac tester's log had 128 such lines and 68 switch-offs in
+      ordinary use ("The second Mac tester's log (2026-10-30)", F1, at the top).
 - [x] **The probe in timer hops, with a busy guard** — 2026-09-19. The press-time part stays
       synchronous (window, surfaces, focus chain); every tree dump, the picture, the OCR, the
       text comparison and each answer run one event-loop tick apart, the three OCR-batching
@@ -2544,7 +4962,7 @@ control that has hidden itself acts on its hotkey sibling or says "not available
       the summary waits for them. `probe step 'X': N ms` per step. A second press while a run
       is going says "Still recording probe N"; a run that makes no step for two minutes is given up
       and stopped. The picture step notes when the window in front is no longer the one recorded.
-- [ ] **CI signing with a stable identity — the maintainer's, at release.** Done by the
+- [x] **CI signing with a stable identity — the maintainer's, at release.** Done by the
       maintainer, last, before the official release; not a task for a session. Only a tester
       who keeps grants across builds on their own Mac would gain before then — the borrowed Macs
       reset TCC on purpose. The recipe, so it cannot fail without a word: the p12 made with
@@ -2553,6 +4971,8 @@ control that has hidden itself acts on its hotkey sibling or says "not available
       `Authority=OSAP Local Signing`; the workflow file added to the reuse diff; the secret in an
       Environment limited to main. The key IS the privilege — anyone holding it ships a binary
       that inherits the grants.
+      Decided by the maintainer on 2026-10-24 (triage): decided already on 2026-09-19; it belongs on
+      a release checklist, which the triage's question 89 (still open) would add.
 - [x] **The menu watch's backstop honoured a menu for 150 ms of every 1.2 s** — 2026-09-19. A
       menu the accessibility check sees now keeps the check running every tick (each sighting
       extends `menuPlausibleUntil` by three ticks), so the keys stay with it while it is seen and
@@ -2572,9 +4992,13 @@ control that has hidden itself acts on its hotkey sibling or says "not available
 - [ ] **The pump line calls its residue "mostly key and hotkey dispatch"** and never measures it
       (`ev_counts.3` is documented as key-dispatch ms and written by nobody). Time on_hotkey and
       on_key, print keys/hotkeys and "outside the handlers" separately.
-- [ ] **`host.element.locate` is not epoch-cached**, so on a miss each of the five VMs that carry
+- [x] **`host.element.locate` is not epoch-cached**, so on a miss each of the five VMs that carry
       Kontakt's code walks the window. macOS-only `located()` routing first; on every platform
       only after checking ON:EAR's polls on Windows don't start logging `[observe]` per tick.
+      **Built (2026-10-30)**, the check done by reading: kept per epoch everywhere, ON:EAR's polls
+      would have been served their first answer, and its choosers would not let go when their panel
+      closes. So `locate` and `locateVia` are kept for a key, a hotkey and a window or focus change,
+      and asked afresh by a poll, which is not counted ("The second Mac tester's log", F3).
 - [ ] **Personal Voice after a grant listed 0 personal voices.** Ask whether that Mac has one
       recorded; if so, relaunch and read the startup voice line. And what the status reads right
       after refusing macOS's own dialog (the pump now unticks either way).
@@ -2690,18 +5114,23 @@ what it left open.
       dialog was up — activation came the second the app first answered — so "DEF read as
       550." is still unexplained; the read-out text is logged now, so next time it will be.
       A probe press over that dialog would say what it is.
-- [ ] **Step 7 was structurally dead**: no F6, and REAPER without an observer, so the in-DAW
+- [x] **Step 7 was structurally dead**: no F6, and REAPER without an observer, so the in-DAW
       overlay (event-driven, no poll) could never re-evaluate. Both fixed; untested. The
       VOCR-click route still cannot wake it — a keyboard moved into a view exposing no AX
       element fires no notification (`daw-hosts` says so) — only F6's own recheck can.
-- [ ] **CI artifacts are ad-hoc signed** (`package-macos.sh` falls back when no identity is
+      Done: Kontakt 8 in REAPER worked on a Mac on 2026-09-18 (the Mac mini session), triage
+      2026-10-24.
+- [x] **CI artifacts are ad-hoc signed** (`package-macos.sh` falls back when no identity is
       in the keychain; the workflow has none). Every new download is a new identity and all
       four grants are lost. A self-signed certificate exported once and kept as a GitHub
       secret, imported by the workflow, would give artifacts one identity; needs the
       maintainer's hand.
-- [ ] **ownsPoint is unanswerable on macOS** and nil is read as permission; unrelated
+      Obsolete: the same as "CI signing with a stable identity" (the maintainer signs at release),
+      triage 2026-10-24.
+- [x] **ownsPoint is unanswerable on macOS** and nil is read as permission; unrelated
       windows (a Software Update alert, a 1892x1055 Safari window, the remote-assist window)
       overlapped every probed window's centre all session. Documented; not implemented.
+      Done: e5b4440, triage 2026-10-24.
 - [ ] ~16 sub-threshold pump blocks per session on focus changes — `[recheck] 'sforzando'`
       re-asking `window.active` synchronously while Finder takes 106-229 ms to answer. Not
       reported by the 250 ms line; the front memory covers the busy case, not the slow one.
@@ -2761,14 +5190,17 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       `speakControl` takes a `queued` flag and the activation path uses it. Bounded honestly:
       `interrupt` governs OUR queue only — whether VoiceOver cuts itself off is VoiceOver's
       decision — so this fixes the case where both lines are still ours, which is this one.
-- [ ] **The line the protocol told him to watch for cannot tell the bug from normal
+- [x] **The line the protocol told him to watch for cannot tell the bug from normal
       operation.** It fired eight times in his log, every time as `because a plugin menu is
       open`, which is by design. Only `because the scoped window is not frontmost` is the
       defect. Either split the two log lines or, in the next protocol, name the second half.
-- [ ] **Timers are far worse than the 5% previously recorded:** `10 x 100 ms took 1673 ms
+      Done: the let-through line names its reason now (tap.rs:1251-1258), triage 2026-10-24.
+- [x] **Timers are far worse than the 5% previously recorded:** `10 x 100 ms took 1673 ms
       (shortest 104, longest 729)`, so a 900 ms watch deadline is really about 1505 ms there,
       and a single hop can take 729 ms on its own. Every settle and deadline in every module
       was tuned on Windows. Measured twice in the same session (1673 and 1637 ms).
+      Obsolete: corrected by the instruments audit ("The timer cadence measured the probe's own
+      OCR"), triage 2026-10-24.
 - [x] **Batching OCR reads is NOT worth building, and the instrument said the opposite** —
       corrected 2026-09-04, before the work was done rather than after. The numbers are `one
       774x120 region took 354 ms and read 28 word(s); the same band as three strips took 374 ms
@@ -2786,15 +5218,16 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       reported as the figure that actually decides, and a stated threshold (50 ms) with the
       reasoning beside it so a reader can disagree with the rule rather than only the
       conclusion.
-- [ ] **`enumerate_windows` is now the biggest stall on that machine** — 1291 ms and 1033 ms in
+- [x] **`enumerate_windows` is now the biggest stall on that machine** — 1291 ms and 1033 ms in
       the two probe runs, against `active_window`'s worst of 329 ms. It is the probe's own doing
       (`host.window.list`), so no shipped module pays it today, but the `find`-with-an-`app`
       clause noted elsewhere in this file is what would bound it.
-- [ ] **The VoiceOver transport is free, and that answers the question set before the
+      Done: bounded per application (ax.rs:1747-1800), triage 2026-10-24.
+- [x] **The VoiceOver transport is free, and that answers the question set before the
       numbers:** `50 lines through VoiceOver: 0 ms on average, 0 at best, 0 at worst`, against
       `an osascript that talks to nobody took 212 ms`. So `output` returns when VoiceOver has
       the text rather than blocking until it is spoken, and no change of transport buys
-      anything. Close the question.
+      anything. Close the question. Done: measured; the item closes itself, triage 2026-10-24.
 - [ ] **Space in the module list needs VoiceOver interaction.** "Space in the row without VO
       interaction doesn't work ... I could VO interact, then VO+Space worked." Our own Space
       handler (written precisely so a VoiceOver user is not left reading a list he cannot
@@ -2821,10 +5254,10 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       minutes later — so the case he describes is not in it. Ask for the log of a failing
       launch; and independently, make that launch explain itself, because the startup line
       records neither which transport it took nor whether anything accepted it.
-- [ ] **Qt is still unanswered and no longer his problem.** Kontakt and Komplete Kontrol will
+- [x] **Qt is still unanswered and no longer his problem.** Kontakt and Komplete Kontrol will
       not run on macOS 12.7.6, and the Qt applications he could think of are equally
       unsupported there. It moves to the next session's protocol instead, on a machine where
-      they run.
+      they run. Done: answered in the third macOS session, triage 2026-10-24.
 
 - [x] **Personal Voice would have killed the application on the tester's Mac** — found
       2026-09-04 by an adversarial review of the test protocol, before he was asked to press
@@ -2894,13 +5327,15 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       chosen. No shipped module calls `use`/`engines`, so nothing is broken today; a module
       author who asks once would have been. `docs/api/speech.md` says it now, including that
       "nine entries, always the same nine" is only true once the list has filled.
-- [ ] **Timers run about 5% slow on that machine, and a settle is a deadline.** Measured by
+- [x] **Timers run about 5% slow on that machine, and a settle is a deadline.** Measured by
       the probe: `10 x 100 ms took 1050 ms (shortest 105, longest 105)`, so a 900 ms watch
       deadline is really about 945 ms there. Nothing is broken; it is a number modules with
       settles and deadlines are written against, and every one of those was tuned on Windows.
       Worth a look before blaming a module for missing a window that was never open long
       enough.
-- [ ] **Vision costs the same whether the region is tiny or the whole window.** From the
+      Obsolete: corrected by the instruments audit ("The timer cadence measured the probe's own
+      OCR"), triage 2026-10-24.
+- [x] **Vision costs the same whether the region is tiny or the whole window.** From the
       same probe: a 1013x580 pt read took 730 ms and finished, while a **64x16 pt** read was
       abandoned at its 457 ms deadline. Region size is not the lever — the per-request cost
       is — which is why an ordinary Tab step costs 90-250 ms there against 23-34 ms on
@@ -2908,18 +5343,21 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       the way out is fewer requests rather than smaller ones: one read of a region covering
       several fields, split afterwards by position. Before building that, measure whether one
       request over a region holding three read-outs really costs less than three requests.
+      Obsolete: contradicted by the later measurement ("Batching OCR reads is NOT worth building",
+      the second macOS session), triage 2026-10-24.
 
 - [ ] **Retina is still unmeasured.** The tester's Air has a backing scale of 1.00. The
       coordinate agreement shown by the probe is real and answers nothing about 2.00x.
-- [ ] **The arm64 half of the universal build has never run.** The session ran the x86_64
+- [x] **The arm64 half of the universal build has never run.** The session ran the x86_64
       slice (no Rosetta). The CI's `lipo` check proves both slices exist, not that the arm64
       one launches.
-- [ ] **Qt object names in `AXIdentifier`** — still open, and it needs NO code. The class
+      Done: ran on the M1 (the third macOS session) and on the M2 Max, triage 2026-10-24.
+- [x] **Qt object names in `AXIdentifier`** — still open, and it needs NO code. The class
       string the backend publishes is already `AXRole/AXSubrole/AXIdentifier` (see
       `join_class`, whose own doc gives `"AXGroup//NI.Kontakt.Main"` as its example), and the
       probe prints it verbatim for every element. One probe run over a Kontakt or Komplete
       Kontrol window answers it. The tester probed sforzando, which is not a Qt application;
-      he thinks he can install one.
+      he thinks he can install one. Done: answered no (the third macOS session), triage 2026-10-24.
 - [x] **`host.element.rawDump` did not return on Windows** — fixed 2026-09-04, and the
       diagnosis was wrong twice before the measurement settled it. First guess: the Chromium
       subtree. Measured by timing the dump over all 21 top-level windows on this desktop,
@@ -2942,7 +5380,7 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       (`TreeScope_Children`) would bound it and still keep most of the win the subtree cache
       was measured to bring (211 ms per walk down to one crossing instead of six per
       element). Worth doing when something other than a diagnostic needs that window.
-- [ ] **The original note, for the record.** `host.element.rawDump` did not return on Windows, twice, over a WinUI window. Found
+- [x] **The original note, for the record.** `host.element.rawDump` did not return on Windows, twice, over a WinUI window. Found
       while self-testing the probe's new answers: the run reached "note: tree rectangles
       below are SCREEN coordinates" — printed immediately before the dump — and produced
       nothing further in 40 s, twice, over a WhatsApp window (`WinUIDesktopWin32WindowClass`,
@@ -2951,9 +5389,12 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       a hang rather than a failure. Not chased — it is the Windows side and it did not block
       what was being tested. Worth its own look: a probe that stops before its own answers is
       an instrument that lies by omission.
-- [ ] **The VoiceOver transport** — still unmeasured, because the switch was off. Ask the
+      Done: the hang was fixed under "`host.element.rawDump` did not return on Windows" above
+      (uia.rs:188-212), triage 2026-10-24.
+- [x] **The VoiceOver transport** — still unmeasured, because the switch was off. Ask the
       tester to turn "Speak through VoiceOver" on for the next round; the `voiceover.sdef`
       he sent confirms the `output` command exists.
+      Done: measured, and the Automation request is built, triage 2026-10-24.
   - **The permission that would have swallowed that measurement is now asked for**
       (2026-09-04). Every line of that transport is an Apple Event, which needs the
       **Automation** grant — a fourth permission, in its own pane, refused by default, and
@@ -2970,6 +5411,7 @@ in macOS 14`, where without it the process would have aborted), `window.active` 
       was recognised as wording.
 - [x] **`docs/macos-port.md` claimed the tap lives on its own thread.** It does not
       (`tap.rs`: main thread), and the session showed the main thread suffices. Corrected.
+      Since 2026-10-30 it does again ("The second Mac tester's log", F1), and the doc says so.
 - Observed and left alone, because they behaved: REAPER and sforzando each refused the focus
   observer when first seen (busy at startup) and were subscribed later on the next
   activation; seven `Return` presses reached the plugin while its menu was open, which is the
@@ -3081,7 +5523,7 @@ wrapper rather than with prism.
       exactly the failure the VoiceOver setting was shaped to avoid. The Windows escape (open
       it on a background thread) does not port either: every avspeech call goes through
       `dispatch_sync` to the main queue, which during start-up is not running yet.
-- [ ] **The cleanup is still worth doing, for a different reason.** `tts` is the sole reason
+- [x] **The cleanup is still worth doing, for a different reason.** `tts` is the sole reason
       the abandoned `objc 0.2` / `cocoa-foundation` generation is in a build that otherwise
       uses `objc2` throughout — two Objective-C runtimes in one process, 11 crates that
       nothing else needs. It also does `version_parts[1].parse().unwrap()` on the macOS version
@@ -3090,6 +5532,8 @@ wrapper rather than with prism.
       both of its macOS backends register the same delegate class name, so a second `Tts` in
       one process fails — macOS structurally cannot re-arm its plain voice the way the Windows
       fallback thread does.
+      Done: speech/avspeech.rs over objc2-avf-audio; `tts` and `cocoa-foundation` are gone from
+      Cargo.lock, triage 2026-10-24.
 - [x] **Built** (2026-09-04), written blind and never run. `speech/avspeech.rs` over
       `objc2-avf-audio` 0.3.2, which was verified to expose all six symbols the plan named —
       `requestPersonalVoiceAuthorization` and `personalVoiceAuthorizationStatus` included —
@@ -3157,12 +5601,14 @@ wrapper rather than with prism.
       thread), and it hung (a fresh library per query). The question is now answered by a
       worker that already holds one, and a chosen engine is another long-lived worker rather
       than something opened per call.
-- [ ] **`host.speech` — what is left of the idea.** The macOS half: VoiceOver, the system
+- [x] **`host.speech` — what is left of the idea.** The macOS half: VoiceOver, the system
       voice and Personal Voice as three entries in `engines()`, and `use` answering for real
       there. It waits on the objc2 wrapper, which waits on the Mac tester. Also unbuilt, and
       deliberately: a way to send DIFFERENT text to a braille display than to the ear, which
       would be an option on `output` rather than a namespace of its own — worth building only
       when a module needs it, and a 40-character braille line suggests one eventually will.
+      Done: `engines()` and `use()` answer on macOS (speech/mod.rs:907); braille text waits for a
+      module that needs it, triage 2026-10-24.
 - [x] **Order of operations — answered by the first session** (2026-09-03): the plain voice
       is fine. The tester heard the overlay throughout (and noted that with VoiceOver on
       system TTS it does not even interrupt us). The wrapper is therefore tidying plus
@@ -3273,12 +5719,14 @@ and `screen.md`. Bindings and worker are in `crates/host/src/image_search.rs`.
       there (decided 2026-09-21). A point on no monitor reads black on both paths too
       (`colorref_rgb` maps CLR_INVALID to black; it used to be white). Unmeasured on a real
       multi-monitor setup.
-- [ ] **Optional hardening: a time-based in-flight stamp in the overlay runtime** (critique R7).
+- [x] **Optional hardening: a time-based in-flight stamp in the overlay runtime** (critique R7).
       No longer needed for a disable: an answer that arrives while its owner is disabled is
       now held and the search sent again on re-enable (`image_search::Fate::Hold`), so the
       landmark gate's `pending` flag is always cleared by a callback while the VM lives. A stamp
       (`host.now()` instead of a boolean, as the `imageSearchEach` doc example does) would still
       guard against a callback lost some other way.
+      Obsolete: the landmark gate asks `host.screen.pending` now (overlay-runtime
+      main.luau:973-1026), triage 2026-10-24.
 - [ ] **Call-level `tolerance` outside 0–255 silently becomes 0, an exact match.** Every search
       reads it through `image_search::read_tol`, unchanged on purpose because changing it
       changes what existing modules get; clamp numbers to 0–255 and raise on anything else,
@@ -3290,8 +5738,9 @@ and `screen.md`. Bindings and worker are in `crates/host/src/image_search.rs`.
       (`capture.rs` asks for `CGInterpolationQuality::Low`; Apple does not specify the kernel):
       add a measurement to `tools/capture-probe` — a known 2x2 checker at backing resolution,
       read back at point resolution — before the docs say anything about it.
-- [ ] **`host.resource.readBytes`**, so a packed binary template can be shipped as a file and
+- [x] **`host.resource.readBytes`**, so a packed binary template can be shipped as a file and
       handed to `rgba` without a detour through JSON numbers.
+      Decided by the maintainer on 2026-10-24 (triage): closed until a module asks for raw bytes.
 - [ ] **A `capture` template must stay a live read when DXGI capture lands**: never served from
       a frame cache (`docs/screen-frame-sharing-design.md` on calibration paths). Holds by
       construction after the merge with desktop duplication (2026-09-21): `template{ capture =
@@ -3426,8 +5875,9 @@ arrived with the game in front. So desktop duplication is the working source for
       (2026-09-25, M4): after 30 s without a read the duplication was released and the next
       read reopened it without trouble; what the reopening cost was not reported on its own.
       The device's own release at 5 minutes is still unseen.
-- [ ] **M12** Whether duplication works at all on a GitHub Windows runner (Basic Display
+- [x] **M12** Whether duplication works at all on a GitHub Windows runner (Basic Display
       Adapter) — the CI live-test step prints it.
+      Done: yes, "DXGI LIVE: duplication answered after 21-35 ms" in three runs, triage 2026-10-24.
 - [ ] **M13** With OBS display capture and his C# reader running, `DuplicateOutput` gets
       `NOT_CURRENTLY_AVAILABLE` and the fallback is clean.
 - [ ] **M14** `WAIT_TIMEOUT` never hides a changed screen: a game whose frames bypass
@@ -3436,6 +5886,7 @@ arrived with the game in front. So desktop duplication is the working source for
 - [ ] **M15** (WGC only) Whether an unpackaged app can turn the yellow border off —
       probably not: `IsBorderRequired` needs 10.0.20348+, a consent prompt and a package
       capability.
+      Deferred by the maintainer on 2026-10-24 (triage): Windows.Graphics.Capture is not built now.
 - [ ] **M16** The first frame after opening or reopening on a STATIC screen (a menu waiting
       for input): does a real picture arrive, or only pointer updates until something
       repaints? The engine takes a picture only from a frame whose `LastPresentTime` is not
@@ -3452,9 +5903,14 @@ arrived with the game in front. So desktop duplication is the working source for
       passed a few times; then make them assertions.
 - [ ] Set the constants at the top of `dxgi.rs` from M1, M2, M9, M11 and M16 (they are the
       design's estimates).
-- [ ] `tools/inspect` OCRs through GDI whatever the module being inspected declares, so an
+- [x] `tools/inspect` OCRs through GDI whatever the module being inspected declares, so an
       author inspecting a game that GDI reads frozen reads the frozen picture. Say so in its
       output, or let it take the source of the module it inspects.
+      **Built (2026-10-24, package 13): it says so.** Its `INSPECT` log line ends `read the
+      standard way (GDI on Windows)`, and its header says why and points to
+      `tools/capture-liveness` and `tools/capture-liveness-dxgi` for telling the two apart. Taking
+      the inspected module's source is not something a module can do: the source is the calling
+      module's, fixed by its own manifest, and no call names another module's.
 - [x] `tools/capture-liveness-dxgi` — the DXGI variant of `tools/capture-liveness` that the
       2026-09-25 measurement was made with — is committed (2026-09-25). It goes to a tester
       on its own, because `package.ps1` ships only `modules/`.
@@ -3464,6 +5920,7 @@ arrived with the game in front. So desktop duplication is the working source for
       game reads live); rotated monitors; the
       phase-2 question (duplication by default for every module), which needs M6 and a
       decision about holding one of a session's four duplication slots all day.
+      Deferred by the maintainer on 2026-10-24 (triage): not built until a module needs it.
 - [ ] macOS: `[screen]` is accepted and ignored there. Whether ScreenCaptureKit (or the
       CoreGraphics fallback) sees a game's frames the way duplication does on Windows — the
       design assumed it reads the compositor's output — has never been checked, so the API
@@ -3701,11 +6158,12 @@ Found while documenting — the behaviour is written down now, and wants fixing:
       macOS layout types is parked instead of refused (`backend/macos/hotkey.rs`, `register`)
       and registered as soon as a layout that types it is selected, so neither reaches the
       dialog. The macOS half has not run on a Mac: see "Verify on a Mac (letters by layout)".
-- [ ] **A capture whose hook or tap could not be installed stays registered.**
+- [x] **A capture whose hook or tap could not be installed stays registered.**
       `host.keys.capture` pushes its entry and refreshes the captured set before
       `watch_keys()`; when that raises (macOS without the Accessibility grant), the token is
       lost with the error, and the key is suppressed and dispatched once a later capture
       installs the tap. Register the entry only after `watch_keys()` succeeded.
+      Done: d513dc9 (lib.rs:7873-7880, the test at 10020-10024), triage 2026-10-24.
 - [x] **The keyboard hook is installed once and never checked.** Windows documents that a
       low-level hook that keeps timing out can be removed without notice; `KEY_HOOK_INSTALLED`
       would stay true and every capture would stop for the session with nothing logged. Not
@@ -3805,6 +6263,8 @@ unzip-and-run application does not have, so each is a deliberate decision of its
       gamepad would need what remapping tools do (DS4Windows, reWASD, Steam Input): hide the real
       pad from the game and give the game a virtual one that receives everything the overlay does
       not consume.
+      Deferred by the maintainer on 2026-10-24 (triage): not built; a driver would break the
+      portable app.
   - Windows: a filter driver (HidHide) plus a virtual-pad bus (ViGEmBus, no longer maintained):
         kernel drivers, an administrator install, and a game without a pad if we crash.
   - macOS: seizing the device (`kIOHIDOptionsTypeSeizeDevice`) takes the pad from the game
@@ -3816,9 +6276,11 @@ unzip-and-run application does not have, so each is a deliberate decision of its
       macOS can create virtual MIDI sources and destinations through CoreMIDI without any driver;
       Windows traditionally needed a loopback driver (loopMIDI / teVirtualMIDI), and Windows MIDI
       Services (Windows 11) is said to add app-to-app endpoints — not verified here.
+      Deferred by the maintainer on 2026-10-24 (triage): if it comes up, a CoreMIDI spike first.
 - [ ] **A virtual USB/HID device**, to emulate hardware. Windows needs a virtual-HID driver (a UMDF
       driver, or a third-party bus); macOS needs a DriverKit system extension with Apple's
       entitlement. The largest of the three.
+      Deferred by the maintainer on 2026-10-24 (triage): parked.
 
 ## One build run for both systems (2026-09-21)
 
@@ -3831,18 +6293,27 @@ otherwise). The YAML parses, and the calls, inputs, permissions, `needs` and out
 checked by script. Written without a run, though, so these are open until the first push
 shows them:
 
-- [ ] The run starts at all. A call that grants less than the called workflow asks for, or
+- [x] The run starts at all. A call that grants less than the called workflow asks for, or
       passes an input it does not declare, is refused before any job runs.
-- [ ] Both downloads are in the one run, named as above, and `newer-macos` finds the macOS one
-      by that name.
-- [ ] The macOS reuse finds the previous Build run's `-macos` download. The first Build run has
+      Done: every Build run since 35651160216, triage 2026-10-24.
+- [x] Both downloads are in the one run, named as above, and `newer-macos` finds the macOS one
+      by that name. Done: run 40051316448, triage 2026-10-24.
+- [x] The macOS reuse finds the previous Build run's `-macos` download. The first Build run has
       none and builds, since runs of the old `macos-build.yml` are not looked at. After that, a
-      Luau-only push should log "reused the build from …".
-- [ ] Two pushes in quick succession each get a complete run with both downloads. Nothing
+      Luau-only push should log "reused the build from …". Done: run 39084811059, triage 2026-10-24.
+- [x] Two pushes in quick succession each get a complete run with both downloads. Nothing
       cancels a run any more; the old macOS workflow cancelled a superseded one.
-- [ ] "Re-run failed jobs" after a red import check or capture probe (both run after the macOS
+      Done: runs 39125723422 and 39126002847 overlapped, both complete, triage 2026-10-24.
+- [x] "Re-run failed jobs" after a red import check or capture probe (both run after the macOS
       upload) gets past the upload, which now overwrites the download the first attempt left in
       the run instead of failing on its name. The same for re-running the Windows job.
+      Done (2026-10-24, package 13), in run 40095762182 on `wip/pkg13-packaging` (fa1e39d). Its
+      first attempt was cancelled once the macOS job had uploaded, which left that job red after
+      its upload, as a red import check leaves it. "Re-run failed jobs" (attempt 2) ran the macOS
+      job and the jobs after it again: it reused attempt 1's build, its upload deleted attempt 1's
+      download (ID 12561386350) and wrote its own (12560884119), and newer-macos downloaded that
+      one, by its digest. A re-run of the Windows job alone (attempt 4) did the same with the
+      Windows download: ID 12561368580 deleted, 12561703183 written.
 
 The earlier runs of "Windows build" and "macOS build" keep their history and their downloads until
 those expire. Nothing triggers the two files on their own any more.
@@ -3860,14 +6331,17 @@ the naming job in `build.yml`. The log header says `version 0.1.0, build <commit
 `(0.1.0, build <commit>)`. Checked locally (unit tests, a headless run, `package.ps1` into a
 scratch folder); these only a real run can show:
 
-- [ ] The Windows job's capability step prints `log header: ... build <this run's commit>` with
+- [x] The Windows job's capability step prints `log header: ... build <this run's commit>` with
       no warning. A `-modified` warning there means the runner's checkout changed before the
-      compile; the `git status` below it says which file.
-- [ ] The macOS job's module load prints the same: the executable's own commit when the job
+      compile; the `git status` below it says which file. Done: run 39125723422, triage 2026-10-24.
+- [x] The macOS job's module load prints the same: the executable's own commit when the job
       built it, and the one `build-info.txt` beside the `.app` names when it reused one.
-- [ ] The first Luau-only push after this: the reuse step says "the package is build X, its
+      Done: the built case in every run, the reused case in run 39084811059, triage 2026-10-24.
+- [x] The first Luau-only push after this: the reuse step says "the package is build X, its
       executable was built from Y", the log header says `build X (binary built from Y)`, and
       the downloaded README's `Build:` line says both.
+      Done: run 39084811059 shows the reuse line, the log header and the README line, triage
+      2026-10-24.
 - [ ] Whether a reused macOS download keeps the permissions a tester granted to the build it
       reuses. Never observed either way. The bundle is left untouched for that reason (only
       `build-info.txt` and `README.txt` beside it change); a file inside it would need a new
@@ -3949,8 +6423,9 @@ Only a real session can show these:
       by `proc_pidpath`), has never run.
 - [ ] macOS: the alert of a start that gave up (`CFUserNotificationDisplayAlert`, shown before
       wxWidgets exists) appears in front and VoiceOver reads it.
-- [ ] macOS: the OS line reads `os macos aarch64 — Mac OS 15.x [64-bit]` or similar (os_info reads
+- [x] macOS: the OS line reads `os macos aarch64 — Mac OS 15.x [64-bit]` or similar (os_info reads
       SystemVersion.plist, and `sw_vers` behind it).
+      Done: in the CI logs ("Mac OS 15.7.9", "Mac OS 26.6.2"), triage 2026-10-24.
 
 ## Module installation and the registry, hardened (2026-09-21)
 
@@ -4015,10 +6490,11 @@ update flows of `crates/host/src/gui.rs`.
       are tested only against a table, and so is a percent-encoded branch in the raw path
       (`raw…/fix%2312/module.toml`), which raw.githubusercontent.com has to decode. Then the
       review dialog with NVDA: the text is read when it opens, Escape and the close box cancel,
-      and every button reads its label. The review is shown from the timer tick with its
-      re-entrancy guard lifted, so the modules keep running behind it; that nothing else stacks
-      a dialog meanwhile is argued in the code, not observed, and so is that a module error
-      raised during the review appears only after it closes.
+      and every button reads its label. The review is shown by `later`, right after the timer tick
+      that asked (gui.rs, since 2026-10-25; the tick used to show it with its re-entrancy guard
+      lifted), so the modules keep running behind it; that nothing else stacks a dialog
+      meanwhile is argued in the code, not observed, and so is that a module error raised during
+      the review appears only after it closes.
 - [ ] **Live (Windows): an update while the module holds a file open** — a sound playing. The
       rename of the installed folder is expected to fail and leave the module as it was, with
       the "is a file in it open?" message; not yet seen.
@@ -4028,16 +6504,49 @@ update flows of `crates/host/src/gui.rs`.
 - [ ] **Report upstream:** zip 8.6 `ZipArchive::extract` writes `top/C:\x` outside the target
       folder on Windows, and cap-std 4.0.3 lets `sub/C:x` out of its directory (both from the
       crate audit).
+      Deferred by the maintainer on 2026-10-24 (triage): the zip path escape is re-tested on the
+      newest zip first, and if it still escapes, one issue goes upstream from the maintainer's
+      account; the cap-std half is dropped, cap-std being no longer a dependency.
 - [x] **A failed install replaced the installed folder.** An archive that failed while
       unpacking, a manifest that differed from the review, or a download without `module.toml`
       left the user without the installed version. Each module is staged now (see the review
       round above); module discovery skips dot-folders.
-- [ ] **A failed multi-module install is not rolled back.** Dependencies are written first, so a
-      failure leaves nothing that cannot load, but it can leave dependencies nobody uses.
-- [ ] **Leftover staging folders are not cleaned up.** A crash mid-install, or a staging folder
-      whose removal failed (logged), leaves `modules/.staging-…` behind. Nothing loads it; it
-      has to be deleted by hand. Removing old ones at start-up would need a way to tell them
-      from an install running in another process (the CLI beside the manager).
+- [x] **A failed multi-module install is not rolled back** (built 2026-10-24). Dependencies were
+      written first, so a failure left nothing that could not load, but it could leave dependencies
+      nobody used. An install is all or nothing now (`install_plan_into`, registry.rs): every
+      module is downloaded, unpacked and checked in one staging folder first (`stage_one`, into
+      `modules/.staging-…/<folder>/new`), and only then are they moved in, dependencies first
+      (`swap_in`). A move that fails takes the modules moved in before it out again, the last
+      first, with the versions they replaced put back, and the message ends *Nothing in modules/
+      was changed.* A take-back that fails as well ends the taking back: the modules moved in
+      before it stay with it (they come before it in dependency order, so nothing that stays lacks
+      a dependency), the staging folder is kept while an installed version is still in it, and
+      the message says what stayed and where. Tested with the fake GitHub (a failed download, an
+      archive that breaks a rule, and an update whose new dependency is ready but which itself
+      differs from its review leave nothing behind; the staging folder stays only while it holds
+      the installed version) and with a `rename` that refuses chosen moves: the installed folder
+      held open, a new version that cannot move in with and without the installed one going back,
+      a take-back that fails with and without an installed version left in the staging folder, and
+      a folder that changed after the plan's check. docs/module-manager.md says it.
+- [x] **Leftover staging folders are not cleaned up** (built 2026-10-24). A crash mid-install, or a
+      staging folder whose removal failed (logged), left `modules/.staging-…` behind for good. At
+      start-up (`sweep_staging_at_start`, called by `run_set` beside the settings sweep) every
+      staging folder that has not changed for an hour (`STALE_STAGING`) is removed, and the log
+      says how many. The hour is what tells a leftover from an install running in another process
+      (the CLI beside the manager): a running install changes its staging folder once per module
+      it downloads (`stage_one` makes the module's folder after the download), and a download
+      gives up well within the hour — a compile-time assertion holds `STALE_STAGING` above twice
+      the request timeouts, counting the redirect to the archive as a second request. The time is
+      read from the folder itself (`symlink_metadata`): on Windows the listing of `modules/` keeps
+      a folder's time from before folders were made in it, and an install running for an hour
+      looked like a leftover. A staging folder that holds a version moved aside (`<folder>/old`, or
+      the `old` of earlier builds' layout) of a module that is not installed now is that module's
+      only copy and is kept, with a log line at every start saying to move it into `modules/`
+      under the name of the folder it came from (in the old layout read from a `.source.toml`).
+      Unit-tested with a clock an hour later, and with folders whose own time was set two hours
+      back. Not chosen: a lock file in each staging folder (`File::lock`) — exact, but a second
+      rule for the folders of earlier builds, and untried on the file systems a portable copy may
+      sit on (exFAT, a network share).
 
 ## Timers, JSON encode and the window already in front (2026-09-22)
 
@@ -4079,6 +6588,14 @@ window of the application open, or in a shipped module.
       module from the manager reports the manager window (it is in front then), so that case
       fires only on the next activation of the game — worth hearing once with NVDA to be sure
       it reads as intended.
+      `examples/taps` has such a trigger, on every window: each report and activation is said
+      (`Trigger: <title>`) and logged (`trigger N: …`), and a second later it asks for a picture
+      through duplication (`trigger N: asks for its picture`, then `… was taken after … ms`). The
+      opening came first when the log has `desktop duplication of … opened in … ms` before the ask
+      line, and the picture's wait is a frame's (the first one's with the first-read comparison),
+      not the opening's; without the head start, that line comes after the ask, and the wait holds
+      the opening. An opening that takes longer than the second (a cold graphics driver) also comes
+      after it.
 - [ ] **macOS, never run on a Mac: `onTrigger { initial = true }`** — the only report a game
       that is already frontmost at load gets there, asked through `ax::active_window()` from
       the tick. Check it with an application already in front at load, and with one that does
@@ -4088,10 +6605,14 @@ window of the application open, or in a shipped module.
       and at that moment that is our own manager; check that the answer comes at once rather
       than after a timeout on our own process. A module without an `initial` trigger does not
       ask.
-- [ ] **No module uses the three yet.** The overlay runtime still works around the missing
+      `examples/taps` has such a trigger (above); the Mac ignores its `[screen]`.
+- [x] **No module uses the three yet.** The overlay runtime still works around the missing
       cancel with generation counters (`Overlay:afterIdle`), and checks the window in front at
       load itself (`_recheck` after registering). Moving it onto `cancel` and
       `initial = true` is a behaviour change for every overlay and needs its own live test.
+      Decided by the maintainer on 2026-10-24 (triage): the runtime is not moved onto
+      `host.timer.cancel` and `initial = true`; it keeps its generation counters and its own check
+      at load.
 
 ## Keys written once, said per platform (2026-09-22)
 
@@ -4155,8 +6676,9 @@ Everything else here stands.
       once.
 - [ ] **macOS: how VoiceOver says the described keys** ("Shift+Command+F6": whether the `+`
       is read as "plus", and whether the order sounds natural).
-- [ ] **macOS: the plain-pattern log line** for Kontakt's in-DAW patterns (`^NIChildWindow%x+$`)
+- [x] **macOS: the plain-pattern log line** for Kontakt's in-DAW patterns (`^NIChildWindow%x+$`)
       should appear once per pattern at start-up; not yet seen in a Mac log.
+      Obsolete: Kontakt's patterns are keyed by system since bde3eb0, triage 2026-10-24.
 - [ ] **Windows (live, with NVDA): the announcements** now say "Control+L" where they said
       "Ctrl+L", a control or tab whose hotkey the host refuses no longer says its key, and a
       Ctrl+Alt key checked on a German layout reports `altgr` with the character (seen in a
@@ -4166,22 +6688,37 @@ Everything else here stands.
       `mod`/`cmd` field (xplat-audit A4): settled by the roles (2026-09-22). Its fields are
       roles, so on a Mac `ctrl` is Command held and `win` Control held; `ctrl` is the neutral
       field.
-- [ ] **To confirm (maintainer): `check` without the `keys` capability.** `normalize`,
+- [x] **To confirm (maintainer): `check` without the `keys` capability.** `normalize`,
       `describe` and `check` are in `FREE_MEMBERS`, and `check` is the one of the three that
       reads more than the string — the character the current layout types with a Ctrl+Alt or
       Option chord. Kept free so that any module can ask before it announces a key; to be moved
       behind `keys` if that read should need the declaration.
-- [ ] **To decide: should `check` say that no key of the current layout types a letter?** On
+      Decided by the maintainer on 2026-10-24 (triage): `check` stays free.
+- [x] **To decide: should `check` say that no key of the current layout types a letter?** On
       macOS such a hotkey is accepted and parked until a layout that types the letter is
       selected (see "macOS: letters follow the keyboard layout" below), and `check` stays
       structural: `no-keycode` is F21–F24 only, and `ok` is true for the letter. A
       layout-dependent reason would have to be one that does not refuse (`register` does not
       raise for it) and would be asked of the layout even with `layout = false`.
-- [ ] **`examples/overlay-attach` and the README still use Ctrl+Alt+1 and Ctrl+Alt+3**
+      Decided by the maintainer on 2026-10-24 (triage): no; `register` and `send` already answer
+      `not_supported`.
+- [x] **`examples/overlay-attach` and the README still use Ctrl+Alt+1 and Ctrl+Alt+3**
       (`examples/overlay-attach/src/main.luau`, `README.md`, the overlay demo). Ctrl+Alt is
       AltGr on Windows, where a layout can type a character with 1 or 3 (`check` says `altgr`).
       On a Mac they are Command+Option+1/3 since the roles, off VoiceOver's layer. A key the
       overlay captures only while it is active would suit an example better.
+      **Built (2026-10-24, package 13).** `Alt+1` and `Alt+3`, Option+1/3 on a Mac, in the example
+      and in the README, and the example's header says why not Ctrl+Alt. A control's hotkey is
+      held only while its overlay is active, so they are taken only while Notepad is in front. Not
+      changed: `docs/api/overlay.md`'s `O:activate` example registers `Ctrl+Alt+3` for the whole
+      session, and `tools/inspect` holds `Ctrl+Alt+I`, `C` and `U` (the next item).
+- [ ] **The Ctrl+Alt keys left in `docs/api/overlay.md` and `tools/inspect`** (package 13,
+      2026-10-24). `docs/api/overlay.md`'s `O:activate` example registers `Ctrl+Alt+3` with
+      `host.hotkey.register`, held for the whole session, in an example authors copy: a German
+      layout types ³ with AltGr+3, and the hotkey takes it from the user everywhere (`check`
+      says `altgr`). `tools/inspect` registers `Ctrl+Alt+I`, `C` and `U` the same way on
+      Windows, for as long as it runs. Move both to keys `check` does not say `altgr` for, or
+      to ones held only while an overlay is active, as `examples/overlay-attach` now does.
 - [x] **Letters by layout on macOS** (decided 2026-09-21 for step 3; xplat critique issue 1).
       Built in step 3 as well: see "macOS: letters follow the keyboard layout" in the next
       section, and what to verify on a Mac there. Letters in sends follow the layout with it
@@ -4400,12 +6937,15 @@ the `Mod`/`Global` tokens of the same morning.
   - Examples: `hotkey`'s `Ctrl+Alt+H` would be Command+Option+H, Hide Others in most
       applications' menu and taken from all of them while registered, so the example picks
       `Cmd+Shift+F7` on a Mac (Windows keeps `Ctrl+Alt+H`): it fires with F-keys set as standard
-      function keys, or with fn held, and says "Shift+Command+F7". `keys`' `Ctrl+Alt+O`,
-      `settings`' `Ctrl+Alt+S` and `overlay-attach`'s `Ctrl+Alt+1`/`3` are Command+Option.
+      function keys, or with fn held, and says "Shift+Command+F7". `keys`' `Ctrl+Alt+O` and
+      `settings`' `Ctrl+Alt+S` are Command+Option.
   - Unchanged on a Mac: every `Alt+…` key (Option, as before, in Komplete Kontrol, Kontakt,
       Melodyne, Soundiron and u-he), the reload key and daw-hosts' key (Command+Shift+F5/F6).
       `hotkey-test-a`/`b`'s `Ctrl+Alt+Win+F8` also stays: Command+Option+Control+F8, still on
-      VoiceOver's layer, a test tool.
+      VoiceOver's layer, a test tool. `overlay-attach`'s keys are `Alt+1` and `Alt+3` since
+      2026-10-24 (package 13; `Ctrl+Alt+1`/`3` before), so Option+1 and Option+3, which type a
+      character in most layouts (`check` says `composes`): with the overlay active they fire
+      and the character is not typed.
 - [x] **Review follow-ups (2026-09-22).** A spec that spells the Ctrl role both ways
       (`"Control+Command+F"`, `"Ctrl+Cmd+F"`) is a parse error naming the two words and `Meta`,
       rather than one key a Mac author did not mean (Command+F instead of Control+Command+F); no
@@ -4439,11 +6979,12 @@ the `Mod`/`Global` tokens of the same morning.
 
 ## Seen in the first session with the log backend (2026-09-22)
 
-- [ ] **wxdragon warns once at start:** `[dep:wxdragon] warn: Warning: C++ returned invalid
+- [x] **wxdragon warns once at start:** `[dep:wxdragon] warn: Warning: C++ returned invalid
       TreeItemId pointer 0x..., rejecting`, logged right after the installed list is filled. It
       was invisible before our dependencies' messages reached the log. Find which tree call
       returns the invalid item (the module manager's tree, gui.rs) and whether anything the user
       sees is missing because of it.
+      Done: 0a48756; the test at gui.rs:3476-3490 holds it, triage 2026-10-24.
 
 ## Grid cells and window regions (2026-09-22)
 
@@ -4558,8 +7099,10 @@ with a window of the application open, or against a game.
 - [ ] **An in-repo benchmark of `cells::reduce`.** The 8 ns a pixel in `screen.md` was measured
       with a scratch crate that borrowed `cells.rs` (release build, i7-8700K); an `#[ignore]`
       test would keep the number true when the code changes.
-- [ ] **Share the predicate with templates** when a template colour test is built:
+- [x] **Share the predicate with templates** when a template colour test is built:
       `cells::Predicate` is that test, and a second parser would be a second set of rules.
+      Decided by the maintainer on 2026-10-24 (triage): closed; the reminder belongs in a one-line
+      note on `cells::Predicate`.
 
 ## Text recognition off the event loop (2026-09-22)
 
@@ -4600,18 +7143,22 @@ What only a person, a Mac or a measurement can settle:
       per lane, p50 and p95, with Melodyne polling and while tabbing through an overlay. The log's
       "ocr: N region(s) … waited" line covers jobs over 100 ms. (The input barrier's waits were
       part of this until step 11.3 removed it.)
-- [ ] **O4** — a synchronous `recognize` inline against the same read queued and waited for.
-- [ ] **O5** — confirmation only: Windows with the resolver hands `"de-DE"` for `"de"`; whether
+- [x] **O4** — a synchronous `recognize` inline against the same read queued and waited for.
+      Obsolete: overtaken by 8df17ff, triage 2026-10-24.
+- [x] **O5** — confirmation only: Windows with the resolver hands `"de-DE"` for `"de"`; whether
       `TryCreateFromLanguage("de")` alone would have worked is now moot.
+      Done: the resolver is unit-tested in ocr/lang.rs, triage 2026-10-24.
 - [ ] **O6 (Mac)** — Vision's accurate and fast language lists on macOS 12, 14, 15 and 26, and what
       Vision does with a tag it does not list (the resolver never hands it one, but `recognize`
       does while the list is not known yet).
-- [ ] **O7 (Mac)** — what one Vision pass costs on the recognise thread, against the pump thread.
+- [x] **O7 (Mac)** — what one Vision pass costs on the recognise thread, against the pump thread.
+      Done: answered by CI run 36972644006 (ocr-bench, "Text recognition on the Mac, measured"),
+      triage 2026-10-24.
 - [ ] **O8 (Mac)** — the spelling `NSLocale.preferredLanguages` gives ("de-DE", "de", "de-Latn-DE")
       and that it resolves; and that asking for it off the main thread is fine.
 - [ ] **O9** — the line separator in `OcrResult.Text()` (what `recognize` returns as `text`).
-- [ ] **O10** — whether the GitHub Windows runner has an OCR language, which decides whether a CI
-      probe can assert a `read`.
+- [x] **O10** — whether the GitHub Windows runner has an OCR language, which decides whether a CI
+      probe can assert a `read`. Done: it has en-US (run 40051316448), triage 2026-10-24.
 - [ ] **O11 / O12 / O17** — `OcrEngine.MaxImageDimension`; what `Cancel()` does after a timeout;
       how long a whole-screen read takes on the reference machine. Together they decide a 5 s
       guard on `RecognizeAsync` (`SetCompleted` once, never `get()`), which is not built: the
@@ -4631,9 +7178,10 @@ What only a person, a Mac or a measurement can settle:
       days of uptime"; the question stands for the hours in which nothing is captured.)
 - [ ] **O19** — the cost of deciding the small-text path by the content crop instead of the
       region's size (up to 1 MP), and whether it changes any read in the repo's modules.
-- [ ] **Mac, first run:** a `read` from a headless probe — the capture from the `screen-capture`
+- [x] **Mac, first run:** a `read` from a headless probe — the capture from the `screen-capture`
       thread (ScreenCaptureKit's answer while the pump is not the thread waiting), rows from
       Vision's observations, `languages()` and `resolveLanguage("de")`.
+      Done: the macos-26 CI job reads 3 words in 294 ms, triage 2026-10-24.
 - [ ] **Not built yet from the design:** the capture-probe `read` line and its CI assertion
       (informational on Windows first; the probe reads a snapshot with `read` since 2026-09-26,
       but not the live screen); `expect`. Snapshots on the `screen-capture` thread are built
@@ -4664,7 +7212,7 @@ What only a person, a Mac or a measurement can settle:
 - [ ] **`read` with a window region, live:** a minimised game's region answered `"failed"` with
       the client-area reason while the other regions of the same call are read, and a region
       that follows the window when it is resized — neither has run outside the unit tests.
-- [ ] **Measure: do the neural recognitions pile up under `read`?** They still start beside
+- [x] **Measure: do the neural recognitions pile up under `read`?** They still start beside
       `Windows.Media.Ocr` for every small region, on purpose. But `read` is no longer paced by the
       event loop: a 64-region call starts 64 of them at once, all queuing on the one session
       lock, and a region that really needs the fallback waits behind every one of them that will
@@ -4673,6 +7221,8 @@ What only a person, a Mac or a measurement can settle:
       call first. If it matters, a way that keeps the start parallel: hand the thread a flag, set
       when `Windows.Media.Ocr` answers or the blank guard fires, and have `paddle_ocr::recognize`
       return early when it is set — after the preprocessing, before it takes the session lock.
+      Done: one recogniser thread now, and a region no longer wanted is skipped
+      (paddle_ocr.rs:795-967), triage 2026-10-24.
 - [ ] **An exit that hung in a third-party audio DLL** (seen 2026-09-22, not OCR): one of five
       headless runs that exited on their own (a module that fails to load, so nothing is
       pending) never finished exiting. Our exit had completed; the last thread sat in
@@ -4839,7 +7389,10 @@ in this order, and what is not built:
       is left are the measurements and live checks listed in those two sections.
 - [ ] **Step 7 — own input tagged, scan codes, hold, new key names** (`host.input.send`; item
       e1 of the small-API design as the critique revised it). Not built:
-  - **Own input tagged.** Every `SendInput` of the host — keys and mouse — carries a tag in
+  - **Own input tagged.** (In part since 2026-10-23: `host.input.send`'s key events carry a mark,
+      which so far only keeps them out of the count of quick repeats and out of the hook's record of
+      a screen reader's modifier — "Quick repeats" above.)
+      Every `SendInput` of the host — keys and mouse — carries a tag in
       `dwExtraInfo`, and every event the host posts on macOS a value in
       `kCGEventSourceUserData`. The keyboard hook and the event tap let a tagged event through
       without capturing it, arming a tap or counting it as a screen reader's modifier, so a
@@ -4860,7 +7413,8 @@ in this order, and what is not built:
       once; a crash cannot release, which the docs must say. On macOS the key goes down now
       and up later, with the modifiers as flags on both events.
   - **New key names:** `Insert`/`Ins`; `Numpad0`–`Numpad9`, `NumpadMultiply`, `NumpadAdd`,
-      `NumpadSubtract`, `NumpadDecimal`, `NumpadDivide`; punctuation by position under the W3C
+      `NumpadSubtract`, `NumpadDecimal`, `NumpadDivide` (the keypad's built 2026-10-23, with
+      `NumpadEnter`: "Quick repeats" above); punctuation by position under the W3C
       `KeyboardEvent.code` names — `Minus`, `Equal`, `BracketLeft`, `BracketRight`,
       `Backslash`, `Semicolon`, `Quote`, `Backquote`, `Comma`, `Period`, `Slash`,
       `IntlBackslash`. The internal id stays the US-layout virtual key. Windows: `capture`
@@ -4880,6 +7434,8 @@ in this order, and what is not built:
       key across calls. The same reference counts, release thread and releases as `hold`, with
       `maxHold` 10000 ms by default; named `releaseHeld`, not `releaseAll`, beside
       `host.keys.releaseAll`.
+      Deferred by the maintainer on 2026-10-24 (triage): until a module needs to hold a key across
+      calls.
 - [ ] **`host.keywatch` — a keyboard observer that only listens** (decided 2026-09-21: later;
       item d of the small-API design). Today `host.keys.capture` always takes the key away, and
       there is no listen-only mode for ordinary keys. A namespace shaped like
@@ -4895,6 +7451,7 @@ in this order, and what is not built:
       key a low-level hook swallows — ours or a screen reader's — still reaches Raw Input;
       `RIDEV_INPUTSINK` on a message-only window; `hDevice` and `ExtraInformation` of injected
       keys; on macOS the target pid, VoiceOver and the injected source.
+      Deferred by the maintainer on 2026-10-24 (triage): revisited after the hook-watch NVDA test.
 
 ## Screen snapshots, the synchronous core (2026-09-26)
 
@@ -4949,7 +7506,7 @@ What only a person, a Mac or a measurement can settle:
       `display_at` for each point), and whether a capture `frame::plan_points` plans across such
       a gap comes back whole — a clipped one fails the whole call, where the same points read one
       `pixel` at a time would each be answered.
-- [ ] **Decided while planning, for the maintainer to confirm:** the region of `snapshot` and
+- [x] **Decided while planning, for the maintainer to confirm:** the region of `snapshot` and
       `crop` is required and read strictly (no whole-screen default); a template cut from a
       snapshot needs its region wholly inside; `pixels` reads its points strictly (whole
       numbers, where `pixel(x, y)` cuts a fraction); macOS snapshots keep the backing image
@@ -4958,12 +7515,14 @@ What only a person, a Mac or a measurement can settle:
       snapshot held while its module was disabled is made again on the same snapshot. Those two
       together mean a disabled module's held searches keep their snapshots' pixels, uncharged,
       for as long as it stays disabled: bounded in number (nothing new is queued meanwhile), not
-      in time.
-- [ ] **Snapshot reads in the observation line.** `profile`, `cells` and `matchCells` on a
+      in time. Confirmed by the maintainer on 2026-10-24 (triage).
+- [x] **Snapshot reads in the observation line.** `profile`, `cells` and `matchCells` on a
       snapshot do their reduction on the event loop, and it is not timed: the observation line
       counts screen touches, and a read of a snapshot touches none. So a module that reduces a
       large snapshot often stalls the event loop without the log saying so. A field of its own
       for them (`snap_us`, say) would.
+      Done: the reductions run on the image worker (7a76e8d) and are counted apart, triage
+      2026-10-24.
 - [x] **capture-probe** has its snapshot lines (2026-09-26): a `snapshot`, `pixels` of three
       points beside `pixel` of the same points, from the screen and from the snapshot, a `save`
       of the snapshot, a plain `snapshotAsync`, a change wait on a still screen and a
@@ -5050,17 +7609,20 @@ person, a Mac or a measurement can settle:
       (press, change, speech), under load — Melodyne's selection watcher polling beside it. (A
       click held behind a plain `snapshotAsync` was part of this until step 11.3 removed the input
       barrier: a module clicks in the callback now.)
-- [ ] **Decided while planning, for the maintainer to confirm:** the callback is `cb(snap, why, info)`, not `cb(snap, info)` with `info.error`; a newer
+- [x] **Decided while planning, for the maintainer to confirm:** the callback is `cb(snap, why, info)`, not `cb(snap, info)` with `info.error`; a newer
       request with the same key answers the older one `nil` and a reason even when its picture was
       already taken (no `newer` as `host.ocr.read` has); `at` is a `host.now()` time, not a delay;
-      the input barrier covers plain requests and a change wait's first picture without `from` or
+      ~~the input barrier covers plain requests and a change wait's first picture without `from` or
       `at`, not timed requests or waits with `from` (void since step 11.3, 2026-10-10: the
-      maintainer removed the barrier, and nothing holds a module's input for a picture);
+      maintainer removed the barrier, and nothing holds a module's input for a picture)~~;
       `host.ocr.read` on a snapshot cuts each region to the snapshot, and a region with nothing
-      in it fails alone; `recognize` and `recognizeMany` raise for a `snapshot` key instead of
-      ignoring it; `snapshotAsync`'s keys are their own (a text read with the same key never
-      replaces one); per module the oldest request is ended, in the whole application the newest
+      in it fails alone; `recognize` ~~and `recognizeMany`~~ raise for a `snapshot` key instead of
+      ignoring it; ~~`snapshotAsync`'s keys are their own (a text read with the same key never
+      replaces one)~~; per module the oldest request is ended, in the whole application the newest
       refused; the change wait lives in `ocr/change.rs`, beside the thread that drives it.
+      Confirmed by the maintainer on 2026-10-24 (triage); struck what no longer exists: the input
+      barrier (removed in step 11.3), `recognizeMany`, and `snapshotAsync` (folded into
+      `snapshot(opts, cb)` by slice F).
 - [x] **Headless check of the asynchronous half** (debug build, 1920x1080, standard path,
       2026-09-26): a plain `snapshotAsync` of 300x100 was answered 24 ms after the call, its
       picture taken 7 ms after it; `at = host.now() + 150` was taken 170 ms after the call; a
@@ -5073,7 +7635,7 @@ person, a Mac or a measurement can settle:
       one wait were ended by the module's limits and the rest answered with a picture; 33
       callbacks for 33 requests; every mistake raised with its message; the probe's three
       snapshot callbacks came. Release times are not measured.
-- [ ] **Decided while fixing the review of the asynchronous half (2026-09-26), for the
+- [x] **Decided while fixing the review of the asynchronous half (2026-09-26), for the
       maintainer to confirm:** a change that undoes itself before a `settle` spell ends — a
       flash, a cursor that moved off and back — is no change, and the wait looks on (`changed` is
       never said of a picture equal to the baseline); `snap.inputEpoch` is `host.inputEpoch()`
@@ -5087,9 +7649,11 @@ person, a Mac or a measurement can settle:
       (was 3 × and 15 ×); a request ended by a key or a limit gives its bytes back at once; a
       newer keyed request made by a callback in the same delivery batch supersedes an older answer
       in it; a wait with a `from` that cannot be its baseline (not holding every watched region,
-      or taken another way than the module reads) holds input like one without; a read of a
+      or taken another way than the module reads) ~~holds input like one without~~; a read of a
       snapshot counts the part its regions cover in the 256 MB picture budget; desktop
       duplication falling back plans the standard captures of a round as a standard round is.
+      Confirmed by the maintainer on 2026-10-24 (triage); "holds input like one without" struck, the
+      input barrier being gone since step 11.3.
 - [x] **Review of the asynchronous half, fixed** (2026-09-26): the sixteen findings of the
       adversarial review — the points above, the docs of `inputEpoch`, of the effective size limits (a
       change wait at most 11,184,810 pixels on Windows and 4,793,490 points on macOS in an
@@ -5098,7 +7662,7 @@ person, a Mac or a measurement can settle:
       checks the picture for the bubble; a panic anywhere in a round's own code answers every
       request of it; new tests for each, the ones the review found would not fail when their fix
       was reverted included.
-- [ ] **Decided while fixing the final reviews of step 6 (2026-09-26), for the maintainer to
+- [x] **Decided while fixing the final reviews of step 6 (2026-09-26), for the maintainer to
       confirm:** the budget for a window region is answered, not raised — `snapshot`, a
       snapshot's `crop` and `snapshotAsync` answer `nil` and `at the window's current size this
       module's snapshots would hold …` (or the application's sentence), as the size limit is
@@ -5115,6 +7679,7 @@ person, a Mac or a measurement can settle:
       the same, nothing is ended; a refused request gives its charge back at once. The docs'
       menu example waits with `settle = 50` and reads once more 150 ms after the answer, gated on
       the game being in front; the bubble example uses `settle = 40`.
+      Confirmed by the maintainer on 2026-10-24 (triage).
 - [x] **Final reviews of step 6, fixed** (2026-09-26): the unit tests that assumed Windows'
       least time between rounds (8 ms, where macOS has 33 ms) or its estimate factor (1, where
       macOS reserves five times the pixels) derive them now — `over_budget_…`,
@@ -5137,6 +7702,7 @@ person, a Mac or a measurement can settle:
       recogniser's input and `lang`; a call that cancels a module's pending `snapshotAsync` by
       its key without asking again (now only a newer request with the key, which is itself
       taken, or disabling the module ends one).
+      Deferred by the maintainer on 2026-10-24 (triage): until its measurements exist.
 
 ## Menus: each module names its tests, and no timer decides (2026-09-26)
 
@@ -5366,12 +7932,15 @@ decision, hooked into one interface the overlay runtime provides.
       reads cost. The probe (Cmd+Shift+F9) logs a `foreground:` line beside the window it
       probes, saying whether it is that window; and every hold over a menu's window that ends
       with no test seeing the menu logs the runtime's `the keyboard goes to …` line.
-- [ ] **A busy Mac application reads as "no menu" to the accessibility tests.** The host leaves
+- [x] **A busy Mac application reads as "no menu" to the accessibility tests.** The host leaves
       an application that did not answer alone for 5 s (`BUSY_PENALTY`, `backend/macos/ax.rs`)
       and `find` answers false meanwhile, so a menu only the accessibility tests see (a
       standalone Kontakt 8's File menu) closes after two ticks and opens again afterwards.
       Documented under overlay.md's macOS notes; telling "could not ask" from "no menu" needs a
       host change — the maintainer's decision.
+      Done: with the typed errors a busy application answers `nil` and `timeout` (ax.rs:381-385);
+      one stale comment is left at overlay-runtime main.luau:7074-7075, build work, triage
+      2026-10-24.
 - [x] **Decided 2026-09-26: the host's 60 s rule is gone.** On macOS `native_menu_open` treated a
       menu depth that had not moved for 60 s as closed (`STUCK_MENU_MS`, `backend/macos/watch.rs`),
       and the event tap's own pass-through followed it — a timed decision about UI state. Removed:
@@ -5568,26 +8137,46 @@ seven cases (a fresh earlier package, a reused one, a README naming another comm
 itself, the older `-macos` kind, a failed download, none at all); its artifact query through
 gh's own jq against the real runs. Only a run shows:
 
-- [ ] The first run with this change builds the Mac executable: the newest earlier macOS
+- [x] The first run with this change builds the Mac executable: the newest earlier macOS
       download is of the older `-macos` kind, and the reuse step says so and builds. "Build
       the documentation" passes on the Mac, the Package step prints `Docs: N page(s), N
       rewritten` from pwsh, and "Zip the download" lists `docs` and no `build-info.txt`, then
       writes `automation-platform-<version>-<commit>-macos.zip`.
-- [ ] The run's page lists that file as the macOS artifact, and downloading it in a browser
+      Done: every Build run since 689d5b5, triage 2026-10-24.
+- [x] The run's page lists that file as the macOS artifact, and downloading it in a browser
       gives the zip itself: a double-click in Finder makes the `AutomationPlatform` folder, with
       the `.app`, `docs/index.html`, `modules` and `README.txt`, and nothing else zipped inside.
-- [ ] `newer-macos` on 14 and 26: the download step reports a raw file (not an extraction), the
+      Done: run 40051316448, triage 2026-10-24.
+- [x] `newer-macos` on 14 and 26: the download step reports a raw file (not an extraction), the
       unpack step finds the executable runnable, no inner zip, the documentation, and the
       signature verifying (a warning otherwise), and the log header names this run's build.
-- [ ] Windows: the Package step's README check passes, the download has no `build-info.txt`,
+      Done: run 40051316448; macos-14 was replaced by macos-15 with the older functions (1e8a540),
+      triage 2026-10-24.
+- [x] Windows: the Package step's README check passes, the download has no `build-info.txt`,
       and the capability step's log header still names this run's commit.
-- [ ] The first Luau-only push after that reuses: "reused the build from …", "The documentation,
+      Done: windows-build.yml:336-337, green, triage 2026-10-24.
+- [x] The first Luau-only push after that reuses: "reused the build from …", "The documentation,
       into the reused package" runs, "Zip the download" lists `build-info.txt`, `newer-macos`'s
       "Unpack it the way a tester does" prints it with `commit=` and `binary=`, and the
       downloaded README's `Build:` line and the log header say both commits, with no line after
-      the header saying the file was not used.
-- [ ] "Re-run all jobs" on a run: the macOS upload replaces the first attempt's file (overwrite
+      the header saying the file was not used. Done: run 39084811059, triage 2026-10-24.
+- [x] "Re-run all jobs" on a run: the macOS upload replaces the first attempt's file (overwrite
       by the file's name), and `newer-macos` downloads the new one.
+      Done (2026-10-24, package 13), attempt 3 of run 40095762182, though not by the overwrite:
+      the run's downloads were gone when the re-run began. The reuse step found none ("no earlier
+      run with a macOS download still in it", the run being its branch's only one) and built the
+      Mac executable again; neither upload logged a deletion, each wrote a new file (macOS
+      12560669221, Windows 12561368580), and both newer-macos legs downloaded the new macOS one,
+      by its digest. So the reuse step's comment, "On a re-run it can hold the one an earlier
+      attempt uploaded", holds for "Re-run failed jobs" and a single job's re-run, not for "Re-run
+      all jobs" (the next item).
+- [ ] **The reuse step's comment on re-runs** (`.github/workflows/macos-build.yml`, "Reuse the
+      last build when the Rust has not moved"): "On a re-run it can hold the one an earlier
+      attempt uploaded" is true for "Re-run failed jobs" and a single job's re-run, which keep
+      the run's downloads, and not for "Re-run all jobs", whose attempt found them gone and built
+      again (attempt 3 of run 40095762182, the item above). Say so in the comment: the 2026-10-24
+      triage's package 4, the first in its order to change `macos-build.yml`, or 11 or 15, which
+      change it too, if one of them is built first.
 
 ## The keyboard hook over days of uptime (2026-09-27)
 
@@ -5993,13 +8582,60 @@ the macOS system events) are not in this list. Done for Windows and the shared c
       the output switched in Control Center: `[sound] the audio output reported an error` or
       `… opened again`, and the next sound audible (cpal's `DeviceIsAlive` listener, from its
       source; never seen live — which is why `sound.md` does not describe it).
-- [ ] **`host.sound` on rodio 0.21** (checked from its source 2026-09-27, not taken in the uptime
+- [x] **`host.sound` on rodio 0.21** (checked from its source 2026-09-27, not taken in the uptime
       change): `OutputStreamBuilder::with_error_callback` and `open_default_stream` do what
       `sound.rs`'s `build`/`stream` do by hand. Moving means cpal 0.15.3 → 0.16 on both
       platforms (the macOS half only verifiable on a Mac), `Sink::connect_new` instead of
       `try_new`, `log_on_drop(false)`, and keeping the default-device check (its
       `OutputStream` does not name its device). Also removes cpal 0.15.3's leaked event handle
       per failed output, if 0.16 fixed that (not checked).
+
+      **Taken** (2026-10-25, wip/deps step C), as rodio 0.23.0 on cpal 0.18.2, not 0.21: 0.21
+      (cpal 0.16) and 0.22 (cpal 0.17) keep the leak — their WASAPI `Stream` closes the event only
+      when its thread is still there to take the terminate command — and cpal 0.18.0 gave the
+      event to the thread's context, which closes it as the thread ends. 0.22.2 also fixed a mixer
+      that sometimes never started a source added to it (rodio#855), and sounds come at any time.
+      0.23 itself only moves to cpal 0.18's one error type. sound.rs is now rodio's
+      `DeviceSinkBuilder::from_device` with our error callback and `log_on_drop(false)`, and the
+      sink's own mixer; `build`, `stream` and the hand-made mixer are gone (rodio's dispatch also
+      covers I24, which cpal 0.18 can pick as a device's default). Kept on purpose: the
+      default-device check, now by cpal's `DeviceId` (`Device::name` is gone), and our own
+      fallback loop. rodio's `open_default_sink` takes no error callback, skips every Core Audio
+      device (their descriptions name no driver), and opens cpal's handle that follows the
+      default, which on Windows is activated in a way that can fail for the rest of the process
+      (cpal#1402, open, fix #1413 not released): the output is opened on the default's endpoint,
+      looked up by its id (`device_by_id`), as 0.15.3 opened it. `BufferSize::Default` kept
+      against rodio's fixed ≈ 50 ms. cpal's notices through the error callback (`Xrun`,
+      `RealtimeDenied`, `DeviceChanged`) are not failures (`fails_the_output`). cpal's `realtime`
+      feature through a direct `cpal` entry (adds audio_thread_priority 0.35.1, MPL-2.0), so the
+      Windows audio thread keeps the raised priority 0.15.3 gave it unasked (MMCSS "Audio", or
+      time-critical); a test fails when rodio and that entry name two cpals. rodio's default
+      features off but playback and the four formats: no microphone, MP4/AAC or dither. WAV, FLAC
+      and Vorbis now decode through Symphonia (hound, claxon and lewton left the build), checked
+      on every sound the repository ships; its decoder reads the first block when it is made, on
+      the event loop (sound.md says so). `Sink::connect_new` never applied: sound.rs has no Sink.
+      Gone from the graph: windows 0.54, and on the Mac coreaudio-sys with its bindgen run
+      (coreaudio-rs 0.14 is objc2's). sound.rs type-checks for both Mac slices with the host's
+      features (a scratch crate around the unchanged file, as macos-check cannot borrow it
+      without mlua); linking and running it there is CI's macOS job. What is left: the item below.
+- [ ] **Live (Windows with NVDA, and the next Mac session): `host.sound` on rodio 0.23** (built
+      2026-10-25, not run). Windows, before wip/deps is merged: `examples/sound` plays with NVDA
+      running; make another device the default and play (one `opened again` line, the sound on the
+      new device); unplug a USB device while a sound plays (`the audio output reported an error`,
+      the next sound on the new default); Process Explorer shows the audio thread of the process
+      at a raised priority while a sound plays. Mac (the item "Next Mac session" above still
+      stands; a stream on one device keeps cpal's `DeviceIsAlive` listener): Audio MIDI Setup's
+      Format of the output device before and after the first sound — cpal 0.18 sets the device's
+      physical format to its stream's where it can (`set_physical_format`, cpal #1147), which
+      0.15.3 never did, and an interface shared with a DAW could be switched; no microphone prompt
+      at the first sound; a DAW that changes the device's sample rate gives one `the audio output
+      reported an error` line (cpal 0.18 now listens for the rate, `StreamInvalidated`) and the
+      next sound plays; and CI's macOS job links and runs `cargo test` on cpal 0.18 / rodio 0.23.
+- [ ] **rodio's `speakers` API, and cpal#1413.** rodio 0.23 calls itself a stopgap: its next major
+      release replaces `DeviceSinkBuilder` with the `speakers` API (experimental in 0.23), whose
+      fallback to another device rodio leaves to the caller — keep ours when moving. And once cpal
+      ships #1413 (cpal#1402's fix), look again at whether sound.rs still has to pin the
+      endpoint by id rather than open cpal's handle that follows the default.
 
 ## macOS over days of uptime (2026-09-27)
 
@@ -6404,7 +9040,7 @@ in 12.3); Info.plist carries `NSInputMonitoringUsageDescription`. What only a Ma
       `tccutil reset ScreenCapture com.automationplatform.app`: does the next start's request
       then add the entry again, or does it — as reported after "−" (forums thread 818415) —
       need the Mac restarted first?
-- [ ] **Does the key tap need Input Monitoring at all?** It is created active, the kind
+- [x] **Does the key tap need Input Monitoring at all?** It is created active, the kind
       Accessibility governs, and it suppressed keys in the first session (12.7.6) — whether
       Input Monitoring was granted then is unknown, because the line that said so read the
       posting side. Read the new `input monitoring` line on each Mac next to `the event tap
@@ -6412,6 +9048,7 @@ in 12.3); Info.plist carries `NSInputMonitoringUsageDescription`. What only a Ma
       `denied`, it is not needed, and Input Monitoring should stop being `blocking` — a
       `denied` reading puts the startup window in front of the user today. Until measured it
       stays blocking, as it was.
+      Done: no, seen on macOS 26.6 (item 1b above); optional since 9b8aecb, triage 2026-10-24.
 - [ ] **Input Monitoring's button.** With the `input monitoring` line `unknown` (or after
       `tccutil reset ListenEvent com.automationplatform.app`): press "Open the Input Monitoring
       settings". The log's `input monitoring: asked with CGRequestListenEventAccess` line gives
@@ -6573,15 +9210,15 @@ system.
       in-Komplete-Kontrol cells are declared absent on a Mac (`macos = false`). Komplete Kontrol,
       u-he, Melodyne, ARC ON:EAR and the Kontakt library modules named no DAW and are unchanged.
 - [ ] **sforzando in a DAW on a Mac — the wordmark, never read there.** The binding used to be
-      recognised in REAPER by the window's title; now by a `PlogueXMLGUI` pane (nothing of
-      sforzando's is published on a Mac, so in practice not) or by the "sforzando" wordmark read
-      off the event loop at 597..770 x 29..74 of the panel — the Windows region (605..762 x
-      33..70) grown by 8 and 4 points for the Mac build, which moved the read-outs by up to 7 and
-      4. At the next session, sforzando in REAPER (chain and floating) and in Logic: the
-      `attachEmbedded: [host-panel] panel of '…' … identify=true — 'sforzando'` line, the overlay
-      coming up and its read-outs landing. `identify=false` with sforzando plainly on screen means
-      the region misses the wordmark: send the log and a screenshot of the window, and the region
-      is measured from it.
+      recognised in REAPER by the window's title; now, on a DAW's panel, by the "sforzando"
+      wordmark alone (the `PlogueXMLGUI` find is asked of a control of its own only, since
+      sforzando 0.2.3), read off the event loop at 597..770 x 29..74 of the panel — the Windows
+      region (605..762 x 33..70) grown by 8 and 4 points for the Mac build, which moved the
+      read-outs by up to 7 and 4. At the next session, sforzando in REAPER (chain and floating)
+      and in Logic: the `attachEmbedded: [host-panel] panel of '…' … identify=true — 'sforzando'`
+      line, the overlay coming up and its read-outs landing. `identify=false` with sforzando
+      plainly on screen means the region misses the wordmark: send the log and a screenshot of the
+      window, and the region is measured from it.
 - [ ] **Kontakt 8 in a DAW on a Mac** is recognised only when it publishes a button named "Kontakt
       File Menu" within 110 points across and 24 up or down of the authored {86,19}, which was
       written as a click point, not measured as a centre; otherwise `publishes no button named
@@ -6635,11 +9272,13 @@ system.
       Mac when its `identify` finds a "Komplete Kontrol" element in the window, with coordinates
       measured on Windows — nobody has seen what Komplete Kontrol publishes inside a Mac DAW
       beyond the third session's "nothing".
-- [ ] **Logic's origin line repeats.** `[daw-hosts] Logic plug-in window '…': the plug-in starts
+      Deferred by the maintainer on 2026-10-24 (triage): not now.
+- [x] **Logic's origin line repeats.** `[daw-hosts] Logic plug-in window '…': the plug-in starts
       at …` comes once per window and size in every module that binds with `daw.all` —
       sforzando, Kontakt and each of its library modules — identical each time, and once more
       from the focus key. Expected: daw-hosts' own VM evaluates no overlay, so a line limited to
       it would come only when the key is pressed.
+      Decided by the maintainer on 2026-10-24 (triage): accepted, as the code comment says.
 
 ## VPS Avenger, stage 1: the runtime's building blocks (2026-09-28)
 
@@ -6716,18 +9355,24 @@ of it has run on either system.
       again, n of 4` lines. JUCE's quarter of a second after its popup opens is from its source as
       read for this, not measured against the JUCE Avenger ships; if JUCE ignores more than three
       clicks, the count is too small — detection all the same, never a wait. `ownsPoint` against
-      the popup's HWND: `true` expected.
-- [ ] **Avenger's popups — macOS, in Logic and in REAPER.** The same questions, plus: at which
+      the popup's HWND: `true` expected. Avenger's editor on Windows is a KalliGui window, not
+      JUCE's (2026-10-30, "The first Windows session with VPS Avenger", at the top): the JUCE
+      figures here are JUCE-like assumptions, unmeasured there.
+- [x] **Avenger's popups — macOS, in Logic and in REAPER.** The same questions, plus: at which
       window level; whether the popup becomes the application's focused window (then the overlay
       holds its place over it, as tested); whether a tooltip appears under the parked pointer first
       (an item outside it, or a window the module's function passes over, waits for the next
       answer); what `ownsPoint` with `listed` answers for the popup's own number — `true` expected,
       never run.
-- [ ] **Template images do not follow `O:scale`.** A graphical toggle's, graphical button's or
+      Obsolete: the popups are painted inside the editor, and the drawn test handles them (item 5,
+      "Avenger's own popups on a Mac"), triage 2026-10-24.
+- [x] **Template images do not follow `O:scale`.** A graphical toggle's, graphical button's or
       slider's templates and a landmark are matched at their own `scales`. Stage 1 matches no image;
       a later stage that does, at a zoom other than the one the template was cut at, needs its
       `scales` worked out from the factor.
-- [ ] **Stage 2 documentation, before Avenger's later stages rely on it.** Undocumented in
+      Decided by the maintainer on 2026-10-24 (triage): the documented limit (docs/api/overlay.md,
+      `O:scale`).
+- [x] **Stage 2 documentation, before Avenger's later stages rely on it.** Undocumented in
       docs/api/overlay.md and not used by stage 1: `addTabControl` (a tab's `at`, `hotkey` and
       `hotkeyLabel`; `typeLabel`, `current`, `verticalStep` / `verticalName`,
       `hotkeyKeepsFocus`, `onSelect`) and `gotoTab` / `cycleTab` / `switchTab` /
@@ -6735,6 +9380,7 @@ of it has run on either system.
       `clickOffset`, `state`, `unavailable`, `rawOrigin`); `O.stateGeneration`; `O:adjust`; the
       calibration helpers `captureControl`, `captureRegion`, `captureFull`, `captureAll`. A tab
       control whose tabs are read off the screen (the analysis's C1) is stage 2 work as well.
+      Done: every function named is in docs/api/overlay.md, triage 2026-10-24.
 
 ## VPS Avenger, stage 1: the module (2026-09-28)
 
@@ -6748,8 +9394,10 @@ Windows at 100, 110, 125 and 150 % display scaling); nothing of it has met a rea
 tester's stage-1 instructions are a text of their own, not in the repository.
 
 - [x] **The module.** Bound with `daw.all`: on a Mac the DAW's plug-in panel, on Windows Avenger's
-      own child window by the shape of a JUCE class (`^JUCE_%x+$`). Which plug-in and which zoom
-      are one read of Avenger's header off the event loop (`header.luau`): MENU and UNDO in
+      own child window by the shape of a JUCE class (`^JUCE_%x+$`; since 2026-10-30 by its own
+      class's prefix, `^KalliGuiWin`: "The first Windows session with VPS Avenger", at the top).
+      Which plug-in and which zoom are one read of Avenger's header off the event loop
+      (`header.luau`): MENU and UNDO in
       capitals, in boxes the recogniser located, in the table's proportion from Avenger's corner,
       and a factor that fits them say it is Avenger (never the window title; half an answer is read
       again, never a "no"); the zoom field's caption — left of where the preset's name begins — is
@@ -6796,7 +9444,8 @@ tester's stage-1 instructions are a text of their own, not in the repository.
          the read failed or disagreed; the lines `[avenger] 'Next preset': the database's
          neighbour: '…'` and `read '…', the database's neighbour exactly` (or `… not the
          database's neighbour`) show whether Avenger steps through the catalog's order. Then
-         **Preset info**: the expansion, category, oscillators and macros, each marked.
+         **Preset info**: the expansion, category, oscillators and macros, said plainly (since
+         VPS Avenger 0.15.0; each was marked before).
       4. **Zoom**, Left one step at a time to 50 %, then Right back: "Zoom, 75 percent, slider" and
          so on, and `[avenger] 'Zoom': 80 % to 75 %, entry 6 … at y … by the list's height, … by
          the table`; the header picture at each zoom; `VPS-Avenger-Zoom-menu-item.png` (the first
@@ -6824,19 +9473,24 @@ tester's stage-1 instructions are a text of their own, not in the repository.
 - [ ] **OCR of Avenger's header and name at 50 %.** The project's recogniser read "Init Preset" as
       "hit Presst" at 50 %; the tester's good reads were at 80 %. A MENU or UNDO the recogniser
       does not read (one wrong character is accepted) leaves the overlay down at that zoom — the log
-      says `not VPS Avenger — no MENU was read` or `… — read again`; a zoom field it does not read
+      says `not VPS Avenger — neither MENU nor UNDO was read` or `… — read again` on a Mac's panel,
+      and `… — no verdict yet (read n of 8 in this visit)` on Windows; a zoom field it does not read
       leaves the zoom `seen from the header's size, not read`. On Windows, captions only in the
       neural fallback's shared-out boxes are no evidence (`read only in boxes the recogniser
       guessed`) and are read again. If 50 % fails, the header band is read enlarged, or the zoom
       told apart some other way — decided on the pictures.
-- [ ] **A misread zoom caption on Windows.** On a DAW's panel a caption misread as another step
+- [x] **A misread zoom caption on Windows.** On a DAW's panel a caption misread as another step
       never fits (the display factor is 1). On Windows the display factor is learned from the
       header, and a misread can land on a quarter step that fits within 3 %: 60 % read as "50%" at
       150 % display is 1.8 against 1.75. The factor is then 3 % off and the zoom wrong. A host
       primitive for the display scaling a window is drawn at (a general one, `GetDpiForWindow` on
       Windows, 1 on a Mac, where coordinates are points) would make the display factor known there
-      as it is on a panel. Build it once an Avenger on Windows shows the case.
-- [ ] **Avenger's popups as windows** (MENU, the zoom list, the redo list): the `newWindow: a window
+      as it is on a panel. Build it once an Avenger on Windows shows the case. **Built** on
+      2026-10-31 (the decision D5, the section of that day above): `host.screen.scaling`, and
+      VPS Avenger's own window taken at a display factor of 1 where its monitor and the system are
+      both at 100 %. What is left is a desktop scaled somewhere: there the factor is learned from the
+      header as before.
+- [x] **Avenger's popups as windows** (MENU, the zoom list, the redo list): the `newWindow: a window
       appeared …` lines; whether one comes to the front (`came to the front after …`: the overlay
       holds its place over it); how many clicks an item took (`clicking … again, n of 4`); whether
       the zoom list's row by its own height agrees with the table's row (the two numbers of the
@@ -6848,17 +9502,23 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       popups belong to that process and every MENU, zoom and redo press ends with "no menu was
       seen" — the `newWindow: a window appeared` lines present in REAPER and missing in Logic answer
       it; the tester text asks for that sentence.
-- [ ] **A popup a choice left open is closed with a second click on its opener.** The project
+      Obsolete: the popups are painted inside the editor, and the drawn test handles them (item 5,
+      "Avenger's own popups on a Mac"), triage 2026-10-24.
+- [x] **A popup a choice left open is closed with a second click on its opener.** The project
       closes the zoom list that way; that MENU's popup closes the same way is JUCE's modal popup,
       not measured. The `[avenger] '…': its popup was left open (…) — clicking its opener again`
-      line and the `[menu] … the menu has closed` after it show whether it did.
+      line and the `[menu] … the menu has closed` after it show whether it did. **Answered: no**,
+      for MENU's popup (the developer's Mac test of 2026-10-31: the log, and his pictures of the
+      popup before and after a click on MENU, pixel for pixel the same). Load preset and Save
+      preset as no longer close it at all (the decision D1, the section of that day above).
 - [ ] **The zoom list at high zooms on a small screen.** At 150–200 % on a MacBook the list may not
       fit below the field. Moved, it is placed by its own height; cut short with scroll arrows it
       is refused (`cut short, so it scrolls; nothing chosen`) and closed, which leaves no way down
       from that zoom through the overlay — measure first, then read the list's visible rows.
 - [ ] **The warning boxes.** Inside Avenger, as the project says, or windows? Initialize's YES and
       NO against the table (the offsets in the log line). Save's box: whether Save always opens
-      one (and not a file dialog for a factory preset), its words and its YES and NO. A box that is
+      one (and not a file dialog for a factory preset), its words and its YES and NO (moot since
+      Save preset left the ring: vps-avenger 0.16.0, the decision D2 of 2026-10-31). A box that is
       a window leaves the header holding its place over it with no keys and would have its buttons
       refused as covered; the box overlay then needs the box's window as its origin.
 - [ ] **A warning box off the screen.** Save and Initialize are refused when the box's band, placed
@@ -6884,22 +9544,26 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       carried over after our own popup that shows another plug-in after all is overturned by two
       reads (`not VPS Avenger after all`), but the runtime keeps a panel's verdict for the stay:
       the overlay stays up, placing nothing, until the stay ends.
-- [ ] **Windows, if an Avenger is ever there**: REAPER's FX chain and floating window, Ableton.
-      Whether Avenger's editor is a `JUCE_<hex>` child and the only one (the calibration shot's
-      roster), the header line at 100 and 150 % display scaling (`display factor 1.50`) and its
-      offsets with and without the (-2, +2), and NVDA in the redo list.
-- [ ] **◀, ▶ and the redo list's right click are the module's own clicks**, with the runtime's
+- [ ] **Windows, now that an Avenger is there**: REAPER's FX chain and floating window, Ableton.
+      Avenger's editor is a `KalliGuiWin…` child, the only one in REAPER's
+      `reaperPluginHostWrapProc` (2026-10-30, "The first Windows session with VPS Avenger", at the
+      top). Still open: the header line at 100 and 150 % display scaling (`display factor 1.50`) and
+      its offsets with and without the (-2, +2), REAPER's floating window and Ableton, and the
+      screen reader in the redo list.
+- [x] **◀, ▶ and the redo list's right click are the module's own clicks**, with the runtime's
       checks repeated (placed through the frame and scale, inside the plug-in, `ownsPoint`),
       because a hotspot has no hook for what its click changed or that it opened a popup. A hotspot
       that says what its click changed once it has (a read-back through `O:watch`) would be a
       runtime building block for every plug-in; lift it when a second module needs the same.
+      Decided by the maintainer on 2026-10-24 (triage): a design note; a read-back hotspot is lifted
+      into the runtime when a second module needs one.
 - [ ] **Hotkeys.** Stage 1 has none: which keys Logic and REAPER leave to a plug-in window is not
       measured. Previous and next preset on keys first, once the Logic keyboard question is
       answered.
 - [ ] **A zoom chosen directly.** The project's tool sets a zoom in one action (`set_zoom`); the
       Zoom control steps one entry at a time, so 50 to 200 % is twenty steps. Home and End, or a
       first step to 100 %, choose that entry of the list in one pick.
-- [ ] **Stage 2 — oscillators and macros.** Runtime, documented first: the tab control with tabs
+- [x] **Stage 2 — oscillators and macros.** Runtime, documented first: the tab control with tabs
       read off the screen (the documentation item above), coarse steps on a stepper (Page Up and
       Down), a right-button double-click, a public "focus this control", a toggle by the share of
       matching pixels in a box (`host.screen.cells`). Module: the OSC tabs (their count from the
@@ -6912,14 +9576,21 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       be detected, and only after measuring whether `host.input.text` or a letter at a time through
       `host.input.send` reaches a JUCE editor at all (the project found neither synthetic keys nor
       the clipboard arrive).
-- [ ] **Stage 3 — drums, the sample editor and Drum SQ**: twelve slots with their columns and menus,
+      Done: built through the page and the ring (2f135a6, 2cd4e7c, d8752fe); turning the ring's
+      knobs stays open under "The ring's knobs turned", triage 2026-10-24.
+- [x] **Stage 3 — drums, the sample editor and Drum SQ**: twelve slots with their columns and menus,
       the kit, the sample editor's tabs, knobs and menus, Drum SQ's length, speed, patterns and
       menus, and the playing pattern said as it changes, on a poll cadence while the Drum SQ tab is
       seen. The sample editor sits low (y 407 at 50 %), off a small screen above about 70 %.
+      Done: 3252a34, triage 2026-10-24.
 - [ ] **Stage 4 — the expansion browser**: a list control in the runtime (items from a function,
       first-letter jumps, "n of N"); expansions, categories and presets read by OCR and clicked by
       the word read, not by the project's tables for one library's size; the wheel, measured;
-      **free-text search in a native field from `host.gui`** (the maintainer's decision).
+      **free-text search in a native field from `host.gui`** (the maintainer's decision). The page's
+      browser does the reading, the clicking by the word and the wheel since slice 9 (VPS Avenger,
+      the page, below); the ring's list control and the search field stay open.
+      Deferred by the maintainer on 2026-10-24 (triage): the ring's list control is dropped unless
+      the Mac tester finds the page's browser not enough.
 - [x] **The preset database** (the maintainer's decisions of 2026-09-28): the module may orient
       itself on the avenger_control project's database, as the project's tool does, and says
       whatever it did not read off the screen marked "from the database". The developer has
@@ -6942,13 +9613,26 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       says the expansion, category, oscillators and macros, each part marked. Tested against the
       scripted host with a small fixture catalog, never the real data (`overlay_avenger_tests.rs`,
       7 more scenarios); the converter by its own 7 tests on a made-up export.
+      **2026-10-18 (1.1.0):** every expansion the export has a preset list for is kept, not only
+      the catalog's — the five it does not name (Artist Series Nyhdroe, FairVenger CMII and its two
+      add-on packs, Quantum State; 875 presets) are in the index at their alphabetical places, and
+      so in "Complete": 129 expansions, 18,446 presets, 134 files, 2.77 MB of data. The rosters stay
+      an allowlist: every other one is still dropped unread, counted and never named. The converter
+      has 9 tests now; one browser scenario runs on the shipped data (Quantum State found on the
+      grid by its name, opened and named by its presets, a preset of it placed by Preset info).
+      **2026-10-26 (VPS Avenger 0.15.0):** the mark is off what the database gives — Preset info's
+      expansion, category, oscillators and macros, and the page's values — and stays only after a
+      name the database put where the screen's read is not (a read by similarity, the neighbour
+      where the read failed or disagrees, the last position's name where Preset info reads
+      nothing): the maintainer's decision (the feedback of 2026-10-26, F2, above).
 - [x] **The database's licence** (2026-10-02). There is none to wait for: the avenger_control tool
       has not been published and has no licence, and its developer gave the database without
       restriction, to be integrated. The data module is GPL-3.0-or-later like the rest
       (`convert.py` writes it so); its `NOTICE` names where the data comes from.
-- [ ] **The Mac package writes no licence text at all** — not the GPL, and not where the source
+- [x] **The Mac package writes no licence text at all** — not the GPL, and not where the source
       is (the Windows package's `licences\README.txt` does both). Not the database's matter any
       more, but noticed with it.
+      Done: package-macos.sh:353-385 writes it (7f2eeab), triage 2026-10-24.
 - [x] **Credits in the catalog** (2026-10-02). Two expansions, "The Collection" 1 and 2, name their
       categories after producers — VPS's published credits, as Avenger's own browser shows them,
       not anything about who owns what — and Preset info says them ("category …"). The
@@ -6968,7 +9652,9 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       says so since 1.8.0: every step then disagrees, which is what it should say). If that turns
       out to be too much to hear, the review's suggestion: after a step whose read is another
       catalog name, stop saying the neighbour (log it) until a read equals it again — state, no
-      timer; not built, because the decision is to say the neighbour when the read disagrees.
+      timer; not built, because the decision is to say the neighbour when the read disagrees. In
+      part answered by the developer's Mac test of 2026-11-11: 15 ring steps in Vocal Trance, each
+      the database's neighbour exactly; Avenger's own search and Windows not tried.
 - [ ] **What the database costs on a real machine.** Measured only in a debug test build against
       the real data: the index read and indexed at the first ◀, ▶ or Preset info in 130 to 160 ms
       (a first Preset info 150 to 190 in all), a name compared with the whole catalog — one it does
@@ -6980,15 +9666,22 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       bigram index for the search over the whole catalog.
 - [ ] **Which expansions the user has, in Avenger's order.** Not in the catalog, deliberately (the
       owner lists stay out): at an expansion's first and last preset there is no neighbour, and
-      Avenger goes on into the user's own next expansion. Stage 4 reads the expansion list off the
-      browser. The user's own presets and expansions are not in the catalog either: said as read,
-      unless one stands out as like a catalog name (then marked, as a new expansion's above); after
-      Load and Save as, as read until a step shows another name, as the tool skips its snap there.
+      Avenger goes on into the user's own next expansion. The part done in slice 9 — the page's
+      Read Avenger's List, which read the list off Avenger's grid for the session (`S.avengerList`)
+      — is **obsolete** (2026-10-25, the maintainer's correction after the third Mac test: the
+      grid's names read nothing at Avenger's sizes, the tool's developer found no recogniser that
+      does; the lists are the tool's four rosters of the preset database) and gone with it. Which
+      expansions the user has stays open: a roster of the user's own would do it, never a read of
+      the grid. The user's own presets and expansions are not in the catalog either: said as
+      read, unless one stands out as like a catalog name (then marked, as a new expansion's above);
+      after a Load or a Save as whose name after the dialog changed, as read until another name is
+      read — a step, the ring's or the page's, or a Load or a Select of the page's browser (0.18) —
+      as the tool skips its snap there.
 - [ ] **The Preset read-out says what the recogniser read**, not the catalog's spelling: it is the
       runtime's OCR read-out, which has no hook to change its text, and Preset info, ◀ and ▶ are
       where the catalog's spelling is said. A general `format` for an OCR read-out would do it;
       not built, as nothing here needed the runtime changed.
-- [ ] **Undo does not forget the database's position** — Undo is the runtime's hotspot, which tells
+- [x] **Undo does not forget the database's position** — Undo is the runtime's hotspot, which tells
       the module nothing of its click (the project's tool forgets its position there: "Undo can
       revert a preset change"). A MENU item chosen, the redo list opened and the overlay leaving
       the front do forget it. A stale position shows where a read fails: a step whose name before
@@ -6998,23 +9691,30 @@ tester's stage-1 instructions are a text of their own, not in the repository.
       crosshair in the runtime's calibration shot and its "not available" answer, both stage 1's
       and pinned by its scenarios; or a general after-click hook on the runtime's hotspot button.
       Whether Avenger's undo can change the preset at all is not known.
-- [ ] **A step overtaken by another press says "the preset name cannot be read now"** when its watch
+      Done: Undo calls `DB.forget('Undo')` (vps-avenger main.luau:792-800), triage 2026-10-24.
+- [x] **A step overtaken by another press says "the preset name cannot be read now"** when its watch
       runs out, two seconds after the later step said its name (found while adding the database;
       stage-1 behaviour, kept as it was): the overtaken watch reads nothing more (`nameAfter`) and
       gives up with nothing. An overtaken watch should say nothing — `gen ~= names.gen` in its
       `onGiveUp` — which the database's rule already does for its own part (`decided`).
+      Done: it returns silently (vps-avenger main.luau:479), triage 2026-10-24.
 - [ ] **How long Preset info is**: about 220 characters on average over the catalog, up to 440,
-      "from the database" three or four times. Tabs and macros nobody named are said with
-      Avenger's own captions ("OSC 3", "MacroBtn 1"), as the tool's Info shows them; saying
-      "buttons unnamed" instead, or one marker for the whole answer, is a choice for after the
-      tester has heard it (the reader's `default` flag has what it needs).
-- [ ] **What else the catalog gives, later**: the oscillator and macro names as the vocabulary a
+      measured while "from the database" was said three or four times in it; since VPS Avenger
+      0.15.0 it is said only after a name the database guessed, which takes 57 characters off an
+      answer about a name read. Tabs and macros nobody named are said with Avenger's own captions
+      ("OSC 3", "MacroBtn 1"), as the tool's Info shows them; saying "buttons unnamed" instead is a
+      choice for after the tester has heard it (the reader's `default` flag has what it needs).
+- [x] **What else the catalog gives, later**: the oscillator and macro names as the vocabulary a
       stage-2 read of the tabs is checked against (five or eight words per preset); stage 4's
       lists of categories and presets, and free-text search over all 17,571 names.
+      Done: the OSC names are checked against the catalog (read/open.luau:246), and the browser's
+      lists come from `DB.lists`, triage 2026-10-24.
 - [ ] **Everything the project's tool does** is the goal: what is left of its actions after stages
       1 to 4, then what it never reached (ARP, Step SQ, the effects, the mixer, the modulation
       envelopes, zones). And a standalone Avenger, if there is one and it is wanted: an `O.window`
       binding beside the embedded one, as sforzando has.
+      Deferred by the maintainer on 2026-10-24 (triage): not before the tester has run slices 4 to
+      10.
 
 ## VPS Avenger, the page: the avenger_control panel ported (2026-10-12)
 
@@ -7037,7 +9737,9 @@ Built and tested against the scripted host only (`overlay_avenger_tests.rs`,
       Live's main window, which the entry takes as well until then — so daw-hosts' focus key leaves
       the entry out (`focusKey = false`), which would otherwise bring Live's main window forward
       ahead of a Logic plug-in window; the content origin the host derives for it; and where the
-      plug-in begins (the module's identification line, `MENU read at …`, at two zooms).
+      plug-in begins (the module's identification line, `MENU read at …`, at two zooms). Its
+      file panels are left out since daw-hosts 0.3.1; the narrowing waits for the probe's lines
+      ("The second Mac tester's log (2026-10-30)").
 - [x] **The page's first stage** (read-only): `ui/{index.html, panel.css, panel.js}` from the
       tool's `panel/pages.py` (the transport through `platform`, `ACTIONS`, "not read" for every
       value not read, the database's expansions marked, a reloaded page's reads with their age,
@@ -7097,9 +9799,11 @@ Built and tested against the scripted host only (`overlay_avenger_tests.rs`,
       - the drum mode by the tool's rule, the brighter DRUMKIT caption meaning SEQUENCE;
       - the central tabs' captions, read and logged only: whether they should confirm the
         darkest strip, or name the nine tabs the tool has no points for.
-- [ ] **Not read yet, and said so on the page**: the drum slots' names and switches, the sample
-      editor and DRUM SQ's length (the drums' stage); the preset rows' favourite stars, and an
-      open expansion by its categories (the browser's stage).
+- [x] **Not read yet, and said so on the page**: the drum slots' names and switches, the sample
+      editor and DRUM SQ's length (the drums' stage, slice 8); the preset rows' favourite stars, and
+      an open expansion by its categories (the browser's stage, slice 9: the stars by pixels at the
+      key and after every action of the rows, the categories in the score of the expansion an
+      action expects).
 - [x] **The header through the page** (the plan's slice 4, module 0.3.0, on the overlay runtime's
       page support, `com.platform.overlay >= 0.6`). `src/page.luau` is the runtime's page now
       (`O:addPage`): the key, the show beside Avenger, the away, the way back and the page built at
@@ -7263,14 +9967,16 @@ Built and tested against the scripted host only (`overlay_avenger_tests.rs`,
         after Return before the page comes back, and whether it says anything there (U7).
       Send the calibration folder's `editor-<preset|osc|macro>-<before|open|end>-<zoom>pct.png`:
       they settle the editor's thresholds (`read/editor.luau`), which are starting values.
-- [ ] **Slice 6 on Windows** (there is no Avenger tester there): W1, whether REAPER hands Return to
-      a JUCE text field in a floating FX window or takes it for itself — REAPER's per-FX "Send all
-      keyboard input to plug-in" — answered by U1's lines; a verification patch on ON:EAR's JUCE
-      search field (a trip, a click into the field, a typing hand-over, Return, the field read
-      back), applied only when the maintainer asks for it. W2, NVDA has nothing to announce when
-      Avenger's editor opens (Avenger publishes no element): the rename stays silent as the tool's
-      is, the page's Rename button carrying the help — the maintainer's call (Q1) whether to say
-      "Type the new name, then press Return." on both platforms instead.
+- [ ] **Slice 6 on Windows** (the maintainer's own Avenger since 2026-10-30, "The first Windows
+      session with VPS Avenger", at the top): W1, whether REAPER hands Return to Avenger's text
+      field — in a KalliGui editor, not a JUCE one — in an FX window or takes it for itself —
+      REAPER's per-FX "Send all keyboard input to plug-in" — answered by U1's lines from a rename's
+      Return in the next Windows session. A verification patch on ON:EAR's JUCE search field (a
+      trip, a click into the field, a typing hand-over, Return, the field read back) would answer it
+      for a JUCE field only; applied only when the maintainer asks for it. W2, NVDA has nothing to
+      announce when Avenger's editor opens (Avenger publishes no element): the rename stays silent
+      as the tool's is, the page's Rename button carrying the help — the maintainer's call (Q1)
+      whether to say "Type the new name, then press Return." on both platforms instead.
 - [ ] **Residuals of slice 6**: a hover drawn over more than a tenth of a name field, standing
       still, would be taken for the editor, and the user's typing would then reach Avenger without
       a field — and in Logic, Logic's key commands (the tool has the same exposure, and checks
@@ -7343,12 +10049,15 @@ Built and tested against the scripted host only (`overlay_avenger_tests.rs`,
       units per point at 50, 100 and 200 % (the log's before and after against the net steps); GM7,
       whether the reader's rings hold at his display, from the pictures; and whether Avenger draws a
       value box over a knob while it is dragged.
-- [ ] **Slice 7 on Windows** (there is no Avenger tester there): HG1 has met no JUCE knob with a
-      held press yet — a verification patch on a JUCE plug-in the maintainer has (ON:EAR's Width or
-      Kontakt's knobs: a trip-less `mouseDown`, ten `move`s, `mouseUp`, the value read), applied
-      only when he asks for it; and NVDA's mouse tracking may now hear the injected motion — a
-      placement went past the low-level hook, motion does not — and say what lies under the pointer
-      while a drag leaves Avenger's window: listen for it.
+- [ ] **Slice 7 on Windows** (the maintainer's own Avenger since 2026-10-30, "The first Windows
+      session with VPS Avenger", at the top): HG1 has met no Avenger knob with a held press yet —
+      Avenger's editor is a KalliGui window there, not JUCE — and the next Windows session holds a
+      macro knob with Page Down twice and Return. A verification patch on a JUCE plug-in the
+      maintainer has (ON:EAR's Width or Kontakt's knobs: a trip-less `mouseDown`, ten `move`s,
+      `mouseUp`, the value read) would answer it for JUCE only; applied only when he asks for it;
+      and NVDA's mouse tracking may now hear the injected motion — a placement went past the
+      low-level hook, motion does not — and say what lies under the pointer while a drag leaves
+      Avenger's window: listen for it.
 - [ ] **Residuals of slice 7**: a move whose repaint comes after the 50 ms settle that follows
       Return is not read (the log's "the last N ms before" says how close they came); travel past
       the screen's edge is cut by the system, so an end of the range may be out of reach at large
@@ -7382,8 +10091,458 @@ Built and tested against the scripted host only (`overlay_avenger_tests.rs`,
       runtime does not have; or (b) a measurement on the tester's Mac first: whether two separate
       press-move-release gestures at Avenger's knob within half a second reset it — if not, the
       stepper with `afterIdle` (ON:EAR's Width idiom) is enough. (b) first: one step in his session.
-- [ ] **The next stages**: the drums and the browser, the ring's knobs turned (above), and the
-      page's own Settings section.
+- [x] **The drums** (the plan's slice 8, half A; module 0.7.0 on the runtime 0.10.0's RG3, built
+      2026-10-17, not run live). The eleven actions of the Drums tab, each a trip
+      (`src/actions/drums.luau`, through `src/act.luau`), and NOTHING clicked unless the strip read
+      before shows the Drums tab selected — the tool clicked the drum points whatever was shown, over
+      an oscillator's knobs and filter: the refusal clicks nothing and leaves the focus on the Drums
+      tab. `toggle_drum_pattern`, `select_drum_mode` (DRUMKIT, LOCK, SEQUENCE: the mode or the lock
+      read after, where the tool wrote the mode before it read), `previous_drumkit` and
+      `next_drumkit` (the twelve slots' names read before and after as text, the ones that changed
+      posted and up to three said — the tool reset the names to the factory ones on Back and kept
+      the old kit's on Next; in SEQUENCE mode without the lock "the slots read as before; the
+      sequence is not read"), `select_drumkit_part` (the slot read as selected after, which the tool
+      took from its last click), `toggle_drumkit_button` (every slot's Mute, Solo, Lock and Loop read
+      after by the tool's own test for a lit button — a Solo that mutes the others shows so, one that
+      does not shows that; the tool wrote every other slot muted and flipped Loop from memory),
+      `drumkit_menu_item` (the slot's menu with the right button, its item at the tool's row in the
+      painted popup; Lock All and Unlock All with every lock read, Copy and Swap with the target chosen
+      in their submenu through RG3 and both rows' names read, Remove Sample with the name read, Save
+      Drumkit as waiting for its file dialog — the tool wrote twelve locks and moved names in memory,
+      and clicked the submenu 0.08 s after the item whether anything had opened or not; a popup a
+      failed choice left open, "no submenu" among them, closed with Escape while it counts open),
+      `drumkit_column` (Back and Next with the slot's name read, Edit Sample with the selection and the
+      central tab read; Browse a hand-over of the keyboard with Return alone, the tool's sentence #13,
+      the slot's name read after Return off a change wait from its picture held through it, and noted
+      as not read meanwhile, so a give-up posts it so), `drumkit_control` (the slot's Volume, Pan or
+      Pitch pressed and held through the keys as slice 7's knobs, `src/amount.luau`'s `Am.drum`, the
+      tool's sentence #9 with the slot's name as last read where the tool named the factory one;
+      nothing read after), `reset_drumkit_control` (a double-click; the change wait's verdict on the
+      knob's box said, no value claimed: nothing reads a drum knob) and `select_central_tab` (the
+      central tab read after its click with any tab of the strip selected, DRUM SQ's states with it
+      where it shows DRUM SQ; the tool never read the tab after its click). The drumkit table read
+      (`src/read/drums.luau`): two grids of two-point cells for the 48 buttons, the selected slot by a
+      rule of the module's own — ONE row of the name column's background that stands out from the
+      median of the twelve by 8 or more, the next by at most half that, otherwise "not read" — and
+      the twelve names as named regions of the part's one text read, asked only where the strip's
+      dots gave the count and read the Drums tab selected (so the page key reads them in its one
+      text read on the Drums tab, and the ring never); the strip is decided before the text read now.
+      "The kit name by OCR" of the port's plan has nothing to read: the tool places no kit name and
+      its page shows none — the slots' names are what Back and Next change (D1 asks the developer).
+      The slots' values are `kitMute`, `kitSolo`, `kitLock`, `kitLoop`, `kitSelected` and `kitNames`
+      in the module's state, as `drumLock` was the strip's LOCK already. `Act.run`'s small general
+      changes: a `same` left out or answering nil leaves the answer to the change wait's verdict;
+      `menu.submenu` and `menu.dialog`; `Am.run` asks a spec's `refuse`. The ring's Drums group after
+      Add oscillator, shown only once the strip read in this stay shows the Drums tab: Drum pattern,
+      Drum mode, Drum lock, Drum slot (by the factory names: the ring reads no text of the table),
+      Slot mute, Slot solo, Central tab. Tested in the scripted host, whose painted Avenger has the
+      drumkit table (`slots`) and a submenu over its popup (`submenu`): 18 tests, 19 scenarios
+      (avenger_drums_tests.rs), and the page tests' bounds measured again (the open reads 71,569
+      turns on the Drums tab at 200 %, the table's read 22,064 of them); a mutation round of 26 — nine on RG3, seventeen on the module — all caught, two of them only after a fix: the Loop flip as first written changed nothing (a mutation of a name the answer did not have), and the selection's margin of 8 had no scenario until one with no row standing out was added.
+      The review after it found five defects, fixed the same day: a submenu JUCE opens UPWARD — for
+      an item in the lower half of the plug-in it puts the submenu's bottom at the item's
+      (calculateWindowPos), so on a Mac Copy Sample to on slot 12, Swap Sample with on 11-12, Copy
+      Slot to on 10-12 and Swap Slot with on 9-12 — had its target at the tool's point, the item's
+      row plus the target's, which swapped slot 10 with slot 12 for "slot 1" and reported it; the
+      target is now counted from the submenu's own top (`Pp.submenuRow`, the first row 5.75 below
+      it, a starting value — D3); a submenu seen that the target could not be chosen in was said as
+      one that did not open (now "unfit submenu", runtime and page); a chain still getting ready at
+      the bound was shown as "no menu was seen" (now "unfollowed"); one OCR dropout made the
+      drumkit's Back and Next report a change (a slot read once is no change now); and Browse said
+      "changed" when only the selection repainted the name's box (it decides by the name read off
+      the held picture and after Return, the pixels only where a name is missing). Seven tests more
+      (ten scenarios; `overlay_submenu_tests.rs` has 20 tests now, `avenger_drums_tests.rs` 20) and
+      four extended, and a mutation round of 19 on the fixes and the review's survivors — all
+      caught, one (a slot read once taken as alike) only after a scenario with the picture changed
+      was added.
+- [ ] **What the Mac tester confirms for slice 8's drums** (P4, with Avenger in Logic, Calibrate
+      ticked, the Drums tab chosen from the page; afterwards the log and the calibration folder):
+      1. the page key on the Drums tab: the slots' names, Mute, Solo, Lock, Loop and SELECTED as
+         Avenger shows them — the log's `[avenger] [read] drums: slot 1 Mute …` with every slot's
+         shares, `drums: the name column's background … — selected: …` with the twelve means, and
+         `drums: the slots' names …`; the picture `drums-<zoom>pct.png`;
+      2. Pattern, DRUMKIT, SEQUENCE and LOCK, once each: the page back with what Avenger shows;
+      3. Next drumkit, then Back: the slots' names change in the page;
+      4. slot 3 chosen, then its Mute, then its Solo: whether the other slots' Mute read as Avenger
+         shows them;
+      5. slot 2's menu, Lock All and then Unlock All;
+      6. slot 2's menu, Copy Sample to slot 5: the submenu must open and slot 5 be chosen in it; then
+         Swap Sample with slot 5. The log: `[menu item] … opens a submenu — the test is told first`,
+         `[menu] … drawn: follows the submenu of 'A drum slot's menu': looked for in …`, `… sees a new
+         popup at … after the item's click: the item is taken`, `[avenger] 'A drum slot's menu': the
+         submenu at … its first row … from its item's row` (about 0: it opened downward), `… chosen —
+         clicked 1 time(s) …`; and the calibration folder's `-menu-item` and `-submenu-item`
+         pictures; then slot 10's menu, Swap Slot with slot 1 and then slot 12, on a kit Undo can
+         restore: the submenu should open UPWARD (its first row about -126 from its item's row) and
+         exactly slots 1 and 12 be swapped with slot 10 — the `-submenu-item` picture shows where the
+         cross lay;
+      7. Remove Sample on a slot that Undo can restore, then Undo;
+      8. Browse on slot 3: sentence #13 heard, a sample chosen in Avenger's browser, Return; the
+         page back with slot 3's new name; and what Return did in the browser; then Browse on slot 3
+         again with another slot selected, nothing chosen, Return: "unchanged" (the log's `after
+         Return — '…', unchanged by the names`);
+      9. slot 3's Volume: PageUp five times, then Return — Logic's playhead does not move, and the
+         page is back on Volume; then Reset Volume;
+      10. the central tabs: DRUM SQ, then EDITOR, then ARP, each said as selected;
+      11. the ring: Tab into the Drums group; Drum pattern, Drum mode Right and Left, Drum slot Right,
+          Slot mute.
+- [ ] **For the Avenger developer, slice 8's drums**: D1, whether Avenger shows a kit's or a
+      sequence's name anywhere; D2, how the selected slot is drawn — the rule takes one row whose
+      background stands out (the log's twelve means and `drums-<zoom>pct.png`); D3, the slot menu's
+      and its submenu's pictures (`-menu-item.png`, `-submenu-item.png`, from step 6 above), whether
+      a second Browse closes an open sample browser, and what Return does in it, and where a
+      submenu's first row lies below its top (5.75 at 50 % is the starting value); D4, whether Loop
+      lights as Mute does (it is read by the same test); D5, whether a drum knob shows a value worth
+      reading.
+- [ ] **Residuals of slice 8's drums**: the selection rule is the module's own, with starting
+      values (D2); Loop is read by Mute's test (D4); a hover over a slot's button after its click
+      can read as BRIGHT, the tool's own risk; drawn reading a submenu as gone by the pointer's
+      highlight after its item's click — the single-level popup's risk, now on the submenu too;
+      no second click on a submenu's item that opens it (a toolkit that opens submenus only on a
+      click and ignores the first one gets "no submenu" said); a submenu's target counted from its
+      top with a first row 5.75 below it and rows 11.5 apart, the tool's numbers for a submenu that
+      opens downward — off by half a row or more, the wrong slot is chosen, which the
+      `-submenu-item` picture and Undo show (D3); Escape taken
+      as closing a JUCE menu and its submenus together (read in JUCE's source, not measured); the
+      slots' names at 50 % by OCR; the submenu's region is right of its menu (Pp.SUBMENU), so a
+      submenu JUCE flips to the left of a menu near Avenger's right edge is not seen by drawn; Back
+      and Next in SEQUENCE mode read no sequence; a slot's menu opens with the right button only (the
+      sample editor's and SPEED's open with the left, slice 8's other half); the page's help text for
+      the drumkit's Back and Next is the tool's.
+- [x] **The sample editor and DRUM SQ** (the plan's slice 8, half B; module 0.7.0 on the runtime
+      0.10.0, built 2026-10-17, not run live). Twenty-one actions, each a trip, and NOTHING clicked
+      unless the read before shows its place — the tool clicked the editor and DRUM SQ whatever was
+      shown, and wrote the strip's tab, the view, the editor's tab and the selected slot after every
+      editor action unread. The sample editor (`src/actions/sample.luau`, through `src/act.luau`):
+      clicked only with the Drums tab, EDITOR as the central tab and the editor shown (not the
+      sample browser), each control only on its own tab — Gain and Range share a point, Play Mode
+      lies beside Amp's Strength; `select_sample_editor_tab` and `toggle_sample_editor_enable` read
+      the tab and the switch after (the tool flipped the switch in memory); `sample_editor_play_mode`,
+      `sample_editor_grid`, `sample_editor_eq_type` and `sample_editor_loop_stretch` open their popup
+      with the LEFT button on their field (`menu.button`), the drawn test looking below the field
+      (`Pp.BELOW_OPENER`), and read the field before and after as text — Loop-Stretch's slot's Loop
+      read after it, which the tool wrote from the item; a popup a failed choice leaves open is closed
+      by clicking its field again, never with Escape; the envelope's Back and Next read its preset's
+      name; `reset_sample_editor_control` the change wait's verdict. Hand-overs (`src/handover.luau`):
+      `sample_editor_field` as a rename (the value read back, the page's ids where the tool's EQ
+      focus was no element of the page), `sample_browser_focus` as a slot's Browse (#13, the selected
+      slot's name read after Return; `Hv.browseName` shared with it), the envelope's Menu and Preset
+      with Return alone and no sentence; `sample_editor_control` pressed and held (`Am.sample`, #10
+      with the slot read as selected). The reader `src/read/sample.luau`: the editor's tab by the
+      tool's central-tab rule over its four tabs, the view, the tool's blue test for the switch, the
+      fields as text where they apply (`Open.part`'s `fields`). DRUM SQ (`src/actions/drumsq.luau`):
+      clicked only where DRUM SQ reads as the central tab, any strip tab; PATTERN CHAIN, AUTO FOLLOW,
+      a pattern selected (the tool wrote the selection) and B, C or D turned on or off with the right
+      button read after; the pattern menu's COPY kept as a fact of the session, set only once
+      Avenger's menu took it (`sqCopied`, posted as `drum_sq_pattern_copied`, which the page's PASTE
+      items follow — the tool's page set it at the click), PASTE and CLEAR answered by the change wait
+      on the steps; SPEED opened with the left button and its field read; the sequence menu's file
+      dialog waited for and DRUM SQ read after it (`menu.dialog = "read"`); LENGTH double-clicked, read,
+      dragged with `host.input.drag` from what it reads — up or down — and read again (the tool wrote
+      the length asked and dragged down from the 64 it assumed; that 64 is kept only where nothing
+      reads); `central_drum_sq_control` (`Am.drumSq`, #11) and its reset. The page key reads the
+      editor's tab, view and switch, and LENGTH where DRUM SQ shows. DRUM SQ's watcher
+      (`src/watch.luau`): one `host.timer.every` at the `drumSqCadence` setting (100 to 1000 ms,
+      250), skipped while its picture or a question is pending, looking only while the header overlay
+      is up and not away, the page not shown, no menu open and no ring action out; armed by the
+      newest read showing DRUM SQ with PATTERN CHAIN and AUTO FOLLOW on (again from a newer one, so
+      the pattern the page chose is not said), disarmed by its own read; one picture of the central
+      tabs' and the patterns' rows a turn, seven questions with callbacks, the selection ranked only
+      among A and the patterns read on, the letter said only when it changes, with interrupt. The
+      ring's DRUM SQ group in the Drums group: Pattern chain, Auto follow, Pattern (a stepper over A
+      and the patterns read on), Pattern B to D. The page's four claims at a click removed
+      (`ui/panel.js`): no SELECTED pattern and no LENGTH before Avenger is read, PASTE from the
+      state, no flag at COPY's click. Tested in the scripted host, whose painted Avenger has the
+      editor's tabs, switch and fields and DRUM SQ's steps, and whose timers answer tokens and
+      `cancel`, and records `host.input.drag`: 15 tests in `avenger_sample_tests.rs` and 20 in
+      `avenger_drumsq_tests.rs`, every one ending with no picture held; a mutation round of 41, 39 caught (one only when run
+      against the scenario that counts the watcher's seven keyed questions) and two that change nothing
+      the scripted host can tell: the watcher's `away` guard, which the page's own shown guard covers in
+      every state the host plays, and its explicit disarm, which its own read written into the ring
+      repeats on the next turn. The adversarial review's four bugs, fixed the same day: the twelve
+      slots' lists — the drumkit table's and the editor's switch — are posted keyed by the slot's
+      number as text where JSON cannot carry them as a list (slot 11 or 12 read with five or fewer of
+      the others: page:post raised, and the page key opened nothing), the page reading either
+      (`readSlots`), and a post the host refuses is logged instead of raised; the editor's switch is
+      kept with the slot it was read for and posted only while that slot reads selected (it was shown
+      as the next slot's); the watcher armed with no pattern read takes the first one it reads without
+      a word; LENGTH, where no read follows its double-click or its drag, is posted as not read rather
+      than as read before. The scripted page now writes every post with the host's own encoder, and a
+      scenario ending with a refused post fails. Six new tests — the keyed lists and a refused post,
+      the switch's slot, LENGTH posted as not read, the watcher armed with no pattern, its look-again
+      checks, and the page's edits E1 to E4 as a markup test — and checks added to six others: the
+      envelope's Menu and Preset off their tabs and its name forgotten at a give-up, Speed's tab and
+      its focus on Pitch, Loop-Stretch's Loop as the change, the view after a browser row's Return,
+      LENGTH's "unchanged"; a second mutation round of 21, the review's ten survivors and the fixes
+      undone, all caught.
+- [ ] **What the Mac tester confirms for slice 8's sample editor and DRUM SQ** (P4, with Avenger in
+      Logic, Calibrate ticked, the Drums tab and EDITOR chosen from the page; afterwards the log and
+      the calibration folder):
+      1. the page key on the Drums tab with EDITOR: the editor's tab (SELECTED) and Amp's switch as
+         Avenger shows them — the log's `[avenger] [read] editor: the tabs' bottom strips …` and
+         `editor: Amp's switch …`; the picture `sample-<zoom>pct.png`;
+      2. Sample, Amp, Pitch and EQ from the page, each said as selected; Amp ON and OFF, then EQ;
+      3. Play Mode Polyphone and back; on Amp, Grid 1/8 and back; on EQ, band 1's type Low-Shelf and
+         back; Loop-Stretch Turntable and back to Off: each popup must open and take its item — the
+         log's `[menu] … drawn: armed on '<label>' in …` (below the field), `[menu item] … chosen` and
+         `[avenger] [act] '<label>': …`, and the `-menu-item.png` pictures; note what the page says;
+      4. Start double-clicked from the page, a value typed, Return; End, Escape: what Avenger keeps;
+      5. on Amp, the envelope's Next and Back; Preset, one chosen in Avenger with the arrows, Return;
+         then Menu, Escape, Return;
+      6. slot 3's Browse (the browser shows), then a row (Ride) from the page: #13 heard, a sample
+         chosen, Return, the page back with slot 3's new name;
+      7. the sample editor's Volume, PageUp five times, Return; then Reset Volume;
+      8. DRUM SQ from the page: PATTERN CHAIN, AUTO FOLLOW, B on, B selected, SPEED 1/8, LENGTH 16
+         BEATS and then 4 BEATS, VEL AMOUNT PageUp three times and Return, Reset SHUFFLE — the log's
+         `[avenger] [length] …`, the picture `sq-controls-<zoom>pct.png`;
+      9. the pattern menu: COPY on A (PASTE now offered in the page), B selected, PASTE; CLEAR on B,
+         then Undo;
+      10. SEQUENCE MENU, EXPORT TO MIDI: the dialog; cancel it; the page back only after it;
+      11. the watcher: PATTERN CHAIN and AUTO FOLLOW on, B and C on, the page closed with its key, a
+          sequence playing in Logic: the letters heard as the pattern changes, also with Tab in the
+          ring meanwhile; the page opened: the letters stop; closed: they resume — the log's
+          `[avenger] [watch] armed …`, `pattern C (B before) …`, the minute summary, the picture
+          `drumsq-watch-<zoom>pct.png`;
+      12. the ring: Tab into the DRUM SQ group; Pattern chain, Auto follow, Pattern Right, Pattern C;
+      13. Bassdrum (slot 12) selected, EDITOR and Amp shown, the page key: the page opens, and Amp's
+          switch is said for Bassdrum; then Crash (slot 1) chosen from the page: Amp's switch "not
+          read" until the editor is read again (Amp chosen from the page).
+- [ ] **For the Avenger developer, slice 8's sample editor and DRUM SQ**: D6, how the editor's
+      selected tab is drawn (the tool's central-tab rule is applied to it, the log's four means), how
+      Amp's, Pitch's and EQ's switches light (the tool's blue test), how the browser view looks
+      (`sample-<zoom>pct.png`); D7, what each field shows, text or a shape — Play Mode, Grid, an EQ
+      type, Loop-Stretch, SPEED, LENGTH, the envelope's Preset field — and their boxes
+      (`tables/centre.luau`) against the pictures; D8, where the editor's and SPEED's popups open (below
+      their field?), the `-menu-item.png` pictures; D9, whether the pattern menu greys PASTE before a
+      COPY, and whether the copied pattern is per instance; D10, what a double-click on LENGTH sets (64?),
+      whether 6.6 points per four steps holds, and whether one Dragged event moves LENGTH on a Mac (the
+      tool posted many, `host.input.drag` posts one there); D11, the watcher's CPU in Activity Monitor at
+      250 ms and at 100 ms, with the minute summaries; D12, whether the editor's and DRUM SQ's knobs show
+      a value worth reading.
+- [ ] **Residuals of slice 8's sample editor and DRUM SQ**: the editor-tab rule, the switches' blue and
+      the browser's words are starting values (D6) — a browser view whose tab row reads a tab is taken
+      for the editor; the browser is told by any of its thirteen words in its first rows; the fields'
+      boxes and the region below a left opener are starting values (D7, D8), and an EQ type drawn as a
+      shape is never read, only seen changed; LENGTH's text, the double-click's 64, the 6.6 points and
+      one Dragged event on a Mac (D10); a playing sequence animates DRUM SQ's steps under the pattern
+      and sequence menus' popups, which since 0.18 are chosen with no menu test (whether an item
+      clicked over a moving playhead is taken is unmeasured); the watcher speaks whenever the plug-in
+      is in front, also with the page left open behind the DAW (B2 of 2026-11-13), speaks while the
+      user is in the ring, ranks only patterns read on and is armed only by a read in this window; PASTE is the module's fact, not Avenger's (D9); the knobs read nothing after Return
+      (D12); Escape after a typed field reads back what Avenger shows, which may not be the old value,
+      and "did not open" says "nothing was renamed" (the renames' words); `host.input.drag` holds the
+      event loop for about 60 ms on Windows; the sample editor is the page's only, the ring has none of
+      it; the calibration picture of the editor is `sample-<zoom>pct.png`, since `editor-…` are the
+      renames'; the editor's switch read by a choice of central tab, whose read does not see the
+      drumkit table, is taken for the slot read selected last, and a slot chosen from the page or the
+      ring reads the table but not the editor, so the switch says "not read" until the editor is read
+      again (the slot's actions could read the editor's part where EDITOR shows); a twelve-slot list
+      posted keyed by the slot is a second shape of the same key, which only the page reads.
+- [x] **The expansion browser** (the plan's slice 9; module 0.8.0 on the runtime 0.10.0, built
+      2026-10-18, not run live). Eleven actions, every click on the words READ in a picture of the
+      browser — the middle of a tile's or a row's words, a row's star at its own height — never the
+      tool's point for an index in a roster; the tool's tables for one library's size, its scrollbar
+      emulation and its page arithmetic left behind (`src/actions/browser.luau`,
+      `src/read/browser.luau`). `set_expansion_view`, `close_expansion` and
+      `toggle_expansion_favorite_view` through `src/act.luau` on a new part `browser` (the caption
+      as text, FAV's pixels; the area where the caption reads no view; the rows and their stars
+      where FAV reads on): the view field opened with the LEFT button and its row chosen in the list
+      painted inside `Pp.VIEW_LIST`, refused where an expansion is open or the view read is the one
+      asked; Close only where no view is read and the area reads an expansion open (the tool clicked
+      it with the grid shown, which opens the view list); FAV read before and after.
+      `open_expansion` reads the grid, names its tiles by column (a name on two lines joined, a poor
+      read a name only where it stands out by the margin, a name the catalog lacks kept as read, a
+      half tile at the area's edge left out) among the catalog's expansions and Avenger's own list,
+      in reading order by rows the tiles themselves tell apart (a tile more than half a pitch below
+      a row's first starts the next), by the view the caption reads now (refused where it reads
+      none: never a view remembered), and looks for the name a wheel notch at a time (B.seek): a
+      change wait from the picture last read on the list's top and bottom quarters, a still spell of
+      60 ms, the scrollbar's track tried where the wheel moved nothing and kept for the session, the
+      wheel turned round only in an order known (Avenger's list read, an expansion's lists; never
+      the roster's, whose order against Avenger's nobody has measured) and only where the places
+      read went the other way two steps running, once a search, the walk then started again; the
+      other way at the end; a name read at neither end "is not in VPS Avenger's list" only where the
+      list moved and an order known does not put it among the places read or next to them, otherwise
+      it "cannot be read in VPS Avenger's list now", and in a list that never moved it "was not
+      read, and VPS Avenger's list did not move" (the same for the categories and the rows); the
+      tool's page start only orders the first way; then the columns read and the expansion they list
+      scored (the expected one by its presets and categories) — another one said and posted marked,
+      an unnamed one said with the tool's words. `select_expansion_category` and the rows' three
+      actions find their category or row the same way in an expansion's lists (the database's
+      order), a preset of another category has its category clicked first (the read decides, not the
+      page's flag); Select is a click and Load a double-click, the name watched after both as after
+      ◀ and ▶ (Select since 0.14.0 a preview, no name watched: the feedback of 2026-10-26),
+      then the strip and the macros read (the tool's refresh) — never the database's name
+      posted (the tool wrote it); Mark clicks the star and reads it after a change wait on its box.
+      All clicks nothing; Go to Category is the database's with no trip, its five reasons the
+      tool's. The port's own `read_expansion_list` ("Read Avenger's List", a button of the view
+      row): the grid moved to its top with change waits only, then read down to its end, each read
+      placed where most of its names were read before (`B.gather`) and each place the name most of
+      its reads read, so one misread is outvoted and no name is listed twice; kept only where both
+      ends were read and every place told one name — otherwise nothing is kept, and the answer says
+      a part of the list could not be read —; a wheel that took the grid the other way turned round
+      and the list read again from its top; kept for the session and shown in place of the roster
+      (`expansions_from_avenger`, the database's spellings marked in `expansions_marks`), dropped
+      when a later grid read names one it lacks (said) and when the module reloads. The page key
+      tells the grid by the catalog's names and Avenger's list (the roster's three names told
+      nothing of a scrolled grid), scores the expansion known open first, marks an open expansion
+      only the database named (`selected_expansion_from_database`, the heading's ", from the
+      database"), and reads the rows' category and, with FAV on, their stars off the same picture.
+      `NOT_BUILT` is empty. Tested in the scripted host with a model of Avenger's browser that the
+      module's clicks, notches and track clicks move: 40 tests in `avenger_browser_tests.rs` (every
+      one ending with no picture held) and a markup test; a mutation round of 20, all caught; the
+      review's six findings fixed (the turn-round by the roster's order, the view taken from memory,
+      rows by bins from the area's top, Avenger's list doubled by one misread, "not in VPS Avenger's
+      list" for a name not read, ten of its mutations not caught); then a round of 32 mutations —
+      the review's seventeen that still apply (its sixteenth is now the code) and fifteen that each
+      undo one of the fixes — all caught, six of the fifteen only after two more tests, two more
+      scenarios and two sharper checks.
+- [ ] **What the Mac tester confirms for slice 9, the browser** (P5, with Avenger in Logic, Calibrate
+      ticked, the preset database installed; afterwards the log and the calibration folder):
+      1. Expansion View from the page: List, then 8 per Row — the view list must open and take the
+         row (`[menu] … drawn: armed on 'Expansion View' …`, `-menu-item.png`), the page saying the
+         view Avenger then shows;
+      2. an expansion on the grid opened from the page's list, and one that needs scrolling (the
+         log's `[avenger] [browser] step down in the grid of expansions: moved by the wheel, … ms` or
+         `… the track from here on`, and the `browser-grid-<view>-<zoom>pct.png` picture); "Looking
+         for …" heard once; the page's heading the expansion Avenger opened; and one Avenger does not
+         list (one not installed, from the database's list before Read Avenger's List): after the walk
+         "… is not in VPS Avenger's list" heard, nothing clicked;
+      3. a category chosen, a preset selected and one loaded (the name heard and the page back on the
+         row), FAV on, a favourite marked, FAV off; then Close Expansion, the page back on the list;
+      4. Read Avenger's List: "Reading the expansions …" heard, then the page's list Avenger's own,
+         in its order, each name once (the log's `place … read as …` lines where reads disagreed); an
+         expansion opened from it; with the Mac's natural scrolling on, the log's `turned round for
+         the session` line at most once a search;
+      5. All, then Go to Category: the category of the preset loaded.
+      For each, what was heard, and whether the page came back showing what Avenger shows.
+      **Obsolete in part (2026-10-25):** the search a step at a time of step 2, its "is not in VPS
+      Avenger's list", and step 4 (Read Avenger's List, gone) — the browser goes by the database and
+      by place since the third Mac test, whose steps are T3-3's.
+- [ ] **For the Avenger developer, slice 9's browser** (each with its log lines and pictures): D13
+      (GM9), whether the wheel moves the grid, the categories and the presets, how far per notch,
+      smoothly or not (`[avenger] [browser] step …`), which way under natural scrolling (`… two
+      steps running … turned round for the session`), and whether a track click pages where the
+      wheel does not; D14, which views' names a recogniser reads — List, 3, 4 and 8 per Row at 80
+      and 100 % — from the `browser-grid-<view>-<zoom>pct.png` pictures and the tiles' log (`the
+      grid in <view>: … tiles — col …`), two-line names included, and whether half a pitch tells a
+      grid's rows apart; D15, the rectangles of the category and preset columns, the star column and
+      FAV's box (`browser-open-<zoom>pct.png`); D16, whether a single click on a row loads the
+      preset and what a double-click does to the browser; D17, Avenger's
+      order of expansions against the catalog's, from Read Avenger's List with a large library; D18,
+      whether the rows show more than the name (counts, icons) — such a row is logged as "no name";
+      D19, the time per step on the Intel Mac (each step's line), which decides whether a step far
+      from the name needs its text read at all. **D13, D14, D17, D18 and D19 obsolete (2026-10-25):**
+      no list is moved by the wheel or read as text any more, and Avenger's own list is not read
+      (T3-3); D15's columns are now where a change is watched. **D16 answered (2026-10-26)** by the
+      avenger_control developer's feedback on 0.13.0: a single click on a row loads no preset, it
+      lets the preset be heard, and a double-click loads it (F1, T3-4).
+- [ ] **Residuals of slice 9's browser**: the regions — the browser's picture, the columns' text
+      regions, the star column, the view list's region, the lists' wheel points and track ends, the
+      grid's columns and the join of a two-line name — are starting values (D14, D15); whether 8 per
+      Row's names can be read at all is not known, and the page's "Expansion Search requires 8 per
+      Row" stays the tool's (the maintainer's Q2: drop it once D14 shows other views read); the
+      60 ms still spell and the hover bands are not measured (D13); every step of a search reads its
+      list's text, also far from the name (D19); Avenger's list is kept for the session only (Q3),
+      and a search with it goes by its order, and a name of it read at neither end is said as not
+      read now; a wheel is turned round only after two steps running went the other way, once a
+      search; a place of Avenger's list read as two names as often, or two places read as one name,
+      keeps nothing (the list read again); a grid's rows are told apart by half its pitch (D14);
+      without the preset database an opened expansion is not named (nothing scores it); the open
+      expansion's heading was marked where only the database named it (Q4; shown plainly since VPS
+      Avenger 0.15.0, 2026-10-26, F2); the lists in the ring stay stage 4's. **Obsolete with the
+      third Mac test (2026-10-25)** but the regions, the view list's, the star column and the lists
+      in the ring: nothing below the header is read as text, no list is moved by the wheel, and
+      Avenger's own list is gone (T3-3).
+- [x] **The page's Settings section and the port's close** (the plan's slice 10; module 0.9.0 on the
+      runtime 0.10.0, built 2026-10-18, not run live). The tool's Windows-only Settings block made
+      the page's section on both systems, after the macros: Correct open Expansion, Expansions List,
+      the page key (a field for the key spec, Change Page Key and Reset to Default), Sounds, Leave
+      the DAW Active, DRUM SQ Auto Follow's pace, and Reset Saved Settings behind the page's own
+      alertdialog — the settings the tool kept in its Mac status menu and Windows tray, and the
+      port's own three. They write the module's five settings (`P.SETTINGS`, the one table the
+      dialog's definitions come from too) with `set_setting {key, value}` and `reset_settings
+      {key?}`: no trip, only while the page has the keyboard, each value checked first, a value
+      equal to the stored one not set ("unchanged, …"); answered once, the settings and then the
+      error region, cleared or with what was refused, nothing said. Every one of the five settings'
+      callbacks ends with the settings posted (`{kind = "settings", values, rosters, keyWords,
+      defaultKeyWords}`, about 200 bytes), and every `ready` gets them after the state, so the
+      manager's dialog and the page always agree; a page described again is told nothing before its
+      own `ready`. The page key is refused also where it has no modifier — the tool's rule, the
+      dialog's too — and where it is a modifier tap; refused from the page, the reason is in the
+      error region in words and the key in effect stays registered and stored; accepted, "Page key
+      changed to …" is said from either side. The Mac mode changed from the page closes the page it
+      was sent from (Q2 A), with Close.wav and "Leave the DAW Active is on now. Press … to open the
+      page again." — the same words on Windows, where the mode changes nothing but the page is
+      described again all the same. Reset sets every setting to its default, the Mac mode last;
+      Avenger's own list read this session stays (Q3 A). A stored list the module does not have, or
+      a pace out of its bounds or with a fraction, is set back to its default at load, and logged.
+      Correct open Expansion (`align_open_expansion`, `B.align`) is a trip with no click: the name
+      and ONE picture of the caption and the columns, read with no expansion expected — every other
+      read scores the expansion the page has first and keeps naming it on one preset name the
+      columns share — so the database names what the columns list over its whole catalog: "corrected
+      to …" or "unchanged, …" (", from the database" where only the database named it), "no
+      expansion is open in VPS Avenger", "VPS Avenger shows an expansion open; which one cannot be
+      read now" where two expansions list what was read as much (the tool took the first of its
+      roster, and so did the port until the review), or "cannot be told now" with every value of the
+      browser posted as not read; the page's category replaced only where the expansion is another;
+      the tool's 0.45 s second read dropped. A trip's first look at the browser reads nothing once
+      the user has left during its picture. The port's close: `ACTIONS` is the tool's 81 page
+      actions less `toggle_windows_reaper_rect_x` (REAPER's plug-in window edge is daw-hosts' to
+      derive), with the port's own three, `read_expansion_list`, `set_setting` and `reset_settings`
+      — 83, each with a handler — and `NOT_BUILT` is empty (Q4 A). Of the tool's other surfaces,
+      dropped: the four "Confirm …" overrides (those values are read), Quit (the application's tray
+      quits), the Macro Collector and the Tk fallback, the recorded rename, the user-preset store
+      and the three rosters named after people. Tested in the scripted host: 10 tests in
+      `avenger_settings_tests.rs` (the dialog and the page agreeing after every change, `T.agree`),
+      4 for Correct open Expansion in `avenger_browser_tests.rs`, a markup test, and the protocol
+      test against the tool's own list; a mutation round of 31, all caught; the review's five
+      findings fixed (a tie of two expansions settled by the catalog's order and said "unchanged",
+      a roster named after a person in the tests, a refused pace or key left in its field after
+      Return, a sentence on Windows that claimed what the Mac mode does, ten of its fourteen
+      mutations not caught — the scripted key check now gives `ok` as the host's, and the scripted
+      host normalizes keys); then a round of 21 mutations — the review's fourteen and seven that
+      each undo one of the fixes — all caught.
+- [ ] **What the Mac tester confirms for slice 10, the Settings section** (P5, with Avenger in
+      Logic, Calibrate ticked, the preset database installed; afterwards the log):
+      1. the page key, then Settings: the section opens on its group, and its items read in order;
+      2. with an expansion open, Correct open Expansion: "unchanged, …" or "corrected to …"; with
+         the list of expansions shown, "no expansion is open in VPS Avenger"; nothing clicked in
+         Avenger (the log's `[avenger] [browser] 'Correct open Expansion'` line);
+      3. Expansions List, Complete: the page's list changes; then Factory Standard again;
+      4. the page key: Cmd+Shift+F2 written in the field, then Change Page Key — "Page key changed
+         to Shift+Command+F2." heard; back to Avenger with the new key, and the page opened with
+         it; then Meta+Alt+F2 (Control-Option-F2): the error region says why, and the old key
+         stays; then Reset to Default;
+      5. Sounds off: the page opens and closes silently; then Sounds on;
+      6. Leave the DAW Active: the page closes, Close.wav plays and "Leave the DAW Active is on
+         now. Press … to open the page again." comes — what VoiceOver says first, and whether the
+         sentence was heard; the key: "Building the page.", then the page in the new mode (MW1b);
+         then off again the same way;
+      7. DRUM SQ Auto Follow 500, then 50 written and Return pressed in the field: the error region
+         says why, and the field, still with the keyboard, shows 500 again;
+      8. Reset Saved Settings: the dialog read, then Reset — "every setting is back at its
+         default";
+      9. the module manager's settings for VPS Avenger: the dialog shows what the page showed; the
+         key changed there and OK pressed, the page opened with the new key shows it.
+      For each, what was heard.
+- [ ] **Residuals of slice 10**: the page key is written as a key spec (Q1 C); the tool's capture
+      field — the next key pressed becomes the key — needs the host to turn a page's key event into
+      a spec by roles (HK1, `platform.keySpec(event)` in the page's script: which role the physical
+      Control key is differs by platform, and only the host knows it), and a capture would not see
+      VoiceOver's own chords either. The Mac mode changed from the page closes the page, and the key
+      opens it again (Q2 A); the runtime could show the new page by itself once it has loaded (RP1,
+      `O:pageAgain{ show = true }`) if the tester's step 6 says it is worth building. Where
+      VoiceOver lands when the page goes, and whether the sentence is heard over the DAW window's
+      name, is unmeasured (MW1b). DRUM SQ's pace is still unmeasured (D11). Correct open Expansion
+      settles nothing where the columns show no preset name of 8 letters or more and no two of the
+      tool's markers, and names neither of two expansions whose presets the columns name as much
+      (a name shared, the rows shown only those): reading the categories of both, or more rows,
+      could tell them apart; a key typed in another spelling of the one in effect is "unchanged"
+      and keeps the spelling stored.
+      Deferred by the maintainer on 2026-10-24 (triage): it waits for the tester's steps 4 and 6.
+- [x] **The next stages**: the ring's knobs turned (above).
+      Obsolete: only a pointer to "The ring's knobs turned", triage 2026-10-24.
 
 ## HTML pages, stage 1: `host.gui.webview` and the Windows probe (2026-09-28)
 
@@ -7586,7 +10745,7 @@ maintainer's German test instructions are a text of their own, not in the reposi
       prepare: the part that is waited for is most of a cold start, which is what stage 3's build
       that does not wait at all is for. **Alt+F4** gave the front back to the FX window, and the
       word typed into the search field was still there when F7 brought the page back.
-- [ ] **Notes from that run, for later.** **W2 c:** the log has 26 automatic shows. Windows
+- [x] **Notes from that run, for later.** **W2 c:** the log has 26 automatic shows. Windows
       declined 13 of them (`shown, and Windows DECLINED to bring it to the front`), and in 12 of
       those 13 the page came to the front all the same, 58 to 146 ms later (its foreground event
       in the log); only once, at 1791681014, did the FX window keep the front — the maintainer's
@@ -7602,6 +10761,8 @@ maintainer's German test instructions are a text of their own, not in the reposi
       region and the host's speech in one callback — he heard it once; NVDA may get both and drop
       the first. Which of the two was heard, and whether the host's interrupting speech cancels the
       live region's or one of them never reaches NVDA, is open.
+      Decided by the maintainer on 2026-10-24 (triage): closed; W9 stays open under "The Windows
+      probe, W1–W9".
 - [x] **W3: acting in the plug-in without the round trip** (2026-10-11). Each action that brings
       the plug-in window forward and the page back is heard: NVDA announces the focus leaving the
       page and coming back, and says the selected element of the page again — irritating, the
@@ -7923,6 +11084,16 @@ maintainer's German test instructions are a text of their own, not in the reposi
       asks as the VPS Avenger control tool does (MW5). With tracing on, a captured key
       held down while its callback brings a window of ours forward: its repeats swallowed (`tap:
       keycode … repeats, held since a capture took it; swallowed`), none reaching that window.
+      The third Mac test (2026-10-25) showed one more moment, now closed: between this
+      application's own request for the front (`app::activate_self`, a page's show) and either
+      answer, the window server may give it the front already, and a system-wide read went to this
+      process — `window.focusChain() blocked the pump for 1001 ms` on `accessibility could not
+      complete reading AXFocusedUIElement`, the page's keyboard 1,037 ms late, and the DAW put in the
+      quarantine for a read it never got. Since 2026-10-25 the three reads answer "not known" while
+      that request has no answer (`backend::ActivationAsked`, the third half of
+      `ax::keyboard_is_ours`): answered by the workspace's notice, AppKit's key window, another
+      application's focus notification or a key typed elsewhere, nothing timed. The log check
+      stays, now also right after a page's `the front asked for`.
 - [ ] **MW5: the front taken and handed over on a Mac** (built 2026-10-11, `backend/macos/front.rs`;
       `page-check` measures the mechanics on CI). This application takes the front with
       `activateIgnoringOtherApps:`, the VPS Avenger control tool's call, which objc2 marks deprecated
@@ -7998,6 +11169,8 @@ maintainer's German test instructions are a text of their own, not in the reposi
       act asks `trip:inFront()` after each wait. **Left:** the nested overlays (a page for Kontakt
       inside Komplete Kontrol); a docked plug-in's way back (W7: the probe finds no plug-in window
       there); daw-hosts' "back to the plug-in" as a building block.
+      Deferred by the maintainer on 2026-10-24 (triage): the three leftovers are parked until a
+      module wants a page in a nested or docked plug-in.
       - [ ] **Its verification on Windows** (the port's slice 3), the maintainer, with NVDA in
         REAPER, through a verification patch on ON:EAR's overlay (the session's `rg1-verify.patch`,
         not committed: "Read", "Step", "Back" on a page): a trip — NVDA announces the plug-in's
@@ -8067,6 +11240,35 @@ maintainer's German test instructions are a text of their own, not in the reposi
         four metrics — all caught. **Not measured:** whether a JUCE knob follows the motion, and
         what a screen reader's mouse tracking makes of it — VPS Avenger's "Slice 7 on Windows"
         above.
+      - [x] **RG3 — a menu item's submenu** (the VPS Avenger port's plan, built 2026-10-17 with its
+        slice 8's drums, overlay runtime 0.10.0, not run live): `O:chooseMenuItem{ …, submenu =
+        { menuItem } }`. The item that opens the submenu is placed as any item and, before its
+        click, the test that placed it is told through its new `chained(o, press, menu, done)` hook
+        (`press.parent` the menu's rectangle): `newWindow` takes the window list again, `drawn` two
+        profiles with callbacks of the submenu's rectangle (its `region` asked with `press.parent`)
+        and of the menu; the item is clicked ONCE on `done(true)` — never again, since a toolkit
+        opens a submenu on its item's hover too — and counts as taken when that test answers a NEW
+        popup, not the menu nor a rectangle inside it; the submenu's item is placed in it by
+        `submenu.menuItem` at the opener's factor and chosen as any item, `retries` its own. New
+        `why` "no submenu" — no new popup within 8 s of the item's click, or the menu closed first —
+        said; the menu answered alone after the submenu's item was clicked is "untaken". `drawn`
+        judges the menu by its rows only while it follows a submenu (a highlighted item's row moves
+        every column's mean), answers the submenu while seen and the menu while there, and past its
+        8 s looks for the submenu no longer and follows the menu alone, so a module can still close
+        it with Escape. docs/api/overlay.md (`O:chooseMenuItem` step 7, `O.menuTests`, "Following a
+        submenu"); 15 tests, 18 scripted scenarios (overlay_submenu_tests.rs). Against the port's
+        plan: the hook runs in a coroutine of its own (a yield fails it alone, not the test that
+        answered); `drawn` keeps following the menu past its bound instead of disarming, so the
+        menu still counts open when the pick says "no submenu"; a reading asked before the arm
+        became the submenu's keeps the menu's word instead of counting a miss; and the user's own
+        key cannot end a chain that is getting ready, since the keys are the menu's while it counts
+        open — the leaving and another press do (tested). After its review: `why` "unfit submenu"
+        (a new popup seen that `submenu.menuItem` took none of, or the item fell outside), and
+        "unfollowed" (the hook still getting ready at the bound; the menu closing then is "closed",
+        said as such), each with its words and its row in the table; the docs say to place a
+        submenu's item from the submenu's own corner, since JUCE opens it upward from an item in
+        the lower half of its area. **Not measured:** everything on a real JUCE submenu — VPS
+        Avenger's slice 8 steps above.
 - [ ] **Stage 3 — the real `host.gui.webview`**: `prepare()` called on an overlay's first
       activation (the call and the asynchronous environment are there since 2026-09-28), a build
       that does not wait at all (above), the page kept off the internet (above), the placement
@@ -8315,7 +11517,7 @@ maintainer's German test instructions are a text of their own, not in the reposi
       data lines say of a page's clipboard (`navigator.clipboard`), `isSecureContext` and WebRTC,
       read from CI's artifacts and written into gui.md's macOS block of what a page is served,
       which says until then that it is not written down yet.
-- [ ] **wry 0.57.1 on both platforms, the day it is on crates.io** (its release, #1852, was still
+- [x] **wry 0.57.1 on both platforms, the day it is on crates.io** (its release, #1852, was still
       open on 2026-10-11). Until then the Mac builds wry from its repository at 66cdfa1, the merge
       of #1866, under the name `wry-mac` in both macOS tables (crates/host and crates/macos-check),
       and Windows stays on 0.57.0: one name from two sources is an error in Cargo, and two 0.57
@@ -8332,9 +11534,35 @@ maintainer's German test instructions are a text of their own, not in the reposi
       objc2's `exception` and `disable-encoding-assertions` as the revision does, so
       check-macos.ps1 keeps needing its clang, and a debug build on a Mac keeps going without
       objc2's encoding checks.
-- [ ] **Stage 5 — Avenger's first page**, after the maintainer's decisions: what a page is for, the
+
+      **Taken** (2026-10-25, wip/deps step B): wry 0.57.1 came out on 2026-10-23 (#1852, merged as
+      2446fea, with 66cdfa1 among its ancestors). One `wry = "0.57.1"` stands in both of
+      crates/host's tables and in crates/macos-check's; `wry-mac`, its Git source in Cargo.lock and
+      page.rs's `use wry_mac as wry` are gone. macos-build.yml's check of the Mac's wry stays and
+      now takes only a crates.io release from 0.57.1 on (its branch for the revision is gone).
+      Rewritten with them: the comments on the three manifest entries and on the check,
+      README's Windows build note, building-on-macos.md's two passages and gui.md's macOS block of
+      `host.gui.webview`. This list was wrong in one place: webview.rs's comment on
+      `Refusal::Unsupported` says nothing of the pin, so nothing changed there. What stays is as
+      above: check-macos.ps1's clang, and a Mac debug build without objc2's encoding checks. What
+      else moved in wry and reaches us, read in its sources, not seen: on a Mac a web view on a
+      controller another live web view uses gets neither the `ipc` handler nor the scripts
+      (#1876), which page.rs's fresh configuration per build keeps away (the comment there says
+      so); a drag whose source publishes only per-item file URLs no longer reaches an `unwrap` in
+      wry's drag handler (#1844). On Windows the WebView2 code is the edition-2024 rewrite, and
+      `evaluate_script_with_callback`, which the host never calls, now uses
+      `ExecuteScriptWithResult` (#1868). The probe run it asked for is not done: the item below.
+- [ ] **Live (Windows with NVDA, and CI's macOS job): pages on wry 0.57.1** (built 2026-10-25,
+      not run). Before wip/deps is merged, the short Windows probe run the item above asked for:
+      W1 and W3 of "The Windows probe, W1–W9" (NVDA, the HTML probe in REAPER), since Windows' web
+      view moved from 0.57.0 with it. And the first macOS job on 0.57.1 (CI's, no Mac session):
+      its check of the Mac's wry says `wry 0.57.1, a release with the fix (#1866)` for both
+      slices, and page-check passes on the Mac runners as it did on 66cdfa1.
+- [x] **Stage 5 — Avenger's first page**, after the maintainer's decisions: what a page is for, the
       native search field of Avenger's stage 4 or a page, whether two window changes per action are
       acceptable. The Tab ring stays.
+      Obsolete: replaced by the page port ("VPS Avenger, the page"; 447db31 to ac62f49), triage
+      2026-10-24.
 
 ## VoiceOver's AppleScript box, caught (2026-10-01)
 
@@ -8461,6 +11689,32 @@ that is built; what the application reads and says is unchanged.
 - [x] **When the CI job runs** (the maintainer, 2026-10-01): on every build with Rust changes.
       That is the job's `if:` line as built: every run that built the executable, and every run
       started by hand. A run that reuses an earlier executable measures nothing new and skips it.
+- [x] **When the CI job runs, again** (the maintainer, 2026-10-18): only when something the
+      measurements run has changed, for faster builds; the Windows step `ocr-bench --paddle` goes
+      with it. build.yml's `ocr` job decides once per run and hands both platforms an `ocr-bench`
+      input: on a push, whether the push's commits (before..after) changed a path on its list,
+      the one place it is written down, each entry with its reason, or the entries of the crates
+      named there in Cargo.lock or a Cargo.toml; a push it cannot compare (a new branch, a force
+      push, a before the clone lacks) measures. A run started by hand measures only with its
+      `ocr-bench` box ticked, off by default. The run's log and summary say which, and why. On a
+      push the macOS legs still skip a reused executable. Of the last 300 commits, each as a push of
+      its own, 114 would have measured, 44 of them only for `backend/mod.rs` or
+      `backend/windows.rs`, whole files of which the bench runs a few functions.
+- [x] **Each platform on its own** (the maintainer, 2026-10-18): a platform measures only when
+      something ITS measurement runs changed. The `ocr` job's lists are three now, each entry
+      with its reason: what both run (`crates/host/src/ocr/`, the neural recogniser,
+      `backend/mod.rs`, `main.rs`, the pictures, the model; `ort`, `ort-sys`, `ndarray`, `image`,
+      `png`), what only the Mac's runs (Vision's half, `tools/onnxruntime-mac.txt`,
+      `package-macos.sh`, `macos-build.yml`; the three `objc2` crates) and what only Windows' runs
+      (`backend/windows.rs`, `windows-build.yml`; `windows`); a crate's entry in one platform's
+      own target table counts for that platform alone. Two outputs, `macos` and `windows`, each
+      with its line in the log and the summary; a push it cannot compare measures on both. A run
+      started by hand chooses: `none` (the default), `both`, `macos` or `windows`.
+      `backend/mod.rs` stays on both: git's hunk headers name the item above a hunk rather than
+      the one changed, so they cannot narrow it to the bench's functions reliably. Of the 300
+      commits up to 784d551, each as a push of its own, 99 would have measured on macOS and 93 on
+      Windows (77 on both, 22 on macOS alone, 16 on Windows alone), where all 115 of them measured
+      on both before; 33 of the 77 measure on macOS only for `backend/mod.rs`.
 - [x] **Read** (2026-10-02, CI run 36972644006): every leg finished, in 226 to 408 s. No CI Mac
       offers Vision a Neural Engine. On the Intel runner one accurate pass over a small field
       costs 262 to 312 ms, the fast level 12 to 14 ms and it reads the fields and the line right,
@@ -8587,6 +11841,8 @@ overlay runtime's focus reads off the event loop. Not now: anything that makes I
       pass, and the first pass is a cost per process — then it can go again, and the event loop's
       first synchronous read needs no warm-up of its own either. `ocr-bench threads` asks the same
       on fixed pictures.
+      Deferred by the maintainer on 2026-10-24 (triage): it waits for the Air's line ("The next
+      ordinary Mac session", above); the warm-up itself is the triage's open question 84.
 - [ ] **The focus reads off the loop, live**: on the Air — the sentence as late as the read, but no
       stall of the keys and no tap switched off by OCR (the `[read]` line's `ms` against the
       `[focus]` line's); on Windows with NVDA — Tab and Return through sforzando's and a Kontakt
@@ -8597,16 +11853,20 @@ overlay runtime's focus reads off the event loop. Not now: anything that makes I
       plug-in entry: an overlay brought to the front by the landmark poll asks its arrival's read
       from a timer, so as a background read — does it wait behind the detection reads of entry
       (up to 4.8 s there) before the arrival is said? The `[read]` line's `ms` says.
-- [ ] **A key between an OCR button's press and its answer drops the press's click** (logged).
+- [x] **A key between an OCR button's press and its answer drops the press's click** (logged).
       Chosen because a click after the user moved on — a menu opening over the control they went
       to — cannot be undone by pressing again; the other choice, the image button's, clicks while
       the overlay is on the same window. The price: Return twice inside one read (on the Air,
       within half a second) clicks once. For the maintainer to confirm, or to turn the other way.
-- [ ] **A press's watch and the arrival over a key**: a hotspot toggle's or graphical toggle's
+      Decided by the maintainer on 2026-10-24 (triage): kept; a click after the user moved on cannot
+      be undone.
+- [x] **A press's watch and the arrival over a key**: a hotspot toggle's or graphical toggle's
       announcement after a press, and the arrival's, are not made when a key of the overlay's own
       came after them; a stepper's (`announceWhenChanged`) still is, while the focus is on it —
       with a held arrow it says each value it sees settle, as it always did. Whether held keys
       there want the same rule is open.
+      Decided by the maintainer on 2026-10-24 (triage): steppers keep speaking while an arrow is
+      held.
 - [ ] **The language of a focus read on a Mac** is now the user's first one Vision reads, where
       `recognize` gave Vision none. Whether `de-DE` reads a plug-in's English labels and values
       ("64", "DEF", "-3.0 dB") as Vision's default did is not measured: no tester has had German
@@ -8622,7 +11882,7 @@ overlay runtime's focus reads off the event loop. Not now: anything that makes I
       one, the line read each time) and two passes at once (1.8 to 2.3 times as long each).
       "One accurate pass about 150 ms" on the Air is worked out (a read less its capture), not
       timed; the slow-read lines time it.
-- [ ] **The modules' own synchronous reads, not moved** — each is not a focus announcement the
+- [x] **The modules' own synchronous reads, not moved** — each is not a focus announcement the
       runtime makes, or needs more than the runtime's pattern:
       - `modules/kontakt/src/actions.luau:265`, `invokeMenuItem`: reads the open file menu to find
         a row, then clicks it, in a timer. Read-then-click, not an announcement; moving it puts the
@@ -8646,6 +11906,8 @@ overlay runtime's focus reads off the event loop. Not now: anything that makes I
         `measureNoteArea`): helpers whose callers want the answer at once; each would be
         restructured around a callback. Melodyne's read-out watcher and its time signature
         (`withBeatsPerBar`) read with a callback since B4.
+      - Obsolete: all of them; `recognize` without a callback waits only in its handler now
+        (docs/api/ocr.md), triage 2026-10-24.
 
 ## Text recognition off the event loop: steps 1 to 3, and a mailbox per module (2026-10-04)
 
@@ -8699,11 +11961,12 @@ kind of place that says how long the first held the loop.
       before. The scripted test host records every member it lacks (`S.missing`) and fails a
       scenario that leaves one, or a hook's raise line, at its end
       (crates/host/src/overlay_runtime_marks_tests.rs).
-- [ ] **NVDA check of step 3, before it is committed** — nothing should sound different, because
+- [x] **NVDA check of step 3, before it is committed** — nothing should sound different, because
       the announcement and both OCR clicks were rewritten onto the mark: Tab through an overlay
       with an OCR value (sforzando's read-outs), a press on an OCR button, an OCREdit (Komplete
       Kontrol's "Save as"). sforzando's part passed (2026-10-04); Komplete Kontrol's "Save as" is
       still to be tried — its scan at start takes long.
+      Obsolete: what is left is "What NVDA session A left of step 11.3's check", triage 2026-10-24.
 - [x] **Step K, the key scope and the menu flag per module** (the mailbox plan's first step,
       b0-final.md): `host.keys.scope` and `menuOpen` are the calling module's own (the VM's:
       a code dependency's count for the module that depends on it), kept by the host
@@ -8737,11 +12000,22 @@ kind of place that says how long the first held the loop.
       of the overlay goes to the application until the overlay comes to the front again. If that
       happens: a fallback that heals — the frontmost application's remembered window, the one the
       overlay matched on — is the maintainer's call (b0-final.md chose the tap's window).
-- [ ] **The Mac event tap writes log lines inside its callback** (found reviewing K; older than
+- [x] **The Mac event tap writes log lines inside its callback** (found reviewing K; older than
       K): `report_gate_pass` formats and writes a line there, at most once every 3 s per reason,
       and the first suppression once per session — while the callback's own comment says a file
       write there is the delay that gets the tap switched off. Hand both to the run-loop observer,
       as `report_disabled` is (an atomic slot for the key, the mask and the reason).
+      **Built (2026-10-24, package 14).** The callback stores what each line needs in an atomic —
+      the key and its mask in one word, a slot per reason a key is let through (`tap_handoff.rs`),
+      and one more for the first key it suppressed — and the run-loop observer writes the lines
+      (`report_gate_pass`, `report_first_suppression`), in their old words. The three quiet
+      seconds are kept per reason now; the old rule remembered only the last reason said, so two
+      reasons taking turns wrote a line each time. The third line written in there went too: a
+      key `decide` let through because the captured set was locked is counted, and the observer
+      says how many, once in five seconds at most (`report_locked_out`). The callback writes no
+      line now but the trace lines a tester switches on; pinned in backend/mod.rs
+      (`the_mac_tap_writes_its_lines_from_the_observer`), the packing tested in
+      `macos_tap_handoff`.
 - [x] **Step B1a, every callback a handler of its module** (b0-final.md): each event a module
       hears — hotkey, captured key, controller event, timer, window trigger, the report of the
       window in front, focus change, the answer of a read, an image search or a snapshot, a
@@ -8880,13 +12154,15 @@ kind of place that says how long the first held the loop.
       meanwhile; the memo is written by the answer, so a read that failed or never answered is asked
       again. Melodyne 0.1.2, on `com.platform.overlay >= 0.2`; scenarios in
       overlay_melodyne_tests.rs.
-- [ ] **NVDA check of step B4, before it is committed**: the same sentences as before — a note
+- [x] **NVDA check of step B4, before it is committed**: the same sentences as before — a note
       walked with the arrows and its cents changed, a move in the note area said under a tool with
       no read-out (under Time, "right, one beat" or "right, one step"), a tool switch whose name
       the read-outs do not talk over and after which no sentence about the new tool's read-outs
       comes; Tab, the arrows and Alt+F answer as before. An answer that comes after the tool
       switch's hold, and the keys that no longer wait behind the watcher, are the tests'
       (overlay_melodyne_tests.rs).
+      Obsolete: covered by the later NVDA checks (Melodyne 0.1.5, step 11.3's session A, step V2),
+      triage 2026-10-24.
 - [ ] **Melodyne's reading after a tool switch still waits** (found building B4):
       `reportFieldsAfterSwitch` reads both boxes and the wide field in its `host.timer.after`
       handler, for the log only, so Melodyne's keys wait behind those two reads after every tool
@@ -8940,7 +12216,7 @@ kind of place that says how long the first held the loop.
       W2), but a task it waits for that the worker has already keeps the priority it was sent with.
       A priority the worker reads at its next batch (an atomic in the task) would let the key's
       wait go before the polls; whether it matters is for session C's Melodyne check to say.
-- [ ] **`matchCells` checks and decodes its states on the event loop** (review of W2): in a
+- [x] **`matchCells` checks and decodes its states on the event loop** (review of W2): in a
       handler, as with `matchCellsAsync`, every state is read out of the VM, checked and decoded
       from hex at the call, before the wait — 0.4 ms for 100 states of 360 cells, 4.4 ms for 1024,
       29 ms at the limits (1024 states of 4096 cells) on a release build (screen.md's `matchCells`
@@ -8953,6 +12229,8 @@ kind of place that says how long the first held the loop.
       Slice F gave `matchCells` its callback form, and both forms still check and decode the
       states at the call, so a bad digit raises there in both; moved to the worker, it would be
       answered `nil` and why to a callback and raised at the resume of a wait.
+      Decided by the maintainer on 2026-10-24 (triage): the decoding stays at the call, so a bad
+      digit raises at the caller's line.
 - [ ] **What the note area costs the event loop now**: the capture is off it, and since
       `host.screen.profile` takes a callback (below) so is the reduction of its 910x522 profile;
       the profile's tables and the comparison are not, and since W2 `bodyBetween`'s small row
@@ -9144,7 +12422,7 @@ kind of place that says how long the first held the loop.
       window the tap noted at the press is what decides, as for every capture. Provoked only where a
       module is busy while its overlay lets a key go: the log line is the evidence, or a probe step
       written for it.
-- [ ] **The rest, as a mailbox per module** (b0-final.md, wbr-final.md): step 11, the waits of a
+- [x] **The rest, as a mailbox per module** (b0-final.md, wbr-final.md): step 11, the waits of a
       read moved off the loop and the input barrier removed; and step 12, the places that still
       cannot wait raising, once CI's `could not wait here` check has stayed green since B5. With
       them the `host.screen` calls that capture become waits (wbr-final.md, W1a to W4). Done on
@@ -9662,6 +12940,7 @@ kind of place that says how long the first held the loop.
       messages), overlay.md, settings.md, module-runtime-and-lifecycle.md (threads, a handler
       waits), the index, macos-port.md, the frame-sharing design note, the feasibility study,
       the in-memory templates note. Nothing audible changes.
+      Done: every step named is built (2da1d39 to e502058), triage 2026-10-24.
 - [ ] **NVDA check of step V1 (session B, with V2 and T2)** — nothing should sound different.
       Kontakt with a CSS library in REAPER: a hotspot toggle pressed (its state said after the
       press, as before); the snapshot camera and its dropdown with the bar shut and open (the bar
@@ -9757,17 +13036,20 @@ kind of place that says how long the first held the loop.
       Down click the old tool's variant icons. The same shape as Kontakt's view after F10, and the
       same cure: after its own click the module knows which tool it chose, and reads again at each
       question until the strip shows it. A Melodyne refinement, after the W slices.
-- [ ] **Step 12a never ran on a Mac** (type-checked only, with the ocr-bench build): the read
+- [x] **Step 12a never ran on a Mac** (type-checked only, with the ocr-bench build): the read
       thread's ladder with `counts` in place of `!on_event_loop` (the pass made only for the
       counts, the `gave up … rather than keep the reads behind it waiting` line), and ocr-bench's
       own ladder. The next ocr-bench run in CI says whether `prod`'s figures stayed where they
       were.
-- [ ] **Step W1a never ran on a Mac** (type-checked only): a handler's `host.screen.snapshot`
+      Done: ran on the Mac runners, with the same Vision passes before and after (runs 38015202773
+      and 40051316448), triage 2026-10-24.
+- [x] **Step W1a never ran on a Mac** (type-checked only): a handler's `host.screen.snapshot`
       taken by ScreenCaptureKit on the `screen-capture` thread, as a `snapshotAsync`'s is, and the
       handler going on with it; the capture probe's `snapshot 200x60 waited … ms` line in the
       macOS jobs, which the next CI run reads; a calibrating run's press waiting for its menu shot
       before the opener's click.
-- [ ] **Step W1b never ran on a Mac** (type-checked only): a handler's `host.screen.pixel` and
+      Done: "snapshot 200x60 waited 133 ms" on macos-15, 76 ms on macos-26, triage 2026-10-24.
+- [x] **Step W1b never ran on a Mac** (type-checked only): a handler's `host.screen.pixel` and
       `pixels` read on the `screen-capture` thread through `capture::points` — `capture_rgba` at
       point resolution, one ScreenCaptureKit capture per planned rectangle, a single point black
       with `pixel()`'s line when it cannot be read — while `pixel()`'s tile stays with the event
@@ -9775,6 +13057,7 @@ kind of place that says how long the first held the loop.
       snapshot's at 10,10 agree` lines in the macOS jobs, which the next CI run shows (a `DIFFER`
       is a warning, not a failure: point resolution against a picture drawn down); the probes of
       Kontakt 8 in a DAW, which wait for their capture now.
+      Done: "pixel(10,10) waited 130 ms", "pixels of 6 points waited 133 ms", triage 2026-10-24.
 - [ ] **Step W2 never ran on a Mac** (type-checked only): a handler's `host.screen.profile` taken
       by ScreenCaptureKit on the `screen-capture` thread at the display's own resolution and drawn
       down — so its colours may differ a little from those of a profile made where it cannot wait,
@@ -9792,24 +13075,27 @@ kind of place that says how long the first held the loop.
       borrow image_search.rs): a search's PNG decoded on the image worker and a handle's picture
       made there; nothing in it is platform-specific, and the capture probe searches no template, so
       the first sign is a library overlay that is found as before.
-- [ ] **Step W4 never ran on a Mac** (type-checked only): `MacBackend`'s four reads asking the
+- [x] **Step W4 never ran on a Mac** (type-checked only): `MacBackend`'s four reads asking the
       screen guard, and `capture::points`, `frames_for_round` and the image worker's
       `capture_many` asking the variant no scope lets be (the first two asked the text guard
       before); the next CI run's capture probe on macOS 15, 14 and 26 should show no `[loop]
       screen capture on the event loop` line, and its `ScreenCaptureKit did not answer` check now
       reads "on the capture thread". A Mac module's `host.screen` call where it cannot wait
       captures on the pump thread as before, inside its scope.
+      Done: CI fails on "[loop] screen capture on the event loop", and it is green, triage
+      2026-10-24.
 - [ ] **Slice F never ran on a Mac** (type-checked only): `pixel` and `pixels` given a callback
       read on the `screen-capture` thread through ScreenCaptureKit, as a handler's are; a
       callback's `info.time` from that thread and from the image worker; the capture probe's
       `snapshot with a callback` line in the macOS jobs, which the next CI run reads.
-- [ ] **Step 12b never ran on a Mac** (type-checked only, with check-macos.ps1): `MacBackend`
+- [x] **Step 12b never ran on a Mac** (type-checked only, with check-macos.ps1): `MacBackend`
       without its four reads of the screen on the calling thread, and `capture.rs` without
       `pixel()` and its tile — a `host.screen` call where it cannot wait raises, so the pump
       thread captures nothing; `capture::points` answers a single point that cannot be read black
       with the line once a session, as `pixel()` did. The next CI run's capture probe on macOS 15,
       14 and 26 should show neither a `cannot wait` error nor a `[loop] screen capture on the event
       loop` line, and its `pixels of 6 points waited … ms` line as before.
+      Done: no "cannot wait" error in run 40051316448, triage 2026-10-24.
 - [ ] **NVDA check of step W1b (session C)** — nothing should sound different; announcements that
       read a pixel come about one tick later. Kontakt with a CSS library: Tab through the hotspot
       toggles and press one (its state said after the press); the header's status toggles: Tab,
@@ -10116,10 +13402,12 @@ Follow-ups this work found and did not take on:
       Done 2026-10-12 with "UIA on a thread of its own" above, as written here, with one change: a
       "no" to "is it a Komplete Kontrol" is asked again once per epoch rather than kept, off the loop,
       since a Komplete Kontrol whose tree is not up yet answers no the instant it appears.
-- [ ] **Luau's interrupt against a module that never ends.** Decide first whether there may be
+- [x] **Luau's interrupt against a module that never ends.** Decide first whether there may be
       a limit at all.
+      Done: the module watchdog (7bff1a9; vm_guard.rs:108-111, 834), triage 2026-10-24.
 - [ ] **A real thread per module** ("way A"), only if measurements after the mailbox and the
       `host.screen` waits ask for it.
+      Deferred by the maintainer on 2026-10-24 (triage): kept parked.
 - [ ] **An OCR stepper waits for a whole recognition before its step.** Photograph the value
       before the step instead of recognising it.
 - [ ] **Three existing timers decide what is said** (the review's F12): ON:EAR's look after a tile
@@ -10226,13 +13514,16 @@ time limit; a module past either is stopped until the next start.
       and each module's load time go back here.
 - [ ] **Set the `[cpu]` thresholds** (`CPU_LINE_PERCENT` 10 %, `CPU_LINE_CALLBACK` 250 ms, both
       provisional in vm_guard.rs) after the first measurements.
-- [ ] **Decide: loads are held to the same 2 s / 10 s.** A legitimately slow load would now fail
+- [x] **Decide: loads are held to the same 2 s / 10 s.** A legitimately slow load would now fail
       ("stopped while loading"). Check the first build's `[cpu]` lines for load costs, Avenger's
       above all.
-- [ ] **Decide: data-only dependents of a looping library stay on.** Today every library is a
+      Decided by the maintainer on 2026-10-24 (triage): kept; the load times come back with the NVDA
+      test of G1 and G2 above.
+- [x] **Decide: data-only dependents of a looping library stay on.** Today every library is a
       `code_module`, so a loop in daw-hosts' own code turns off daw-hosts and nearly every overlay
       at once; a module that depends on one for data only would not run its code, and stays on.
-- [ ] **Decide (changed after the reviews): turning a stopped module on builds it afresh**, as
+      Confirmed by the maintainer on 2026-10-24 (triage).
+- [x] **Decide (changed after the reviews): turning a stopped module on builds it afresh**, as
       a reload does, instead of turning on the same VM as the stop left it — which the G1 build
       did, with the stopped VM's owed `onDeactivate` run first. A stop ends a callback anywhere:
       the overlay runtime's `_deactivate` sets `active = false` before it unregisters its hotkeys,
@@ -10240,34 +13531,43 @@ time limit; a module past either is stopped until the next start.
       back to the OS while the overlay was not in front — swallowing keys in every program. The
       owed `onDeactivate` is gone with it (the rebuilt VM has no overlay active), and so is the
       design's alternative test `an_overlay_activated_again_without_a_deactivate_comes_up_whole`.
-- [ ] **Decide: ticking the library of a library's stop turns the whole group on** (each built
+      Confirmed by the maintainer on 2026-10-24 (triage); reusing the VM can leave hotkeys that
+      swallow keys.
+- [x] **Decide: ticking the library of a library's stop turns the whole group on** (each built
       afresh), and ticking one of the others turns on only it. The alternative was a tick per row;
       for the overlay runtime that is about a dozen.
-- [ ] **Decide: a stopped module's settings do not run** — they are stored, wait in its mailbox
+      Decided by the maintainer on 2026-10-24 (triage): kept.
+- [x] **Decide: a stopped module's settings do not run** — they are stored, wait in its mailbox
       rather than be refused by the stopped VM, and go with it when it is built afresh, which
       reads them as they are then; **a reload keeps it off** (built as designed).
+      Confirmed by the maintainer on 2026-10-24 (triage).
 - [ ] **Decide: controller presses during a stall** that ends in a stop: dropped like keys, or
       delivered late as now?
-- [ ] **Decide: the budgets in a debug build.** The host's own work counts on a callback's
+- [x] **Decide: the budgets in a debug build.** The host's own work counts on a callback's
       clocks, and a debug build runs it many times slower (one full-region image match took 12 s
       there), so a callback the release build finishes in a fraction of a second can be stopped
       under `run-dev.ps1` without `-Release`. Built: the same 2 s / 10 s in both, and the docs and
       the probe say to judge real modules on a release build. Alternative: larger budgets under
       `debug_assertions`.
-- [ ] **Keys pressed a moment before the stall** that waited in the same batch as the event that
+      Done: the maintainer decided on 2026-10-05 to keep the same limits, triage 2026-10-24.
+- [x] **Keys pressed a moment before the stall** that waited in the same batch as the event that
       stalled are dropped with the stall's (`drop_queued_input` takes the whole queue); the docs
       say so. Dropping only keys stamped after the slice began would need the hook's `kb.time` in
       `Taken` and the slice's start in tick terms.
-- [ ] **A memory error while `open` builds a handler's arguments** is reported as an error, not
+      Decided by the maintainer on 2026-10-24 (triage): accepted.
+- [x] **A memory error while `open` builds a handler's arguments** is reported as an error, not
       a stop; the module is stopped at its next event. Only a module that keeps its VM full and
       catches the error meets it (G1 open point). A page's message, decoded in
       `webview_lua::open_event` (up to 1 MiB of JSON, the largest of these arguments), is dropped
       instead, with a `[gui]` line that says its VM had no memory left to decode it.
-- [ ] **mlua's nil error for a memory error**: Luau calls a protected call's error handler for a
+      Decided by the maintainer on 2026-10-24 (triage): accepted.
+- [x] **mlua's nil error for a memory error**: Luau calls a protected call's error handler for a
       memory error too, and mlua's then returns nothing, so the error reaching the host is at times
       `RuntimeError("<nil>")` (seen through a Rust callback, in five runs of six of the pin test on
       Windows). The guard takes a nil error from a VM with less than 1/64 of its limit free for a
       memory error. Recheck when mlua is unpinned.
+      Decided by the maintainer on 2026-10-24 (triage): closed; the reminder belongs in the mlua pin
+      comment in crates/host/Cargo.toml.
 - [ ] **A sleep in the middle of a callback**: whether the wall clock (`Instant`) counts the
       time the machine was asleep was not measured; if it does, a callback running at the moment
       of a sleep would be stopped on waking. Rare (callbacks last milliseconds); the `[system]`
@@ -10276,12 +13576,15 @@ time limit; a module past either is stopped until the next start.
       pass-through flag, the speech sender, a second start that offers to end the frozen copy.
       It builds on `vm_guard`'s `slice_seq`, `slice_start_ns` and `call` (the watchdog already
       arms such a slice and logs it; nothing fires until the call returns).
-- [ ] **Stop by yield** in a handler instead of the sticky raise (a-guard.md 2.4, Y8), if a
+- [x] **Stop by yield** in a handler instead of the sticky raise (a-guard.md 2.4, Y8), if a
       module's `pcall` seeing the stop ever matters.
-- [ ] **A memory stop's sticky raise in a VM that is still full** can come as Luau's own
+      Decided by the maintainer on 2026-10-24 (triage): closed; reopened if a module author reports
+      it.
+- [x] **A memory stop's sticky raise in a VM that is still full** can come as Luau's own
       out-of-memory rather than the stop's text, until the settle collects the VM's garbage: the
       module is stopped either way, and only an outer callback of the same VM sees the other text.
       Collecting at the stop itself would cost the event loop a full collection at once.
+      Decided by the maintainer on 2026-10-24 (triage): accepted.
 - [ ] **`guard-bench`** (g12-design.md 8), not built: the time from arming to the stop, idle and
       under load, as a packaged command the Intel Mac runner (which runs no tests) can run, with a
       `GUARD BENCH:` line in CI.
@@ -10487,8 +13790,11 @@ time limit; a module past either is stopped until the next start.
       - Measure the Mac chord on the Mac before it is fixed: it arrives with the default
         VoiceOver modifier, and it neither logs out nor locks the screen (Control-Command-Q,
         the same chord without Shift, does).
-      - Windows: the notification is shown and read although the application, and its tray
-        icon, are gone a moment later; if it is not, the sentence needs another way out.
+      - Done 2026-10-23, live check open: on Windows the sentence is no longer shown as a
+        notification, which Windows takes away with the tray icon as the application goes; it is
+        spoken where a screen reader runs, and waited for on the way out. Checked live with the
+        icon: "Check live (Windows, NVDA)" under "The tray icon left behind on Windows after the
+        quit key" at the top.
       - Mac, VoiceOver running and "Speak through VoiceOver" off (the default): the sentence goes
         to the system voice, whose `pending` drops when `speakUtterance` has queued it
         (speech/avspeech.rs), so the speech wait ends at once and the end of the process may cut
@@ -10564,3 +13870,5 @@ time limit; a module past either is stopped until the next start.
   - **Purpose:** delivers exactly the parameters that the WindowMatcher ([docs/window-matching.md](docs/window-matching.md)) needs per OS, as well as coordinates/colors for calibration. Cross-platform (Win + macOS).
   - Built on the first-class primitives themselves (`host.window`/`host.a11y`/`host.screen`/cursor) → dogfooding the API.
   - **Related:** the *overlay calibrator* (above) builds on this — it records the inspected coordinates/regions/colors/images and stores them as module assets.
+  - Deferred by the maintainer on 2026-10-24 (triage): until someone asks; if built, a general
+    `host.element.atPoint(x, y, cb)`.

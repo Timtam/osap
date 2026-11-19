@@ -10,9 +10,13 @@
 //! every hotkey and each has to demultiplex anyway, so this way is both cheaper and the
 //! documented arrangement.
 //!
-//! The handler itself does exactly one thing — push the id onto [`super::queue`] — for the
-//! same reason the event tap does: it runs on the thread that carries speech, detection and
-//! the pump, and anything it does is time the next keystroke waits for.
+//! The handler itself does exactly one thing — push the id onto [`super::queue`] — because it
+//! runs on the thread that carries speech, detection and the pump, and anything it does is time
+//! the next keystroke waits for.
+//!
+//! The keys the shortcuts are registered on are told to the event tap after every change
+//! ([`tell_tap`]): the tap, on its own thread, stamps each one's key-down with its counts and its
+//! moment, and the handler hands the press over with that stamp (`tap_queue::Shortcuts`).
 
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
@@ -26,6 +30,8 @@ use super::ffi::{
     RegisterEventHotKey, UnregisterEventHotKey,
 };
 use super::{keys, queue};
+use crate::backend::KeyRefusal;
+use crate::errors::HostError;
 
 /// Our tag on every hotkey we own. The OS does not validate it — it is a caller-chosen
 /// four-character code — but the handler is installed on the *application* event target,
@@ -109,7 +115,7 @@ pub(super) fn warn_if_voiceover_owns(vk: u32, mask: u8, how: &str) {
     );
 }
 
-pub fn register(id: i32, spec: &str) -> Result<(), String> {
+pub fn register(id: i32, spec: &str) -> Result<(), KeyRefusal> {
     // The shared parser, not a second one: what a module writes in its manifest has to mean
     // the same thing on both platforms, and a spec that parses here but not on Windows is a
     // module that works on one machine and mystifies the user on the other.
@@ -122,17 +128,17 @@ pub fn register(id: i32, spec: &str) -> Result<(), String> {
     // is the difference between a message the user can act on and a shortcut that fires on
     // the wrong key.
     if mask & crate::backend::MASK_TAP != 0 {
-        return Err(format!(
+        return Err(KeyRefusal::Mistake(format!(
             "'{spec}' is a modifier tap, which cannot be a global hotkey — capture it with \
              host.keys instead"
-        ));
+        )));
     }
 
     // Said here, at registration, because this is the last place the chord is a chord and
     // not a reference. See `warn_if_voiceover_owns` for why it is worth a line at all.
     warn_if_voiceover_owns(vk, mask, "registered");
 
-    install_handler()?;
+    install_handler().map_err(KeyRefusal::Answer)?;
 
     // Re-registering an id replaces what was there, which is the documented behaviour on
     // Windows and something the host relies on. Carbon would otherwise leave the old
@@ -173,9 +179,17 @@ pub fn register(id: i32, spec: &str) -> Result<(), String> {
     register_on_key(id, spec, vk, mask)
 }
 
+/// Why hotkey `id` is kept without being held now — a letter no key of the current layout types,
+/// parked by [`register`] or by [`reregister_letters`] — or `None` for one that is held, or not
+/// registered here. What `host.hotkey.register` answers beside the id.
+pub fn parked(id: i32) -> Option<HostError> {
+    let parked = REGISTERED.with(|m| m.borrow().get(&id).is_some_and(|r| r.reference.is_null()));
+    parked.then(|| HostError::of(&crate::errors::hotkey::PARKED))
+}
+
 /// The registration itself, on the key the letters in force give `vk` — shared by `register`
 /// and by [`reregister_letters`], which moves a letter's hotkey when the layout changes.
-fn register_on_key(id: i32, spec: &str, vk: u32, mask: u8) -> Result<(), String> {
+fn register_on_key(id: i32, spec: &str, vk: u32, mask: u8) -> Result<(), KeyRefusal> {
     // A letter is the key that types it under the current layout (`keys.rs`, `layout.rs`) — with
     // Command held when the combination holds Command — so for a letter the miss means no key
     // of that layout types it.
@@ -210,7 +224,7 @@ fn register_on_key(id: i32, spec: &str, vk: u32, mask: u8) -> Result<(), String>
              another application probably already uses it system-wide"
         );
         crate::logging::line("macos", &msg);
-        return Err(msg);
+        return Err(KeyRefusal::Answer(HostError::with(&crate::errors::hotkey::MAC_REFUSED, msg)));
     }
 
     REGISTERED.with(|m| {
@@ -219,6 +233,7 @@ fn register_on_key(id: i32, spec: &str, vk: u32, mask: u8) -> Result<(), String>
             Registration { reference, spec: spec.to_string(), vk, mask, code: Some(code) },
         )
     });
+    tell_tap();
     crate::logging::trace("macos", || {
         format!("hotkey {id} registered: '{spec}' is key code {code:#04X} + mods {modifiers:#06X}")
     });
@@ -307,6 +322,7 @@ pub fn unregister(id: i32) {
     else {
         return;
     };
+    tell_tap();
     if reference.is_null() {
         // Parked: nothing is registered with Carbon to release.
         crate::logging::trace("macos", || format!("hotkey {id} unregistered while parked"));
@@ -326,12 +342,28 @@ pub fn unregister(id: i32) {
     crate::logging::trace("macos", || format!("hotkey {id} unregistered"));
 }
 
+/// Tells the event tap the keys the shortcuts are held on now, as (key code, mask): every
+/// registration not parked (`tap::set_shortcut_keys`). After every registration and release —
+/// tens per window switch, each a copy of as many pairs.
+fn tell_tap() {
+    let keys: Vec<(u16, u8)> = REGISTERED.with(|m| {
+        m.borrow().values().filter(|r| !r.reference.is_null()).filter_map(|r| r.code.map(|c| (c, r.mask))).collect()
+    });
+    super::tap::set_shortcut_keys(&keys);
+}
+
+/// The key hotkey `id` is held on now, as (key code, mask); `None` for a parked one or an id not
+/// registered here. For the handler, which hands it over with the press.
+fn held_on(id: i32) -> Option<(u16, u8)> {
+    REGISTERED.with(|m| m.borrow().get(&id).filter(|r| !r.reference.is_null()).and_then(|r| r.code.map(|c| (c, r.mask))))
+}
+
 /// Installs the one process-wide handler, on first use.
 ///
 /// Deliberately not done in `MacBackend::new`: registration and delivery both have to
 /// happen on the thread that runs the pump, and doing it here means the handler is
 /// installed by the same call that first needs it, on whichever thread that is.
-fn install_handler() -> Result<(), String> {
+fn install_handler() -> Result<(), HostError> {
     if HANDLER_INSTALLED.with(Cell::get) {
         return Ok(());
     }
@@ -354,10 +386,10 @@ fn install_handler() -> Result<(), String> {
     if status != noErr {
         let msg = format!(
             "could not install the Carbon hotkey handler (InstallEventHandler returned \
-             {status}); no global shortcut will work in this session"
+             {status}); no global shortcut works until it is installed, which the next refresh tries again"
         );
         crate::logging::line("macos", &msg);
-        return Err(msg);
+        return Err(HostError::with(&crate::errors::hotkey::NO_HANDLER, msg));
     }
 
     // The handler is never removed. It costs nothing while nothing is registered, and the
@@ -402,8 +434,10 @@ unsafe extern "C" fn hotkey_handler(
         return eventNotHandledErr;
     }
     // The id went out as a `u32` and comes back as one; host ids are small and positive
-    // (allocated by a counter that starts at 1), so the round trip is exact.
-    queue::push_hotkey(hot_key_id.id as i32);
+    // (allocated by a counter that starts at 1), so the round trip is exact. With the key it is
+    // held on, whose key-down the tap stamped.
+    let id = hot_key_id.id as i32;
+    queue::push_hotkey(id, held_on(id));
     // Its key passed the event tap's place first: whether the tap saw it is Input Monitoring's
     // evidence. A few relaxed loads once anything is known.
     super::tap::note_shortcut();

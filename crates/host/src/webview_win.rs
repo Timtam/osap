@@ -57,7 +57,8 @@
 //! and the next build makes a new one, again without waiting. What is left of a build waits: wry
 //! makes the page's controller in a message loop of its own, so a build is never done inside
 //! Luau — `show` or `prepare` queues it and the tick builds it after the modules' callbacks ran
-//! (`webview_lua::build_pending`), with a line in the log before it starts. The web view's
+//! (`webview_lua::build_pending`), with a line in the log before it starts, and with the tick's
+//! own timer stopped until it is done (`gui::without_ticks`). The web view's
 //! callbacks do not reach Luau either: they queue a [`PageEvent`] here, and the tick hands it on.
 
 use std::borrow::Cow;
@@ -169,8 +170,8 @@ pub(crate) fn take_events() -> Vec<PageEvent> {
 /// thing in a loop would otherwise push the rest of the session out of it.
 const MAX_REFUSAL_LINES: u32 = 20;
 
-/// One page's refusals: its title for the lines, and how many there were. Shared by the web
-/// view's handlers, some of which wry wants `Send`.
+/// One page's refusals, or its shim's notes: its title for the lines, and how many there were.
+/// Shared by the web view's handlers, some of which wry wants `Send`.
 #[derive(Clone)]
 struct Refusals {
     title: Arc<str>,
@@ -189,7 +190,7 @@ impl Refusals {
         } else if n == MAX_REFUSAL_LINES {
             crate::logging::line(
                 "gui",
-                &format!("page '{}': {what} — the page's further refusals are counted, not logged", self.title),
+                &format!("page '{}': {what} — the page's further lines of this kind are counted, not logged", self.title),
             );
         }
     }
@@ -689,7 +690,7 @@ pub(crate) fn build(spec: &BuildSpec, env: &ICoreWebView2Environment) -> Result<
         }
         give_front_back(hwnd, back_to.get(), back_focus.get(), kind.gives_front_back(close_kept.get()), &close_title);
         conceal(&frame, kind);
-        push(PageEvent::Closed { page, build, why: "user" });
+        push(PageEvent::Closed { page, build, why: "user", detail: None });
     });
     // An app page left for another window — by Alt+Tab, the taskbar, a click, or the module
     // bringing the plug-in forward — has not kept the front. Passed on: wx's own handler moves the
@@ -708,20 +709,23 @@ pub(crate) fn build(spec: &BuildSpec, env: &ICoreWebView2Environment) -> Result<
 
     let origin = webview::origin_for(&spec.scheme);
     let refusals = Refusals::new(&spec.title);
+    // The shim's own notes, as a Mac's are: the messages it dropped before `onmessage` was set.
+    let notes = Refusals::new(&spec.title);
     let (root, scheme, served) = (spec.root.clone(), spec.scheme.clone(), refusals.clone());
     let (ipc_origin, ipc_refusals) = (origin.clone(), refusals.clone());
     let (nav_origin, nav_refusals) = (origin.clone(), refusals.clone());
     let (win_refusals, download_refusals, asked_refusals) = (refusals.clone(), refusals.clone(), refusals.clone());
     // The environment carries the data folder and the browser's arguments; wry only makes the
     // page's controller in it.
-    let built = WebViewBuilder::new()
+    let builder = WebViewBuilder::new()
         .with_environment(env.clone())
         .with_url(spec.entry_url.clone())
         .with_custom_protocol(spec.scheme.clone(), move |_id, request| respond(&root, &scheme, &request, &served))
         .with_ipc_handler(move |request: http::Request<String>| {
             // Main frame only: WebView2 reports a frame's messages on the frame, never here. And
             // only from the page's own documents, and no larger than a message may be — checked
-            // here, before it waits for the tick.
+            // here, before it waits for the tick. A note of the shim's own (`webview::SHIM_NOTE`)
+            // goes to the log, never to the module.
             let source = request.uri().to_string();
             if !webview::own_origin(&source, &ipc_origin) {
                 ipc_refusals.say(&format!("a message from {source} was dropped: not the page's own origin"));
@@ -734,6 +738,10 @@ pub(crate) fn build(spec: &BuildSpec, env: &ICoreWebView2Environment) -> Result<
                     text.len(),
                     webview::MAX_MESSAGE_BYTES
                 ));
+                return;
+            }
+            if let Some(note) = webview::shim_note(&text) {
+                notes.say(&format!("its platform object says: {}", webview::escape_controls(note)));
                 return;
             }
             push(PageEvent::Message { page, build, text });
@@ -768,8 +776,11 @@ pub(crate) fn build(spec: &BuildSpec, env: &ICoreWebView2Environment) -> Result<
         .with_general_autofill_enabled(false)
         .with_back_forward_navigation_gestures(false)
         .with_browser_accelerator_keys(false)
-        .with_default_context_menus(false)
-        .build(&Parent(handle));
+        .with_default_context_menus(false);
+    // In a message loop of wry's own, which waits for WebView2's controller — with the tick's
+    // timer stopped, since this runs inside the tick (`gui::without_ticks`).
+    let parent = Parent(handle);
+    let built = crate::gui::without_ticks(|| builder.build(&parent));
     let webview = match built {
         Ok(w) => w,
         Err(e) => {
@@ -1160,12 +1171,31 @@ impl Native {
     /// Whether the point in the middle of the window belongs to it — on top there rather than
     /// covered — asked of Windows, for the log.
     pub(crate) fn on_top_at_centre(&self) -> bool {
+        self.root_at_centre() == Some(self.hwnd)
+    }
+
+    /// The top-level window Windows names at the point in the middle of this one, for the log line
+    /// that says it covers the page: its handle and its process's id.
+    pub(crate) fn covering_at_centre(&self) -> String {
+        match self.root_at_centre() {
+            Some(at) => {
+                let mut pid = 0u32;
+                // SAFETY: a plain query of a handle Windows just named; a stale one answers 0.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(at as HWND, &mut pid) };
+                format!("window 0x{at:x} of pid {pid}")
+            }
+            None => "no window".to_string(),
+        }
+    }
+
+    /// The top-level window at the point in this one's middle, or `None`.
+    fn root_at_centre(&self) -> Option<isize> {
         let r = self.rect();
         let centre = POINT { x: r.x + r.w / 2, y: r.y + r.h / 2 };
-        // SAFETY: plain queries; the answer is compared, never used as a window.
+        // SAFETY: plain queries; the answer is compared and logged, never used as a window.
         unsafe {
             let at = WindowFromPoint(centre);
-            !at.is_null() && GetAncestor(at, GA_ROOT) as isize == self.hwnd
+            (!at.is_null()).then(|| GetAncestor(at, GA_ROOT) as isize)
         }
     }
 
@@ -1341,7 +1371,8 @@ impl Native {
                     "it went to {url}, which is not a file of its own and could not be refused — \
                      the page is taken down, and the next show builds it again"
                 ));
-                push(PageEvent::Closed { page, build, why: "failed" });
+                let detail = format!("it went to {url}, which is not a file of its own and could not be refused");
+                push(PageEvent::Closed { page, build, why: "failed", detail: Some(detail) });
             } else if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                 push(PageEvent::LoadFailed { page, build, why: format!("WebView2 error status {} at {url}", status.0) });
             }
@@ -1416,7 +1447,9 @@ impl Native {
                 ),
             );
             if gone {
-                push(PageEvent::Closed { page, build, why: "failed" });
+                let which = if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED { "browser" } else { "renderer" };
+                let detail = format!("its WebView2 {which} process ended (kind {})", kind.0);
+                push(PageEvent::Closed { page, build, why: "failed", detail: Some(detail) });
             }
             Ok(())
         }));
@@ -1435,7 +1468,8 @@ impl Native {
                 "gui",
                 &format!("page '{title}': its script closed its web view — the page is gone, and the next show builds it again"),
             );
-            push(PageEvent::Closed { page, build, why: "failed" });
+            let detail = "its script closed its web view".to_string();
+            push(PageEvent::Closed { page, build, why: "failed", detail: Some(detail) });
             Ok(())
         }));
         let mut token = 0i64;
@@ -1509,5 +1543,21 @@ mod tests {
         for style in [tool, app] {
             assert!(!style.intersects(FrameStyle::StayOnTop | FrameStyle::NoTaskbar | FrameStyle::FloatOnParent), "{style:?}");
         }
+    }
+
+    /// A note of the shim's own — the messages it dropped before `onmessage` was set — goes to the
+    /// log, as a Mac's does, and never to the module: the message handler takes it out after the
+    /// origin and the size are checked, before anything is handed on. Until 2026-10-24 the Windows
+    /// shim sent none.
+    #[test]
+    fn the_shims_notes_go_to_the_log_and_not_to_the_module() {
+        const SRC: &str = include_str!("webview_win.rs");
+        let at = SRC.find(".with_ipc_handler(").unwrap();
+        let handler = &SRC[at..at + SRC[at..].find(".with_initialization_script(").unwrap()];
+        let size = handler.find("if text.len() > webview::MAX_MESSAGE_BYTES {").expect("the size checked");
+        let note = handler.find("if let Some(note) = webview::shim_note(&text) {").expect("the notes taken out");
+        let said = handler.find("notes.say(&format!(\"its platform object says: {}\", webview::escape_controls(note)));").expect("said");
+        let pushed = handler.find("push(PageEvent::Message { page, build, text });").unwrap();
+        assert!(size < note && note < said && said < pushed, "{handler}");
     }
 }

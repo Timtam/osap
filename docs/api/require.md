@@ -25,6 +25,8 @@ return M
 
 Each module runs in its own isolated Luau VM, and **how much crosses a module boundary depends on the dependency kind.** A [`code_module`](../module-package-format.md) dependency has its *code* evaluated inside the dependent's VM, so its **functions** are reachable through `host.require` — that is the inheritance model every base and library module is built on. A legacy, non-code dependency exports only plain data (booleans, numbers, strings and tables of those), because raw values, closures and userdata cannot otherwise cross a VM boundary.
 
+**`host.require` answers no [error value](./errors.md#error-values).** It returns what it was asked for or raises, and its entry's **Errors** says when. Nothing here is gated, so the one other raise is the guard's ([Return or raise](./errors.md#return-or-raise)): a module that has run too long is stopped with `stopped by the host: …` ([the limits](../module-runtime-and-lifecycle.md#limits)).
+
 ## What to declare {#declare}
 
 Nothing — this is available to every module. See [what the capability list is and is not](./index.md#capabilities).
@@ -37,11 +39,19 @@ Returns the object that dependency `id` exported, where `id` is a module declare
 in this module's manifest `dependencies`. Raises `required module '<id>' is not loaded or
 exports nothing` when there is nothing to return — use
 [`host.tryRequire`](./tryrequire.md#host-tryrequire) for an optional dependency that may be
-absent. **A `code_module` this module does not declare is not evaluated into its VM.**
-Requiring one anyway reaches only the legacy data path below, and a runtime whose table holds
-functions has no data export there, so that raises the message above although the runtime is
-loaded: list it under `dependencies` (or `optional_dependencies`). `id` is a string; a number
-is read as its digits, and anything else raises.
+absent. **Only a declared dependency comes back**, by either path below: one that this module,
+or a `code_module` evaluated into its VM, lists under `dependencies` or `optional_dependencies`.
+A `code_module` nobody here declares is not evaluated into the VM, and a data dependency nobody
+here declares is not looked up, though it is loaded; requiring either raises `required module
+'<id>' is not a declared dependency: …`, which names the fix. `id` is a string; a number is read
+as its digits, and anything else raises.
+
+```luau
+-- module.toml: dependencies = ["com.platform.overlay"]
+local O = host.require("com.platform.overlay")     -- declared: the runtime, functions intact
+local ok, err = pcall(host.require, "com.example.preset-library")
+if not ok then host.log.info(tostring(err)) end    -- not declared: "… is not a declared dependency: …"
+```
 
 **Cost.** For a `code_module`, a lookup in this VM's table of evaluated dependencies, so the
 same live table comes back on every call. For a legacy data dependency, the data is converted
@@ -62,6 +72,12 @@ keep the result. Both on the main thread, like every Lua call.
   id.
 - Otherwise (a legacy data dependency), it returns a fresh Luau value mirroring
   the plain **data** the dependency exported (functions can't cross a VM this way).
+  **Its arrays carry a protected metatable**, the one the conversion gives every list: on
+  each list in it — `lib.presets` below — `getmetatable` answers `false`, and `setmetatable`,
+  `table.clone` and `table.freeze` raise (`cannot change a protected metatable`, `table has a
+  protected metatable`). Reading it, `#`, `ipairs` and writing into it work, and a table of
+  keys has no metatable. To freeze or clone a list, copy it first:
+  `local copy = {} for i, v in ipairs(lib.presets) do copy[i] = v end`.
 
 ```luau
 -- a code_module dependency exposing functions:
@@ -96,6 +112,26 @@ for _, p in ipairs(lib.presets) do ... end
   it appears under the runtime in the module manager. A per-game choice is defined by the game
   module's own entry (see [`host.settings`](./settings.md)).
 
+### Returns {#host-require-returns}
+
+- For a `code_module` this module declares: the value its entry file returned, evaluated in this VM — the same live value at every call, functions intact.
+- For a legacy data dependency: a fresh Luau copy of the plain data its entry returned, at every call.
+- Never `nil`: where there is nothing to return it raises. [`host.tryRequire`](./tryrequire.md#host-tryrequire) answers `nil` there instead.
+
+Both paths read the declarations: an id that neither this module nor a `code_module` evaluated into its VM lists under `dependencies` or `optional_dependencies` raises, whether or not that module has loaded.
+
+### Errors {#host-require-errors}
+
+None. It never answers an error value.
+
+**Raises** for a mistake in the call:
+
+- an `id` nobody here declares — `required module '…' is not a declared dependency: list it under dependencies (or optional_dependencies) in the module.toml of the module that requires it`: neither this module nor a `code_module` evaluated into its VM lists it, whether it is a `code_module`, which is then not evaluated into this VM, or a data dependency that has loaded;
+- nothing to return for a declared one — `required module '…' is not loaded or exports nothing`: the module is not installed or did not load, or its entry returned no table of plain data. An optional dependency that may be absent is asked for with [`host.tryRequire`](./tryrequire.md#host-tryrequire) instead.
+- an `id` that is neither a string nor a number (a number is read as its digits), or a string that is not valid UTF-8.
+
+A dependency whose code fails as it is evaluated into this VM does not raise here: it fails this module's load, before its entry runs (`error running dependency '…' of '…'`).
+
 ## A runtime shared by game modules {#a-runtime-shared-by-game-modules}
 
 One reader for many games: a `code_module` runtime holds all the code, and each game is a small module that holds only its data and one call.
@@ -116,7 +152,7 @@ version = "1.0.0"
 code_module = true
 
 [capabilities]
-require = ["window", "screen", "speech", "timer", "hotkey"]
+require = ["window", "screen", "speech", "timer", "hotkey", "log"]
 ```
 
 `menu-runtime/src/main.luau`:
@@ -156,9 +192,13 @@ function M.start(pack)
     host.timer.after(0, function()
       local w = host.window.active()
       if not key and w and host.window.test(pack.window, w) then
-        key = host.hotkey.register(pack.repeatKey, function()
+        local id, err = host.hotkey.register(pack.repeatKey, function()
           if last then host.speech.output(last) end
         end)
+        -- An id with an error is a claim that stands but is not held now: keep the id, so
+        -- leave() takes it back, and say why the key does not work yet.
+        key = id
+        if err then host.log.info("[menu-runtime] " .. pack.repeatKey .. ": " .. err) end
       end
     end)
   end
@@ -223,7 +263,10 @@ unconditionally makes one claim per game. The game module that loaded first then
 callback runs, in its own VM with its own pack, whichever game is in front — and every other
 game module opens a **Binding conflict** dialog at start naming the two modules — once, until
 that module is disabled and enabled again (see
-[a registration is a claim](./hotkey.md#a-registration-is-a-claim-not-a-guarantee)).
+[a registration is a claim](./hotkey.md#a-registration-is-a-claim-not-a-guarantee)) — and
+its `register` answers the id together with an error value, `taken`
+(`module '…' holds this combination`): the claim stands, and is not held
+([`host.hotkey.register`](./hotkey.md#host-hotkey-register)).
 Between modules the host's rule decides: a module that holds a combination keeps it, and
 otherwise the one that loaded first gets it. The overlay runtime's press-time choice does not
 help here — it picks among the controls of one overlay, in one module's VM, and games are

@@ -11,24 +11,63 @@
 
 local T = {}
 
--- The OSC tabs begin at x 244. Their names are read between y 28 and 42, up to x 536 — or 548
--- with eight oscillators, where no "Add OSC" tab is left right of them.
+-- The OSC tabs begin at x 244. Their names are read between y 32 and 38.3, up to x 536 — or 548
+-- with eight oscillators, where no "Add OSC" tab is left right of them. Until 0.16 from 28 to 42,
+-- which held the tab's coloured rule above the name (30.6 to 31.9) and the level meter below it
+-- (38.55 to 39.15, read/strip.luau, THE SELECTED TAB): every misread name of the developer's Mac
+-- test of 2026-10-31 ('Penc' and 'Parc' for Perc) was read with the meter lit, and the rule kept the
+-- crop from tightening ('diy' for Arp; mt-verified, finding 11). The glyphs lie from 33.75 to 37.95
+-- (the descender of "Arp"). With G.place rounding half up, a bottom that keeps them and leaves the
+-- meter out lies in [37.5, 38.5) at 50 %, [37.8, 39.06] at 80 %, [37.75, 38.75) at 100 % and
+-- [37.875, 38.625) at 200 %: 38.3 fits all four, and the tests place it at factors 1 to 4 with
+-- Avenger's corner half a pixel either way. The project's OSC_TAB_NAME_OCR_TOP and _BOTTOM are 28
+-- and 42: this module's own departure from them.
+--
+-- Since 0.18 from 33, past the dot and at most 130 wide (T.nameSpan). Measured at 80 % on the
+-- developer's pictures of his Mac test of 2026-11-11 (`strip-80pct.png` and the name crops the
+-- recogniser was handed), the dots on both platforms the same: the tab's coloured rule lies in rows
+-- 50 and 51 below Avenger's corner, 31.25 to 32.5 — not 30.6 to 31.9 as above — the caption in rows
+-- 54 to 60, 33.75 to 38.125, and the dot from the tab's left + 1.0 to + 5.4, 34.4 to 38.1. From 32
+-- the crop's first row was the rule's, in the tab's colour across its width, and its first columns
+-- the dot: the host crops a small region to its content by the colour of its corners (docs/api/
+-- ocr.md), and with two corners on the rule nothing was cut away — the recogniser was handed a strip
+-- with a line over it and a dot before the name, and read 'Pers ,', 'PArE' and '0501' on the Mac and
+-- 'ecal', 'a' or nothing on Windows (t11-verified, A1 to A3; the maintainer's decision of 2026-11-13,
+-- A4). NAME_INSET leaves the dot out by 1.6 units at 50 % and more above it; one or two tabs, wider
+-- than the host's small region at 80 %, are read about their middle, NAME_HALF either way — the
+-- catalog's longest name of a single tab is about 96 units. Whether a long name Avenger draws over
+-- the dot of one of eight narrow tabs loses a letter to the inset is unmeasured. The strip's whole
+-- text read (read/strip.luau, S.namesFromWords) keeps the tab's span: it shares words out by their
+-- middles, and a dot read as '•' is dropped from a name (read/ocr.luau, R.cleanOscName).
 T.PANEL_LEFT = 244
 T.NAME_RIGHT = 536
 T.NAME_RIGHT_WITH_ADD = 548
-T.NAME_TOP = 28
-T.NAME_BOTTOM = 42
+T.NAME_TOP = 33
+T.NAME_BOTTOM = 38.3
+T.NAME_INSET = 7
+T.NAME_HALF = 65
 
 -- Where a tab's selection shows: y 30 to 40, across the tab — the OSC tabs as the count shares
 -- the strip out, Drums from 551 to 601 and Trig from 602 to 631.
 T.SELECTION_TOP = 30
 T.SELECTION_BOTTOM = 40
+-- Where the selected tab's dark strip is read: in the bottom rows above y 39.5 — this module's own,
+-- half a point above the selection's bottom, which is the strip's own lower edge. Measured on
+-- `OSC Tabs/Avenger 100, 8 OSCs, OSC 3 selected.png`: the selected tab leads by 16.8 there, by 5.4
+-- half a point lower and by 0.1 a point lower. It holds with Avenger's corner placed half a point
+-- off.
+T.SELECTION_BAND_BOTTOM = 39.5
 T.DRUMS_SELECTION = { 551, 601 }
 T.TRIG_SELECTION = { 602, 631 }
 
--- The dots, one in each OSC tab: looked for from 3 below the selection's top (the project's
--- OSC_TAB_SELECTION_TOP + 3.0) to its bottom, from the panel's left to the names' right.
+-- The dots, one in each OSC tab, its left edge at the tab's left and its middle 3.25 right of it:
+-- looked for from 3 below the selection's top (the project's OSC_TAB_SELECTION_TOP + 3.0) to its
+-- bottom, and from 3 left of the panel's left — so that the first tab's dot is whole with Avenger's
+-- corner placed 1.5 off — to the names' right with eight oscillators. Drums' and Trig's dots, from
+-- 553 and 604, lie right of it. Measured on `OSC Tabs/Avenger 100, 8 OSCs, OSC 1 selected.png`.
 T.DOT_TOP = T.SELECTION_TOP + 3
+T.DOT_BAND = { T.PANEL_LEFT - 3, T.DOT_TOP, T.NAME_RIGHT_WITH_ADD, T.SELECTION_BOTTOM }
+T.DOT_MIDDLE = T.PANEL_LEFT + 3.25
 
 -- The tabs and their menus are clicked at y 35; Mute and Solo at y 26, 7 left and 7 right of the
 -- tab's middle, each read in a box 13 wide and 8 tall. The ARP row is at y 62.
@@ -101,6 +140,19 @@ function T.tabSpan(index, count, top, bottom)
   local w = (T.namesRight(count) - T.PANEL_LEFT) / count
   local x1 = T.PANEL_LEFT + (index - 1) * w
   return { x1, top, x1 + w, bottom }
+end
+
+-- OSC tab `index` of `count`'s name region (above): its tab from NAME_TOP to NAME_BOTTOM, from
+-- NAME_INSET past its left — past the dot — to its right, and no wider than twice NAME_HALF about
+-- the tab's middle.
+function T.nameSpan(index, count)
+  local r = T.tabSpan(index, count, T.NAME_TOP, T.NAME_BOTTOM)
+  local x1 = r[1] + T.NAME_INSET
+  if r[3] - x1 > 2 * T.NAME_HALF then
+    local mid = (r[1] + r[3]) / 2
+    return { mid - T.NAME_HALF, r[2], mid + T.NAME_HALF, r[4] }
+  end
+  return { x1, r[2], r[3], r[4] }
 end
 
 return T

@@ -52,7 +52,81 @@ name = "Overlay runtime"
 # "keys" } holds the end keys and lets them through to the plug-in, or captures named keys for the
 # module, ends on its key and the module's `ends`, on the page key or a window change, and calls
 # `onEnd` once on every path. A module that uses it depends on "com.platform.overlay >= 0.9".
-version = "0.9.0"
+# 0.10.0 chooses in a submenu: O:chooseMenuItem's `submenu = { menuItem }` clicks the item that opens
+# it once, after the test that placed it got ready through its new `chained` hook (newWindow and drawn
+# have one), takes it as taken when that test answers a new popup, and chooses the submenu's item in
+# that; `why` "no submenu" when none came. A module that uses it depends on "com.platform.overlay >= 0.10".
+# 0.11.0 answers as the host does: every failure an error value with a code (docs/api/errors.md),
+# made from the runtime's own reasons in src/errors.luau, and O.errors with its eight codes beside
+# the host's. chooseMenuItem answers false and the error value at the call as well as to onDone, and
+# raises on an overlay with no menu tests; stillHere, toScreen, toScreenRect, inPlugin, pageBack,
+# pageKey, trip:afterMenu and trip:handOver answer error values, and so do onGiveUp, onBack and
+# onDone; onShown and onClose hand on the page's; a hand-over's onEnd is (o, trip, how, info, err),
+# `how` "ended", "done" or "given_up"; pageKey raises for a spec that is not a string;
+# O.doubleClick and the calibration and capture methods answer why they did not. A module written
+# against the old words no longer matches them, silently, and a lower bound does not protect it (a
+# dependency is no upper bound); one that compares codes depends on "com.platform.overlay >= 0.11".
+# 0.12.0 hands on the host's count of a key's quick repeats (`press`, docs/api/hotkey.md): a
+# control's `onActivate(overlay, press)` gets the press of the hotkey that activated it, and
+# O:activate takes it as a second argument; a hand-over's `onKey(overlay, trip, key, mods, press)`
+# gets its key's. A module that reads it depends on "com.platform.overlay >= 0.12".
+# 0.12.1 answers a trip:handOver refused because the plug-in is not in front with the give-up's own
+# error value, the one onGiveUp hears (`moved_on` where another application's window is in front,
+# which was `not_in_front`); O:calibrationCrop answers `not_in_front` on an overlay that is not
+# active, and O:calibrationVerify `not_found` for a crop never written, where its search raised;
+# a region function's three messages name the field without backticks. A module that relies on any
+# of it depends on "com.platform.overlay >= 0.12.1". It tests a binding's DAW entries by their
+# matcher keys alone, the entry's own fields left out, as host.window.test raises for a key no
+# matcher has.
+# 0.13.0 (the second Mac test of VPS Avenger, 2026-10-24): an empty focus chain begins a stay in the
+# focus round a module's own click into the DAW's panel asked for (host.window.recheck's `entered`,
+# daw-hosts' focus key) and in no other; the page key with the overlay not in front opens the page
+# from a plug-in window of the binding whose `identify` says yes (O:addPage, case 5); the window of
+# a press is brought back after a dialog it opened closed into the DAW's main window; a drawn popup
+# answers its `print`, and one drawn as at an item's click is the click pending, not untaken, while
+# a new window of the plug-in over the item's point is the item taken; and O:holdKeys takes keys for
+# the module while the overlay is in front, Return included. A module that calls O:holdKeys depends
+# on "com.platform.overlay >= 0.13".
+# 0.14.0 (the second Mac test of VPS Avenger, its rest): O:afterDialog, the dialog an overlay's own
+# press opened and the plug-in in front again after it, outside a trip; and O:addPage's
+# `openLater`, a page's `open` that answers later, its show waiting for that answer. A module that
+# uses either depends on "com.platform.overlay >= 0.14". And O:holdKeys' hold ends "left" where the
+# overlay comes up on another window it also matches, and a press's menu window an item was clicked
+# in is no item's dialog.
+# 0.15.0 (the third Mac test of VPS Avenger, 2026-10-25): O.doubleClick is the host's double-click,
+# host.input.click's `clicks = 2` — click states 1 and 2 on a Mac, the press held 20 ms and the
+# second 60 ms after the first release, two clicks Windows counts itself — made on a thread of the
+# host's, and its callback once both clicks are out. A second half the host did not send, the
+# window at the point having changed after the first click, answers `covered` to the callback; a
+# refusal at the call reaches the callback on a later turn, from the host. The runtime's 90 ms timer
+# between two plain clicks is gone. A module that relies on it depends on
+# "com.platform.overlay >= 0.15".
+# 0.16.0 (2026-10-25, from the maintainer): a hold's and a trip's hand-over's `swallow = { keys, say
+# }` — O:holdKeys and trip:handOver of every kind — takes keys that do nothing for as long as it
+# lasts: captured with host.keys.capture's `menu = "taken"`, so a hand-over's menu flag leaves them
+# swallowed, they reach neither the plug-in nor `onKey` nor the overlay's own claims of them, and
+# the module's sentence of how it ends is said once, at the first of them; every end gives them back
+# with the rest. VPS Avenger swallows Tab and Shift+Tab, which switch its oscillators on Windows. A
+# module that uses it depends on "com.platform.overlay >= 0.16".
+# 0.16.1 (the developer's Mac test of VPS Avenger, 2026-10-31): a popup O.menuTests.drawn has seen
+# stays seen where the lines that changed since its sighting are one band of rows shorter than the
+# smallest popup and most of them read otherwise than before the press — a row highlighted, which
+# had read as the popup gone; anything else is gone as before. And O:afterDialog, while it has seen
+# no window in front, takes a window of the process that the window server lists since the call
+# (host.window.windowsOf) for the dialog — not the press's menu, nor one at a menu's level — and
+# tells `fn` after such a dialog only once that list no longer holds it. Nothing a module calls is
+# new; a module that relies on either depends on "com.platform.overlay >= 0.16.1".
+# 0.16.2 hands an OCR button's `value` hook the reading itself after its text, whose words say which
+# boxes the recogniser only guessed (`approx`): VPS Avenger says no name read that way. A module
+# that uses it depends on "com.platform.overlay >= 0.16.2".
+# 0.16.3 (the third Windows session of VPS Avenger, 2026-11-01): a page that does not come back
+# after a trip says `after`'s or `onGiveUp`'s words first, then "The page did not come back; <the
+# page key> brings it." where the host hid it again — declined over the plug-in's window — and
+# "…; if it does not come by itself, <the page key> brings it." where it is still shown, the key
+# in the platform's words; at the key the same, "did not come to the front"; what was said is
+# logged; and a page hidden again keeps no place for a late grant, which cannot come. Nothing a
+# module calls is new; a module that relies on it depends on "com.platform.overlay >= 0.16.3".
+version = "0.16.3"
 # Loaded into the VM of every module that depends on it, so its functions
 # (O.new, O.container, the Overlay methods) are reachable via host.require.
 code_module = true

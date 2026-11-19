@@ -30,6 +30,10 @@ on:
         description: 'the seven-character commit in that name, which the package README names as its build'
         required: true
         type: string
+      ocr-bench:
+        description: 'whether this run measures text recognition on macOS (the ocr-bench job), as build.yml decided it'
+        required: true
+        type: boolean
 
 # `actions: read` is for looking up an earlier run and downloading its build; see "Reuse the
 # last build" below. `build.yml` grants the same two to this call; asking here for more than
@@ -271,15 +275,13 @@ jobs:
       # The Mac's wry has to be one that activates nothing for a web view built hidden or without
       # the keyboard. 0.57.0 activates the application for every web view it builds
       # (src/wkwebview/mod.rs), which takes the front from the DAW while no window of ours is in
-      # front. The fix, #1866, is at 66cdfa1 in wry's repository and in no release before 0.57.1,
-      # so crates/host/Cargo.toml takes the Mac's wry from that revision, under the name wry-mac.
-      # This asks Cargo which wry each slice resolves to, so that no edit of a manifest or of
-      # Cargo.lock brings 0.57.0 back without a word: that revision, or a release from 0.57.1 on,
-      # and nothing else. `--locked`, so it is the lock file as committed that is asked. Whether
-      # the application became active cannot show it on these runners: on macOS 14 and later the
-      # old wry asks with the call that cooperates, which a process started from a shell is
-      # likely refused in silence. The other guard comes with the Mac's page window: page-check
-      # is to count the activation requests each build makes.
+      # front; the fix, #1866, is in every release from 0.57.1 on. This asks Cargo which wry each
+      # slice resolves to, so that no edit of a manifest or of Cargo.lock brings an older one back
+      # without a word: a release from 0.57.1 on, and nothing else. `--locked`, so it is the lock
+      # file as committed that is asked. Whether the application became active cannot show it on
+      # these runners: on macOS 14 and later the old wry asks with the call that cooperates, which
+      # a process started from a shell is likely refused in silence. The other guard comes with
+      # the Mac's page window: page-check is to count the activation requests each build makes.
       - name: The Mac's wry carries the activation fix
         if: steps.reuse.outputs.reused != 'true'
         run: |
@@ -288,7 +290,6 @@ jobs:
             python3 - "$t" "$RUNNER_TEMP/metadata-$t.json" <<'PY'
           import json, re, sys
 
-          fix = "66cdfa1d76265cd9a5b1773087d7eec98918adc5"
           target, path = sys.argv[1], sys.argv[2]
           with open(path, encoding="utf-8") as f:
               meta = json.load(f)
@@ -303,15 +304,13 @@ jobs:
           for p in wry.values():
               source = p.get("source") or ""
               release = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", p["version"])
-              if source.startswith("git+https://github.com/tauri-apps/wry?") and source.endswith("#" + fix):
-                  print(f"{target}: wry {p['version']} at {fix[:7]}, the revision with the fix (#1866)")
-              elif (source == "registry+https://github.com/rust-lang/crates.io-index" and release
-                    and tuple(map(int, release.groups())) >= (0, 57, 1)):
-                  print(f"{target}: wry {p['version']}, a release with the fix")
+              if (source == "registry+https://github.com/rust-lang/crates.io-index" and release
+                      and tuple(map(int, release.groups())) >= (0, 57, 1)):
+                  print(f"{target}: wry {p['version']}, a release with the fix (#1866)")
               else:
                   print(f"::error::the {target} build has wry {p['version']} from {source or 'a path'}: "
-                        f"neither {fix[:7]} nor a release from 0.57.1 on, which activate nothing for a "
-                        f"web view built hidden or without the keyboard")
+                        f"not a release from 0.57.1 on, which activate nothing for a web view built "
+                        f"hidden or without the keyboard")
                   wrong = True
           sys.exit(1 if wrong else 0)
           PY
@@ -963,12 +962,19 @@ jobs:
   # took seven: the benchmark grew from ten
   # pictures to forty-one and from one way of reading to twelve, its sections are estimated at 20 to
   # 30 minutes on the Intel runner, and the first run of this size is what its rounds are set by.
-  # Only for an executable this run built, because a reused one measured again shows runner noise
-  # and nothing else, and in any run started by hand: on every build with Rust changes, the
-  # maintainer's choice (TODO.md, "Text recognition on the Mac, measured").
+  # Only in a run that measures text recognition on macOS, as build.yml decides it (its `ocr`
+  # job, with the lists of what each platform's measurement runs and why each entry is on its
+  # list): a push that changed something this job runs, either what both platforms' measurements
+  # run or what only this one does (Vision, package-macos.sh, this file), or a run started by
+  # hand whose `ocr-bench` choice is `both` or `macos`. A change only Windows' measurement runs,
+  # the Windows backend say, leaves it out. The maintainer's choices of 2026-10-18, for faster
+  # builds; until then it was every build with Rust changes and every run started by hand
+  # (TODO.md, "Text recognition on the Mac, measured"). And on a push only for an executable this
+  # run built, because a reused one measured again shows runner noise and nothing else; a run
+  # started by hand that asks for it measures a reused one too.
   ocr-bench:
     needs: build
-    if: needs.build.outputs.reused != 'true' || github.event_name == 'workflow_dispatch'
+    if: inputs.ocr-bench && (needs.build.outputs.reused != 'true' || github.event_name == 'workflow_dispatch')
     strategy:
       fail-fast: false
       matrix:

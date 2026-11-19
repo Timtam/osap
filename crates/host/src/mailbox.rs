@@ -75,6 +75,7 @@ use crate::ocr::lua::{owner_of, ReadAnswer, ReadHost};
 use crate::ocr::sched::Owner;
 use crate::ocr::types::{current_priority, enter_priority, Priority};
 use crate::snapshot::{Answer, PendingSnap};
+use crate::taps::Press;
 use crate::task::{self, Ctx, Ran};
 use crate::webview_lua::PageCall;
 
@@ -128,20 +129,34 @@ pub(crate) enum Event {
     /// module's new registration of the same combination may take the press (`hotkey_target`).
     /// `seq`, the count of key-downs let through when it came in (`backend::Pressed::seq`), decides
     /// with `front` whether a queued press whose registration went may go to the program in front.
-    Hotkey { id: i32, owner: usize, front: Option<isize>, seq: u32, binding: Option<(u32, u8)>, spec: String },
+    /// `press`: its count of quick repeats, taken as it arrived (taps.rs), so one that waits keeps
+    /// the count it had.
+    Hotkey { id: i32, owner: usize, front: Option<isize>, seq: u32, binding: Option<(u32, u8)>, spec: String, press: Press },
     /// A captured key the hook took for module `owner`, for the capture `token`, `pressed` as
     /// `backend::Pressed` says — the window in front then, the count of keys let through, the
     /// physical key; `repeat` is the keyboard's auto-repeat of a held key. `let_go`: the modules
     /// that let go of it before it came to `owner`, in that order — empty for a key from the hook;
-    /// none of them is offered it again (`captures::pass_on_released`).
-    Key { owner: usize, token: i64, vk: u32, mods: u8, repeat: bool, pressed: crate::backend::Pressed, let_go: Vec<usize> },
+    /// none of them is offered it again (`captures::pass_on_released`). `press`: its count of quick
+    /// repeats, as for a hotkey.
+    Key {
+        owner: usize,
+        token: i64,
+        vk: u32,
+        mods: u8,
+        repeat: bool,
+        pressed: crate::backend::Pressed,
+        let_go: Vec<usize>,
+        press: Press,
+    },
     Pad { token: i64, kind: PadKind, event: Box<PadEvent>, delivery: Delivery },
     /// The window that came to the front; `upto`, the newest trigger number when it arrived: a
     /// trigger made after that, by an earlier queued handler, does not get it.
     Activate { win: Box<WinInfo>, upto: i64 },
     /// The report of the window already in front (`onTrigger { initial = true }`).
     Initial { win: Option<Box<WinInfo>>, reprime: bool },
-    Focus,
+    /// A focus round; `entered`, the module's own click a `host.window.recheck` that asked for it
+    /// told of (`crate::Entered`).
+    Focus { entered: Option<std::rc::Rc<crate::Entered>> },
     /// A one-shot timer, still in the timer list and marked queued until it runs.
     After { token: i64 },
     /// A recurring timer: never queued — skipped while its module is busy.
@@ -157,8 +172,8 @@ pub(crate) enum Event {
     /// (`webview_lua::open_event`).
     Page { page: u64, build: u64, call: PageCall },
     /// The outcome of what the module asked another program for, for the callback it handed over
-    /// (acting.rs): called `(true)` or `(false, why)`, its errors reported as `what`'s.
-    Acted { cb: Function, result: Result<(), String>, what: &'static str },
+    /// (acting.rs): called `(true)` or `(false, err)`, its errors reported as `what`'s.
+    Acted { cb: Function, result: Result<(), crate::errors::HostError>, what: &'static str },
     /// An accessibility tree's answer to the question `ask`, for the callback the module handed
     /// over (element.rs): called with what the call would have returned (element_lua.rs,
     /// `values`), its errors reported as `what`'s. `out`: the module VM and `opts.key` it counts
@@ -495,14 +510,24 @@ fn say_limit(module: &str, k: Budget, n: u32, what: &str, ms: u128) {
     }
 }
 
-/// Folds `ev` into what is queued, if it folds: a focus change after a focus change queued last;
+/// Folds `ev` into what is queued, if it folds: a focus change after a focus change queued last,
+/// which takes a click the new one told of;
 /// an axis after the same listener's same axis queued last, whose value it replaces; a held key's
 /// repeat while the last of the same key queued is a repeat too — of this hold: a press of the key
 /// queued after a repeat starts another hold, whose repeats keep one step of their own; a page's
 /// `onReady` after the same page's and build's queued last.
 fn fold(queue: &mut VecDeque<Queued>, ev: &mut Event) -> bool {
     match ev {
-        Event::Focus => matches!(queue.back(), Some(Queued { ev: Event::Focus, .. })),
+        // One round for both: a click a module told of is kept for it, the newest one.
+        Event::Focus { entered } => match queue.back_mut() {
+            Some(Queued { ev: Event::Focus { entered: queued }, .. }) => {
+                if entered.is_some() {
+                    *queued = entered.take();
+                }
+                true
+            }
+            _ => false,
+        },
         Event::Page { page, build, call: PageCall::Ready } => matches!(
             queue.back(),
             Some(Queued { ev: Event::Page { page: p, build: b, call: PageCall::Ready }, .. }) if p == page && b == build

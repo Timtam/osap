@@ -1,7 +1,11 @@
 -- The page's renames and Browse Presets (the plan's slice 6): the avenger_control tool's rename and
 -- return modes, as hand-overs of the overlay runtime's (trip:handOver, docs/api/overlay.md). The
 -- user works in Avenger's own editor or browser, and what Avenger shows after it is READ: this
--- module records, sends and types no key (the maintainer's decision of 2026-10-12).
+-- module records, sends and types no key (the maintainer's decision of 2026-10-12). Tab and
+-- Shift+Tab do nothing meanwhile — swallowed with the runtime's `swallow` (Act.SWALLOWED), since
+-- Avenger on Windows switches its oscillators on Tab — and the first of them says once how the
+-- hand-over ends (Hv.RENAME_ENDS, Hv.FIELD_ENDS, Hv.BROWSE_ENDS; the maintainer's decision of
+-- 2026-10-25).
 --
 --   start_rename      the field double-clicked where the tool double-clicks it — the preset's name,
 --   rename_osc        the OSC tab, the macro knob's or button's field — and Avenger's editor seen
@@ -15,6 +19,19 @@
 --                     skip_db_snap), and nothing is written to the database (the tool's set_osc_name)
 --   browse_expansion_presets   the tool's sentence, the keyboard handed over with Return alone,
 --                     and once Return has gone through, the name read until it settles
+--   drumkit_column {index, column = "browse"}   a drum slot's Browse (the plan's slice 8): the
+--                     strip read first, nothing clicked off the Drums tab; the keyboard handed over
+--                     with Return alone, Browse clicked, the tool's sentence #13; once Return has
+--                     gone through, a change wait on the slot's name from its picture before the
+--                     click, and the slot's name read and compared with the one read off that picture
+--   sample_browser_focus {index}   a row of the sample browser (the plan's slice 8, its other half),
+--                     as a slot's Browse: the sample editor's part read first, nothing clicked unless
+--                     it shows the browser and a slot read as selected, which the row loads into
+--   sample_editor_panel_button {button = menu | preset}   the envelope's Menu and Preset on Amp or
+--                     Pitch: the keyboard handed over with Return alone, nothing said (the tool said
+--                     nothing); after Return the envelope's name read
+--   sample_editor_field {field}   a field of the sample editor, as a rename: double-clicked on its
+--                     own tab only, Avenger's editor seen open and closed, its value read back
 --
 -- What the tool did that is not ported: it recorded the keys typed to know the new name (its
 -- panel.py) — the macro fields' only source of their names there — ignored Return for a second
@@ -36,7 +53,11 @@ local Open = host.include("src/read/open.luau")
 local Ed = host.include("src/read/editor.luau")
 local T = host.include("src/tables/strip.luau")
 local M = host.include("src/tables/macros.luau")
+local D = host.include("src/tables/drums.luau")
 local Osc = host.include("src/actions/osc.luau")
+local Drums = host.include("src/actions/drums.luau")
+local Sa = host.include("src/actions/sample.luau")
+local C = host.include("src/tables/centre.luau")
 local Act = host.include("src/act.luau")
 
 local Hv = {}
@@ -45,10 +66,18 @@ local E = nil -- what actions.luau hands over (Hv.start)
 
 -- The tool's sentence for its return mode (#12): the page's title is "Avenger Control".
 Hv.BROWSE = "Browse presets in Avenger. To return to Avenger Control, press Return."
+-- The tool's sentence for a drum slot's Browse (#13).
+Hv.BROWSE_SLOT = "Use the Avenger browser. To return to Avenger Control, press Return."
 -- The page's words, in its error region but the one said while the user is in Avenger.
 Hv.NOT_OPEN = "VPS Avenger's editor did not open; nothing was renamed"
 Hv.STILL_OPEN = "VPS Avenger's editor is still open: Return keeps the name, Escape cancels."
 Hv.NOT_READ = "the new name cannot be read now"
+-- What a hand-over says once, at the first Tab or Shift+Tab it swallows (Act.swallow: Avenger on
+-- Windows switches its oscillators on Tab): a rename's — a sample field's holds a value — and a
+-- browser's, the tool's own words for its return mode.
+Hv.RENAME_ENDS = "Return keeps the name, Escape cancels."
+Hv.FIELD_ENDS = "Return keeps the value, Escape cancels."
+Hv.BROWSE_ENDS = "To return to Avenger Control, press Return."
 Hv.NO_KEYBOARD = "the keyboard cannot be handed to VPS Avenger now"
 
 local function log(fmt, ...)
@@ -72,19 +101,26 @@ local function placer(o)
 end
 
 -- The text of table rectangle `rect` in snapshot `snap`, tidied, or nil: the name read back, in a
--- handler, where the read waits.
+-- handler, where the read waits. A reading only in boxes the recogniser guessed is none (R.guessedOnly:
+-- PaddleOCR alone, whose readings of Avenger's name field were all inventions in the developer's Mac
+-- test of 2026-10-31) — a name the user typed is never looked for in the database (the tool's
+-- skip_db_snap), so nothing can vouch for it.
 local function textIn(pl, snap, rect)
   local r = pl:rect(rect)
   if not r then return nil end
   local ok, res = pcall(host.ocr.recognize, { name = "the field renamed", region = r }, { snapshot = snap, lang = H.lang() })
   if not (ok and type(res) == "table" and res.status == "text") then return nil end
   local t = R.tidy(res.text)
+  if t ~= "" and R.guessedOnly(res) then
+    log("the field reads '%s' only in boxes the recogniser guessed — not taken", t)
+    return nil
+  end
   return t ~= "" and t or nil
 end
 
 -- Part `part` read before the double-click, as src/act.luau reads one (Act.partBefore).
-local function partBefore(pl, part, text)
-  return Act.partBefore(pl, part, text, log)
+local function partBefore(pl, part, text, fields)
+  return Act.partBefore(pl, part, text, log, fields)
 end
 
 -- ── A rename in Avenger's own editor ─────────────────────────────────────────
@@ -196,7 +232,13 @@ function Hv.rename(o, trip, F)
   end
 
   -- The editor seen open, or not: the double-click's change wait from the field's picture before it.
-  local function afterDouble()
+  -- A second click that was not made opens no editor: said, as a click refused is.
+  local function afterDouble(okD, saidD)
+    if not okD then
+      release(held)
+      if not trip:inFront() then return end
+      return over({ sentence = saidD })
+    end
     local asked, err = pcall(host.screen.snapshot, { region = at.picture, change = Ed.wait(held.before, at) },
       function(snap, why, info)
         if not trip:inFront() then
@@ -228,9 +270,10 @@ function Hv.rename(o, trip, F)
         -- The edges are what is kept: no picture is held while the user types.
         release(held)
         if not trip:inFront() then return end
-        local handed, whyH = trip:handOver({ kind = "typing", ends = ends, onEnd = onEnd })
-        if handed or whyH == "not in front" then return end
-        log("'%s': the keyboard was not handed over (%s); VPS Avenger's editor is open", F.kind, tostring(whyH))
+        local handed, errH = trip:handOver({ kind = "typing", ends = ends, onEnd = onEnd,
+          swallow = Act.swallow(F.kind == "sample" and Hv.FIELD_ENDS or Hv.RENAME_ENDS) })
+        if handed or not trip.live then return end -- not live: given up, and onGiveUp posts it
+        log("'%s': the keyboard was not handed over (%s); VPS Avenger's editor is open", F.kind, tostring(errH))
         over({ error = Hv.NO_KEYBOARD .. "; its editor is still open" })
       end)
     if not asked then
@@ -271,7 +314,7 @@ function Hv.renamePreset(o, trip, forget)
   if not pl then return trip:done({ error = "VPS Avenger's size cannot be told now" }) end
   Hv.rename(o, trip, {
     kind = "preset", label = "Renaming the preset", pl = pl, at = G.NAME, field = G.NAME_REGION,
-    first = function() forget("renaming from the page") end,
+    first = function() forget("renaming from the page", nil, was) end,
     read = function(_, _, now, pl2, info)
       local text = now and textIn(pl2, now, G.NAME_REGION)
       if not text then
@@ -284,36 +327,47 @@ function Hv.renamePreset(o, trip, forget)
       log("'preset': %s — read '%s'%s", tostring(info.key), name,
         kept and (", the name before ('" .. tostring(was) .. "') kept") or ", the user's own")
       if kept then return { set = E.named(name), focus = "rename-preset-button" } end
-      return { set = { preset = name, expansion = false }, focus = "rename-preset-button" }
+      -- The user's own name: no expansion's, and no row of the open expansion's the loaded one.
+      return { set = { preset = name, expansion = false, loadedIndex = false, presetBefore = false },
+        focus = "rename-preset-button" }
     end,
   })
 end
 
--- The shared flow on OSC tab `i` of `n`, `before` the strip as last read before the double-click.
+-- The shared flow on OSC tab `i` of `n`, `before` the strip as last read before the double-click:
+-- the editor looked for over the tab's span, the name read back in its name region, past the dot
+-- and below the tab's rule (src/tables/strip.luau, T.nameSpan).
 local function renameTab(o, trip, i, n, pl, label, before)
   local span = T.tabSpan(i, n, T.NAME_TOP, T.NAME_BOTTOM)
   Hv.rename(o, trip, {
     kind = "osc", label = label, pl = pl, at = { T.tabX(i, n), T.TAB_Y }, field = span, after = "strip",
     part = before,
     read = function(_, _, now, pl2, info)
-      if not now then return { part = before, error = Hv.NOT_READ } end
-      local va, keys = Open.part(now, "strip", { pl = pl2, preset = E.ring.lastName() })
-      local name = textIn(pl2, now, span)
+      local preset = E.ring.lastName()
+      -- Return may have renamed the tab, read back or not: the database's names of the preset's
+      -- tabs name none of them from now on (state.luau, S.tabsEdited). Escape renamed nothing.
+      local facts = info.key ~= "Escape" and { oscEdited = { preset = preset } } or nil
+      if not now then return { part = before, facts = facts, error = Hv.NOT_READ } end
+      local va, keys = Open.part(now, "strip", { pl = pl2, preset = preset })
+      local name = textIn(pl2, now, T.nameSpan(i, n))
       log("'osc %d': %s — %s", i, tostring(info.key), name and ("read '" .. name .. "'") or "nothing read")
       local part = { keys = keys, values = va }
-      if not name then return { part = part, error = Hv.NOT_READ } end
+      if not name then return { part = part, facts = facts, error = Hv.NOT_READ } end
+      -- The other tabs' names as last read where they were read off the screen under this preset's
+      -- name and over this count (Open.keptReadNames) — kept as read under them again — and holes
+      -- otherwise: the database's, which the page key took (read/open.luau, THE DATABASE FIRST), name
+      -- none of an edited preset's tabs.
       local w = E.plugin()
-      local known = S.values(w and w.id) or {}
-      local names, snapped = {}, {}
-      for j = 1, va.oscCount or n do
-        names[j] = known.oscNames and known.oscNames[j]
-        snapped[j] = known.oscSnapped and known.oscSnapped[j]
-      end
-      names[i], snapped[i] = name, false
-      va.oscNames, va.oscSnapped = names, snapped
+      local count = va.oscCount or n
+      local keptNames = Open.keptReadNames(S.values(w and w.id), preset, count)
+      local names = {}
+      for j = 1, count do names[j] = keptNames and keptNames[j] end
+      names[i] = name
+      va.oscNames = names
+      va.oscNamesOf = { preset = preset, count = count, at = S.changes() }
       keys[#keys + 1] = "oscNames"
-      keys[#keys + 1] = "oscSnapped"
-      return { part = part, focus = "osc-rename-" .. i }
+      keys[#keys + 1] = "oscNamesOf"
+      return { part = part, facts = facts, focus = "osc-rename-" .. i }
     end,
   })
 end
@@ -326,7 +380,8 @@ end
 -- picture, and a double-click that selected it would show the open wait a change that is no editor.
 -- Then the shared flow on the tab, its picture before taken once the selection has been seen. After
 -- it the strip is read again and the tab's name off the same picture: posted as read, never
--- snapped, the other tabs' names as last read.
+-- snapped, the other tabs' names as last read under the same preset's name and count
+-- (Open.keptNames); after Return the tabs are noted as edited (state.luau, S.tabsEdited).
 function Hv.renameOsc(o, trip, i)
   local pl = placer(o)
   if not pl then return trip:done({ error = "VPS Avenger's size cannot be told now" }) end
@@ -350,7 +405,10 @@ function Hv.renameOsc(o, trip, i)
     clicked = click ~= nil
     return click, refusal
   end
-  log("'osc %d': the strip reads %s selected — OSC %d is selected first", i, Osc.tabWords(vb) or "no tab", i)
+  -- The log names an OSC tab as Avenger's own caption does, as the tab it is about here.
+  local shown = vb.selectedType == "osc" and vb.selectedIndex and ("OSC " .. vb.selectedIndex)
+    or Osc.tabWords(vb)
+  log("'osc %d': the strip reads %s selected — OSC %d is selected first", i, shown or "no tab", i)
   Act.run(o, sel, function(result)
     if not trip:inFront() then return end
     -- Nothing clicked: refused, as the double-click would have been.
@@ -381,50 +439,44 @@ function Hv.renameMacro(o, trip, index)
     kind = "macro", label = "Renaming macro field " .. index, pl = pl, at = M.FIELDS[field],
     field = M.FIELD_NAMES[field], after = "macros", part = before,
     read = function(_, _, now, pl2, info)
-      if not now then return { part = before, error = Hv.NOT_READ } end
+      -- Return may have renamed the field, read back or not: the database's names of the preset's
+      -- macros are not taken from now on (state.luau, S.macrosEdited). Escape renamed nothing.
+      local facts = info.key ~= "Escape" and { macrosEdited = { preset = vb.macrosOf } } or nil
+      if not now then return { part = before, facts = facts, error = Hv.NOT_READ } end
       local va, keys = Open.part(now, "macros", { pl = pl2, macroCount = vb.macroCount })
       local name = textIn(pl2, now, M.FIELD_NAMES[field])
       log("'macro %s': %s — %s", field, tostring(info.key), name and ("read '" .. name .. "'") or "nothing read")
-      local labels, snapped = {}, {}
-      for j = 1, 5 do
-        labels[j] = vb.macroLabels and vb.macroLabels[j]
-        snapped[j] = vb.macroSnapped and vb.macroSnapped[j]
-      end
-      if name then labels[index], snapped[index] = name, false end
-      va.macroCount, va.macroLabels, va.macroSnapped = vb.macroCount, labels, snapped
-      for _, k in ipairs({ "macroCount", "macroLabels", "macroSnapped" }) do keys[#keys + 1] = k end
+      local labels = {}
+      for j = 1, 5 do labels[j] = vb.macroLabels and vb.macroLabels[j] end
+      if name then labels[index] = name end
+      va.macroCount, va.macroLabels = vb.macroCount, labels
+      for _, k in ipairs({ "macroCount", "macroLabels" }) do keys[#keys + 1] = k end
       local part = { keys = keys, values = va }
-      if not name then return { part = part, error = Hv.NOT_READ } end
-      return { part = part, focus = focus }
+      if not name then return { part = part, facts = facts, error = Hv.NOT_READ } end
+      return { part = part, facts = facts, focus = focus }
     end,
   })
 end
 
 -- ── Browse Presets ───────────────────────────────────────────────────────────
 -- A trip with no click: the preset may change while the user browses, so the database's position is
--- forgotten first and a give-up posts the preset as not read (actions.luau, go). The name as it
--- stands is read once with a callback, for the log only (U5); the keyboard is handed over with
--- Return alone — Escape and the arrows are Avenger's browser's — and the tool's sentence said
--- behind the screen reader. Once Return has gone through, the name is read until two readings agree
--- or it is a catalog name (main.luau), in the place of the tool's quarter-second sleep, and posted
--- with the database's place, as the tool snaps it.
+-- forgotten first and a give-up posts the preset as not read (actions.luau, go). The keyboard is
+-- handed over with Return alone — Escape and the arrows are Avenger's browser's — and the tool's
+-- sentence said behind the screen reader. Once Return has gone through, the name is read until two
+-- readings agree or it is a catalog name (main.luau), in the place of the tool's quarter-second
+-- sleep, and posted with the database's place, as the tool snaps it. The name as it stood before
+-- is not read: until 0.16 it was, with a callback, for a log line alone (mt-verified, finding 13).
 function Hv.browse(o, trip, forget)
   forget("browsing presets in VPS Avenger")
   if not trip:inFront() then return end
-  local start = {}
-  local r = o:toScreenRect(G.NAME_REGION)
-  if r then
-    pcall(host.ocr.recognize, r, { lang = H.lang(), key = "vps-avenger browse" }, function(res)
-      if res.status == "text" then start.name = R.tidy(res.text) end
-    end)
-  end
-  local handed, why = trip:handOver({
+  local handed, err = trip:handOver({
     kind = "browse",
+    swallow = Act.swallow(Hv.BROWSE_ENDS),
     onEnd = function(o2, t2, how)
       if how ~= "ended" or not t2:inFront() then return end
       E.ring.settledName(o2, function(name, n)
-        host.log.info(string.format("[avenger] [browse] the name at the start %s, after Return %s (read %d times)",
-          start.name and ("'" .. start.name .. "'") or "not read", name and ("'" .. name .. "'") or "not read", n or 0))
+        host.log.info(string.format("[avenger] [browse] the name after Return %s (read %d times)",
+          name and ("'" .. name .. "'") or "not read", n or 0))
         if name == nil then return t2:done({ error = "the preset name cannot be read now" }) end
         t2:done({ set = E.named(name), focus = "browse-expansion-presets-button" })
       end, "Browse Presets")
@@ -434,8 +486,289 @@ function Hv.browse(o, trip, forget)
     host.speech.output(Hv.BROWSE, { interrupt = false })
     return
   end
-  if why == "not in front" then return end
+  if not trip.live then return end -- given up already: onGiveUp posts it
   trip:done({ error = Hv.NO_KEYBOARD })
+end
+
+-- ── A drum slot's Browse, and a row of the sample browser ────────────────────
+-- A trip whose act opens Avenger's sample browser on slot `i`, or one of its rows, and hands the
+-- keyboard over, as Browse Presets does — Return alone held, Escape and the arrows the browser's —
+-- and once Return has gone through, looks at the slot's row. In order:
+--   1. a part read first, and nothing clicked where it refuses: the strip off the Drums tab
+--      (Drums.refusal) for a slot's Browse; the sample editor's part for a row, unless it shows the
+--      sample browser and a slot read as selected, which the row loads into (Sa.browserRefusal);
+--   2. the slot's row right of its name pictured and HELD through the hand-over (D.sampleRect: its
+--      sample's box, its Loop, Lock, Mute and Solo and its knobs), as the knobs' hand-over holds the
+--      knob's box (src/amount.luau): the baseline of the one change wait after Return;
+--   3. the hand-over, before the click, so that a hand-over refused clicks nothing;
+--   4. the click at the tool's point — Browse (345, the slot's row), or the row (294, 277 + 10 per
+--      row);
+--   5. the tool's sentence #13, behind the screen reader;
+--   6. Return through: a change wait on the row from the held picture, then the part read — the
+--      drumkit table's switches, and for a row the sample editor with it, whose view Avenger may
+--      change once a sample is loaded — and what the change wait saw said: the row redrawn, or no
+--      change at its bound. No name is read: the slot's name is a fixed role (read/drums.luau, THE
+--      NAMES), which a sample loaded does not change — until 0.16 Browse compared it before and
+--      after, and said "unchanged, Bassdrum reads BD" whatever was loaded. The name column itself is
+--      left out of the watch: the selected and the triggered slot's names flash while a sequence
+--      plays (the developer's Mac test of 2026-10-31). Every picture is let go on every path.
+-- No change wait sees the browser open, as the rename's does: whether a second Browse closes an
+-- open browser is not known, so a change in the central area would not say "open". Where none
+-- opened the hand-over is harmless: Return goes to Avenger and ends it. The log says what was
+-- clicked, and the developer's pictures say what Avenger does (TODO.md, D3).
+--
+-- Steps 2 to 6 for slot `F.i`: `F` = { i, label (the click's words), at (the click, at 50 %), focus
+-- (the page's element after it), before ({ keys, values } as read in step 1), after (the part read
+-- after Return), fields (its fields, or nil), pl, log(fmt, …) }.
+local function browseName(o, trip, F)
+  local i, pl, slog, before = F.i, F.pl, F.log, F.before
+  local role = D.PART_LABELS[i]
+  local region = Open.region(pl, D.sampleRect(i))
+  if not region then
+    slog("nothing clicked — the slot's row is not on the screen")
+    return trip:done({ part = before, error = "that part of VPS Avenger is not on the screen" })
+  end
+  local okS, snap, whyS = pcall(host.screen.snapshot, { region = region })
+  if not (okS and snap) then
+    slog("nothing clicked — no picture of its row: %s", tostring(okS and whyS or snap))
+    return trip:done({ part = before, error = "VPS Avenger cannot be read now" })
+  end
+  local held = { before = snap }
+  if not trip:inFront() then return release(held) end
+
+  -- The part read after Return, off a picture of it, and the trip done with what the change wait on
+  -- the slot's row saw (`changed`).
+  local function readAfter(t2, changed)
+    local partRegion = Open.partRegion(pl, F.after)
+    local okP, pic = false, nil
+    if partRegion then okP, pic = pcall(host.screen.snapshot, { region = partRegion }) end
+    if not t2:inFront() then
+      if okP and pic then pic:release() end
+      return
+    end
+    if not (okP and pic) then
+      slog("no picture after Return: %s", tostring(pic))
+      return t2:done({ part = before, error = role .. "'s row cannot be read now" })
+    end
+    local okR, va, keys = pcall(Open.part, pic, F.after, { pl = pl, preset = E.ring.lastName(), fields = F.fields })
+    pic:release()
+    if not okR then
+      slog("the read after Return failed: %s", tostring(va))
+      return t2:done({ part = before, error = "reading VPS Avenger failed" })
+    end
+    local part = { keys = keys, values = va }
+    slog("after Return — %s", changed and "the slot's row changed" or "no change at the slot's row by the bound")
+    if not changed then return t2:done({ part = part, note = "unchanged: VPS Avenger drew no change at " .. role .. "'s row" }) end
+    t2:done({ part = part, said = role .. ": VPS Avenger redrew its row", focus = F.focus })
+  end
+
+  local function onEnd(_, t2, how)
+    if how ~= "ended" or not t2:inFront() then return release(held) end
+    local asked, errW = pcall(host.screen.snapshot, { region = region, change = { from = held.before,
+      timeout = Act.CHANGE_WITHIN, tolerance = 16, minPixels = 4, settle = 50 } }, function(s, _, info)
+      release(held)
+      if s then s:release() end
+      if not t2:inFront() then return end
+      readAfter(t2, type(info) == "table" and info.changed == true)
+    end)
+    if not asked then
+      release(held)
+      slog("no change wait after Return: %s", tostring(errW))
+      readAfter(t2, false)
+    end
+  end
+
+  local handed, errH = trip:handOver({ kind = "browse", onEnd = onEnd, swallow = Act.swallow(Hv.BROWSE_ENDS) })
+  if not handed then
+    release(held)
+    if not trip.live then return end -- given up already: onGiveUp posts it
+    slog("nothing clicked — the keyboard was not handed over (%s)", tostring(errH))
+    return trip:done({ part = before, error = Hv.NO_KEYBOARD })
+  end
+  local clicked, said = E.ring.clickAt(o, F.label, F.at, nil, true)
+  -- Refused: done ends the hand-over, and onEnd lets the picture go.
+  if not clicked then return trip:done({ part = before, sentence = said }) end
+  host.speech.output(Hv.BROWSE_SLOT, { interrupt = false })
+end
+
+-- drumkit_column {index, column = "browse"}: slot `i`'s Browse.
+function Hv.browseSlot(o, trip, i, label)
+  local function slog(fmt, ...)
+    host.log.info(("[avenger] [browse] 'slot %d': " .. fmt):format(i, ...))
+  end
+  local pl = placer(o)
+  if not pl then return trip:done({ error = "VPS Avenger's size cannot be told now" }) end
+  local vb, keysB, err = Act.partBefore(pl, "strip", nil, function(fmt, ...) slog(fmt, ...) end)
+  if not trip:inFront() then return end
+  if not vb then return trip:done({ error = err }) end
+  local before = { keys = keysB, values = vb }
+  local why, focus = Drums.refusal(vb)
+  if why then
+    slog("nothing clicked — %s", why)
+    return trip:done({ part = before, error = why, focus = focus })
+  end
+  browseName(o, trip, { i = i, label = label, at = D.columnPoint(i, "browse"), focus = "drumkit-browse-" .. i,
+    before = before, after = "drums", pl = pl, log = slog })
+end
+
+-- sample_browser_focus {index}: row `index` of the sample browser, which loads into the slot read as
+-- selected — the tool clamped the row and took the browser for shown.
+function Hv.browseSample(o, trip, index, label)
+  local function slog(fmt, ...)
+    host.log.info(("[avenger] [browse] 'sample browser row %d': " .. fmt):format(index, ...))
+  end
+  local pl = placer(o)
+  if not pl then return trip:done({ error = "VPS Avenger's size cannot be told now" }) end
+  local fields = { "browser" }
+  local vb, keysB, err = Act.partBefore(pl, "editor", nil, function(fmt, ...) slog(fmt, ...) end, fields)
+  if not trip:inFront() then return end
+  if not vb then return trip:done({ error = err }) end
+  local before = { keys = keysB, values = vb }
+  local why, focus = Sa.browserRefusal(vb)
+  if why then
+    slog("nothing clicked — %s", why)
+    return trip:done({ part = before, error = why, focus = focus })
+  end
+  browseName(o, trip, { i = vb.kitSelected, label = label, at = C.browserItemPoint(index),
+    focus = "sample-browser-item-" .. index, before = before, after = "editor", fields = fields, pl = pl, log = slog })
+end
+
+-- ── The envelope's Menu and Preset ───────────────────────────────────────────
+-- sample_editor_panel_button {button = menu | preset} on the Amp or the Pitch tab: the tool's return
+-- mode, with no sentence of its own (it said none). The editor's part read first, with the
+-- envelope's name, and nothing clicked unless Amp or Pitch is shown (Sa.envelopeRefusal); the
+-- envelope pictured and HELD — its Preset field and the envelope above the fields — the baseline of
+-- the change wait after Return; the keyboard handed over with Return alone, Avenger's popup or
+-- preset list the user's; the button clicked. Once Return has gone through — its end looked at with
+-- the plug-in in front, so a Save dialog Menu led to is waited past (trip:handOver) — the change
+-- wait from the held picture, and the part read again with the envelope's name: the answer as Back
+-- and Next's (actions/sample.luau, Sa.envelopeAnswer).
+function Hv.browseEnvelope(o, trip, button, label)
+  local function slog(fmt, ...)
+    host.log.info(("[avenger] [browse] 'envelope %s': " .. fmt):format(button, ...))
+  end
+  local pl = placer(o)
+  if not pl then return trip:done({ error = "VPS Avenger's size cannot be told now" }) end
+  local fields = { "browser", "envelope_name" }
+  local vb, keysB, err = Act.partBefore(pl, "editor", nil, function(fmt, ...) slog(fmt, ...) end, fields)
+  if not trip:inFront() then return end
+  if not vb then return trip:done({ error = err }) end
+  local before = { keys = keysB, values = vb }
+  local why, focus = Sa.envelopeRefusal(vb)
+  if why then
+    slog("nothing clicked — %s", why)
+    return trip:done({ part = before, error = why, focus = focus })
+  end
+  local n, a = C.ENVELOPE_NAME, C.ENVELOPE_AREA
+  local region = Open.region(pl, { math.min(n[1], a[1]), math.min(n[2], a[2]), math.max(n[3], a[3]), math.max(n[4], a[4]) })
+  local partRegion = Open.partRegion(pl, "editor")
+  if not (region and partRegion) then
+    slog("nothing clicked — the envelope is not on the screen")
+    return trip:done({ part = before, error = "that part of VPS Avenger is not on the screen" })
+  end
+  local okS, snap, whyS = pcall(host.screen.snapshot, { region = region })
+  if not (okS and snap) then
+    slog("nothing clicked — no picture of the envelope: %s", tostring(okS and whyS or snap))
+    return trip:done({ part = before, error = "VPS Avenger cannot be read now" })
+  end
+  local held = { before = snap }
+  if not trip:inFront() then return release(held) end
+  local focusAfter = "sample-editor-" .. tostring(vb.editorTab) .. "-" .. button
+
+  local function readAfter(t2, changed)
+    local okP, pic = pcall(host.screen.snapshot, { region = partRegion })
+    if not t2:inFront() then
+      if okP and pic then pic:release() end
+      return
+    end
+    if not (okP and pic) then
+      slog("no picture after Return: %s", tostring(pic))
+      return t2:done({ part = before, error = "the " .. Sa.envelopeWords(vb) .. " cannot be read now" })
+    end
+    local okR, va, keys = pcall(Open.part, pic, "editor", { pl = pl, preset = E.ring.lastName(), fields = fields })
+    pic:release()
+    if not okR then
+      slog("the read after Return failed: %s", tostring(va))
+      return t2:done({ part = before, error = "reading VPS Avenger failed" })
+    end
+    -- The names decide where both were read, as Back and Next's `same`; the pixels otherwise.
+    local was = vb.editorFields and vb.editorFields.envelope_name
+    local now = va.editorFields and va.editorFields.envelope_name
+    if was and now then changed = was ~= now end
+    slog("after Return — %s, %s (before: %s)", now and ("'" .. now .. "'") or "no name read",
+      changed and "changed" or "unchanged", was and ("'" .. was .. "'") or "no name read")
+    local result = Sa.envelopeAnswer(vb, va, changed and "changed" or "unchanged", focusAfter)
+    result.part = { keys = keys, values = va }
+    t2:done(result)
+  end
+
+  local function onEnd(_, t2, how)
+    if how ~= "ended" or not t2:inFront() then
+      release(held)
+      -- What the user did in Avenger's popup or list is not read: the envelope's name posted so.
+      if how ~= "ended" then
+        local w = E.plugin()
+        if w then S.part(w.id, { "editorFields" }, {}) end
+      end
+      return
+    end
+    local asked, errW = pcall(host.screen.snapshot, { region = region, change = { from = held.before,
+      timeout = Act.CHANGE_WITHIN, tolerance = 16, minPixels = 4, settle = 50 } }, function(s, _, info)
+      release(held)
+      if s then s:release() end
+      if not t2:inFront() then return end
+      readAfter(t2, type(info) == "table" and info.changed == true)
+    end)
+    if not asked then
+      release(held)
+      slog("no change wait after Return: %s", tostring(errW))
+      readAfter(t2, false)
+    end
+  end
+
+  local handed, errH = trip:handOver({ kind = "browse", onEnd = onEnd, swallow = Act.swallow(Hv.BROWSE_ENDS) })
+  if not handed then
+    release(held)
+    if not trip.live then return end -- given up already: onGiveUp posts it
+    slog("nothing clicked — the keyboard was not handed over (%s)", tostring(errH))
+    return trip:done({ part = before, error = Hv.NO_KEYBOARD })
+  end
+  local clicked, said = E.ring.clickAt(o, label, C.PANEL[button], nil, true)
+  if not clicked then return trip:done({ part = before, sentence = said }) end
+end
+
+-- ── A field of the sample editor typed into ──────────────────────────────────
+-- sample_editor_field {field}: the editor's part read first, and nothing clicked unless the field's
+-- own tab is shown (Sa.fieldRefusal) — Gain and Range share a point, as Start and the EQ's first
+-- band lie apart only on their tabs; then the shared flow of a rename on the field (Hv.rename), its
+-- picture the field's box: the double-click where the tool double-clicks it, Avenger's editor seen
+-- open, the keyboard handed over with nothing said, the field seen closed, and its value READ off
+-- that picture, never recorded from the keys.
+function Hv.renameSample(o, trip, field, label)
+  local pl = placer(o)
+  if not pl then return trip:done({ error = "VPS Avenger's size cannot be told now" }) end
+  local vb, keysB, err = partBefore(pl, "editor", nil, { "browser" })
+  if not trip:inFront() then return end
+  if not vb then return trip:done({ error = err }) end
+  local before = { keys = keysB, values = vb }
+  local why, focus = Sa.fieldRefusal(vb, field)
+  if why then
+    log("'sample %s': nothing clicked — %s", field, why)
+    return trip:done({ part = before, error = why, focus = focus })
+  end
+  local words = Sa.FIELD_WORDS[field]
+  local rect = C.fieldRect(field)
+  local focusAfter = Sa.fieldFocus(field, vb)
+  Hv.rename(o, trip, {
+    kind = "sample", label = label, pl = pl, at = C.PANEL[field], field = rect, part = before,
+    read = function(_, _, now, pl2, info)
+      local text = now and textIn(pl2, now, rect)
+      log("'sample %s': %s — %s", field, tostring(info.key), text and ("read '" .. text .. "'") or "nothing read")
+      if not text then return { part = before, error = words .. " cannot be read now" } end
+      if info.key == "Escape" then return { part = before, note = "Escape: " .. words .. " reads " .. text, focus = focusAfter } end
+      return { part = before, said = words .. " reads " .. text, focus = focusAfter }
+    end,
+  })
 end
 
 -- What actions.luau hands over: { ring = main.luau's helpers, named = (name) -> the state's fields

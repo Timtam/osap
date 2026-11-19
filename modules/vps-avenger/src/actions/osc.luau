@@ -13,11 +13,13 @@
 --   osc_menu_item         the tab's menu with the right button, its item at the tool's row: Copy
 --                         (noted for Paste: Avenger's clipboard cannot be read), Paste,
 --                         Initialize, Delete (none with one oscillator); the names, the dots and
---                         the knobs read
+--                         the knobs read, and the last three noted as an edit of the tabs, whose
+--                         database names then name none (state.luau, S.tabsEdited)
 --   drums_menu_item, trig_menu_item   Initialize in the tab's menu; the strip read
 --   reset_osc_control     a double-click on the selected oscillator's knob — with the right
 --                         button for Pan and Random Pitch, as the tool does — never while Drums or
---                         Trig is selected (the tool clicked there all the same); the knob read
+--                         Trig is selected (the tool clicked there all the same); the knob read,
+--                         and said against the tool's default (Act.resetAnswer)
 --
 -- Each builder is `(args, label, known) -> spec | nil, why`: `args` the page's (or the ring's
 -- own), `label` the action's words, `known` the values last read in this window (state.luau's,
@@ -25,8 +27,10 @@
 
 local T = host.include("src/tables/strip.luau")
 local OSC = host.include("src/tables/osc.luau")
+local Strip = host.include("src/read/strip.luau")
 local Open = host.include("src/read/open.luau")
 local Knob = host.include("src/read/knob.luau")
+local Act = host.include("src/act.luau")
 
 local A = {}
 
@@ -82,10 +86,39 @@ local function counted(vb, i)
   return n
 end
 
--- The tab the strip reads as selected, in words, or nil.
-local function tabWords(v)
+-- OSC tab `i` in words, from the values `...` in turn — reads of this moment: an action's read
+-- after its click and the one before it, or what the ring read in its stay, never a window's values
+-- kept from earlier (state.luau: a step replaces only the name) — as the page names its tabs: the
+-- names one of them took (`oscNames`: since 0.16 the preset database's where it has the preset,
+-- read only at the page key as their check — THE DATABASE FIRST, read/open.luau, the maintainer's
+-- decision of 2026-10-31 — elsewhere read off the screen, in the database's spelling where the read
+-- was close to it), else a read's words for the tab (`oscWords`, read/open.luau's wordsFor: the
+-- database's first, as the page key checked them, where it has the preset — the reverse of 0.14's
+-- order, which named a tab by the screen's read first — else a name the window keeps from a read
+-- under the same preset's name and count), else Avenger's own "OSC i". The ring reads no text of
+-- the strip on a step (ring.luau), so there the database's and the names kept are what the
+-- avenger_control developer asked for (his report of 2026-10-26: the Oscillator stepper said only
+-- "OSC 1", "OSC 2" where the page shows the names). Said as it is, with "from the database" only
+-- where the page key's read disagreed with the database's name (src/presets.luau, WHAT IT MAY DO).
+local function oscName(i, ...)
+  for k = 1, select("#", ...) do
+    local v = select(k, ...)
+    local n = v and v.oscNames and v.oscNames[i]
+    if n and n ~= "" then return n end
+  end
+  for k = 1, select("#", ...) do
+    local v = select(k, ...)
+    local n = v and v.oscWords and v.oscWords[i]
+    if n and n ~= "" then return n end
+  end
+  return "OSC " .. i
+end
+
+-- The tab the strip reads as selected in `v`, in words (an OSC tab by oscName, from `v` and then
+-- `...`), or nil.
+local function tabWords(v, ...)
   if not v then return nil end
-  if v.selectedType == "osc" and v.selectedIndex then return "OSC " .. v.selectedIndex end
+  if v.selectedType == "osc" and v.selectedIndex then return oscName(v.selectedIndex, v, ...) end
   if v.selectedType == "drums" then return "Drums" end
   if v.selectedType == "trig" then return "Trig" end
   return nil
@@ -95,12 +128,28 @@ local function sameSelection(vb, va)
   return va.selectedType ~= nil and va.selectedType == vb.selectedType and va.selectedIndex == vb.selectedIndex
 end
 
--- What a choice of tab says: the tab read as selected after it.
-local function selectedAnswer(_, va, how)
-  local tab = tabWords(va)
-  if not tab then return { error = "the selected tab cannot be read now" } end
-  if how == "unchanged" then return { note = "unchanged, " .. tab .. " is selected", said = tab .. " is selected, unchanged" } end
-  return { said = tab .. " selected" }
+-- A choice of tab's read after the click holds only where it DECIDED a tab (`selectionState`
+-- "read", read/strip.luau): an undecided one — no tab stood out, the strip covered — is looked on
+-- from within the bound, as a drum action's is, and at the bound the read before is kept, said as
+-- not read (src/act.luau, `holds`, `unheld`). Until 0.16 it was taken for a change and its nil
+-- selection posted, which hid the page's Drums section (the developer's Mac test of 2026-10-31,
+-- mt-verified finding 4C).
+local function decided(va) return va.selectionState == "read" end
+local UNDECIDED = "the selected tab cannot be read now"
+
+-- What a choice of tab says: the tab read as selected after it — and where it is not the one
+-- clicked (`clicked`, its words), that it was clicked and which reads selected.
+local function selectedAnswer(clicked)
+  return function(vb, va, how)
+    local tab = tabWords(va, vb)
+    if not tab then return { error = UNDECIDED } end
+    if how == "unchanged" then return { note = "unchanged, " .. tab .. " is selected", said = tab .. " is selected, unchanged" } end
+    local want = clicked and clicked(va, vb)
+    if want and want ~= tab then
+      return { said = tab .. " selected", note = want .. " was clicked; " .. tab .. " reads selected" }
+    end
+    return { said = tab .. " selected" }
+  end
 end
 
 function A.select_osc_tab(args, label)
@@ -116,12 +165,15 @@ function A.select_osc_tab(args, label)
     end,
     watch = function() return { TABS_ROW, KNOBS } end,
     same = sameSelection,
-    answer = selectedAnswer,
+    holds = decided,
+    unheld = UNDECIDED,
+    answer = selectedAnswer(function(va, vb) return oscName(i, va, vb) end),
   }
 end
 
--- Drums or Trig, at its tab's point.
-local function fixedTab(x)
+-- Drums or Trig, at its tab's point. The Drums tab's slots' names are not read after it: they are
+-- Avenger's fixed roles (read/drums.luau, THE NAMES).
+local function fixedTab(x, words)
   return function(_, label)
     return {
       label = label,
@@ -129,12 +181,14 @@ local function fixedTab(x)
       decide = function() return { at = { x, T.TAB_Y } } end,
       watch = function() return { TABS_ROW, KNOBS } end,
       same = sameSelection,
-      answer = selectedAnswer,
+      holds = decided,
+      unheld = UNDECIDED,
+      answer = selectedAnswer(function() return words end),
     }
   end
 end
-A.select_drums_tab = fixedTab(T.DRUMS_TAB_X)
-A.select_trig_tab = fixedTab(T.TRIG_TAB_X)
+A.select_drums_tab = fixedTab(T.DRUMS_TAB_X, "Drums")
+A.select_trig_tab = fixedTab(T.TRIG_TAB_X, "Trig")
 
 function A.add_osc(_, label)
   return {
@@ -160,8 +214,10 @@ function A.add_osc(_, label)
 end
 
 -- A Mute or Solo LED: `key` the values' list or switch, `title` its word, `point(vb)` where it is
--- (nil and why where it cannot be placed), `who` the tab's words.
-local function toggle(label, key, index, title, who, point)
+-- (nil and why where it cannot be placed), `index` an OSC tab's, said by its name (oscName, from
+-- the reads after the click and before it), `kind` the tab's ("osc", "drums", "trig"). A Mute read
+-- while another tab's Solo is on is said as silenced by it (Strip.silencedBy), its tabs named so.
+local function toggle(label, key, index, title, point, kind)
   local function valueOf(v)
     if not v then return nil end
     if index then return v[key] and v[key][index] end
@@ -170,6 +226,10 @@ local function toggle(label, key, index, title, who, point)
   return {
     label = label,
     part = "strip",
+    -- A Mute or a Solo changes no tab's selection, and its read after the click may decide none —
+    -- the level meter lights with an un-muted oscillator's sound — which, posted, would wipe the
+    -- ring's tab (avw2-verified, X-F7 and A8): the read's selection is not posted.
+    leaves = { "selectedType", "selectedIndex", "selectionState" },
     decide = function(vb)
       local p, why = point(vb)
       if not p then return nil, why end
@@ -180,11 +240,17 @@ local function toggle(label, key, index, title, who, point)
       local a = valueOf(va)
       return a ~= nil and a == valueOf(vb)
     end,
-    answer = function(_, va, how)
+    answer = function(vb, va, how)
       local a = valueOf(va)
+      -- An OSC tab by its name; the Drums and the Trig tab by theirs, as the ring's control names
+      -- them before the press (the developer's Mac test of 2026-11-11 heard a bare "Mute ON").
+      local who = index and oscName(index, va, vb) or (kind == "drums" and "Drums") or (kind == "trig" and "Trig") or nil
       local named = (who and (who .. " ") or "") .. title
-      if a == nil then return { error = (who and (who .. "'s ") or "") .. title .. " cannot be read now" } end
-      local words = named .. " " .. (a and "ON" or "OFF")
+      if a == nil then return { error = (index and (who .. "'s " .. title) or named) .. " cannot be read now" } end
+      local silenced = title == "Mute" and Strip.silencedBy(va, kind, index, function(j)
+        return oscName(j, va, vb)
+      end)
+      local words = named .. (silenced and (", " .. silenced) or (" " .. (a and "ON" or "OFF")))
       if how == "unchanged" then return { note = "unchanged, " .. words, said = words .. ", unchanged" } end
       return { said = words }
     end,
@@ -197,25 +263,25 @@ local function oscToggle(kind)
   return function(args, label)
     local i = whole(args.index)
     if not i then return nil, "no oscillator tab was named" end
-    return toggle(label, key, i, title, "OSC " .. i, function(vb)
+    return toggle(label, key, i, title, function(vb)
       local n, why = counted(vb, i)
       if not n then return nil, why end
       return { T.tabX(i, n) + dx, T.MUTE_Y }
-    end)
+    end, "osc")
   end
 end
 A.toggle_osc_mute = oscToggle("mute")
 A.toggle_osc_solo = oscToggle("solo")
 
-local function fixedToggle(key, title, p)
+local function fixedToggle(key, title, p, kind)
   return function(_, label)
-    return toggle(label, key, nil, title, nil, function() return p end)
+    return toggle(label, key, nil, title, function() return p end, kind)
   end
 end
-A.toggle_drums_mute = fixedToggle("drumsMute", "Mute", T.DRUMS_MUTE)
-A.toggle_drums_solo = fixedToggle("drumsSolo", "Solo", T.DRUMS_SOLO)
-A.toggle_trig_mute = fixedToggle("trigMute", "Mute", T.TRIG_MUTE)
-A.toggle_trig_solo = fixedToggle("trigSolo", "Solo", T.TRIG_SOLO)
+A.toggle_drums_mute = fixedToggle("drumsMute", "Mute", T.DRUMS_MUTE, "drums")
+A.toggle_drums_solo = fixedToggle("drumsSolo", "Solo", T.DRUMS_SOLO, "drums")
+A.toggle_trig_mute = fixedToggle("trigMute", "Mute", T.TRIG_MUTE, "trig")
+A.toggle_trig_solo = fixedToggle("trigSolo", "Solo", T.TRIG_SOLO, "trig")
 
 -- What an OSC tab's menu changes: its names, the dots, the switches and the selected tab's knobs —
 -- the names read before the click as after it (`text`), so that a Paste or an Initialize that
@@ -229,10 +295,13 @@ function A.osc_menu_item(args, label)
   return {
     label = label,
     part = "tab",
-    -- Copy keeps the name it copied, read before; Paste and Initialize compare the names before
-    -- with the names after; Delete counts the dots.
+    -- Copy keeps the name it copied, read before — the preset database's where it has the preset
+    -- (read/open.luau, THE DATABASE FIRST); Paste and Initialize compare the names before with the
+    -- names after, both read off the screen (`screenNames`): the database's are the file's, which
+    -- the edit leaves behind; Delete counts the dots.
     text = item ~= "Delete",
     textAfter = item ~= "Copy",
+    screenNames = item ~= "Copy",
     decide = function(vb)
       local n, why = counted(vb, i)
       if not n then return nil, why end
@@ -247,17 +316,23 @@ function A.osc_menu_item(args, label)
     end,
     answer = function(vb, va, how)
       if item == "Copy" then
-        local name = vb.oscNames and vb.oscNames[i] or ("OSC " .. i)
+        local name = oscName(i, vb)
         return { facts = { oscCopied = name }, said = "Copy chosen for " .. name }
       end
+      -- Paste, Initialize and Delete, once chosen, edit the preset's tabs — whatever the read after
+      -- shows: the database's names of them name no tab of this preset from now on
+      -- (state.luau, S.tabsEdited), by the name the read before was taken for.
+      local facts = { oscEdited = { preset = vb.oscWordsOf } }
       if item == "Delete" then
         local n = va and va.oscCount
-        if not n then return { error = "Delete chosen; the oscillator tabs cannot be counted now" } end
-        if how == "unchanged" then return { note = "unchanged, " .. plural(n, "oscillator") } end
-        return { focus = "osc-menu-" .. math.min(n, i), said = plural(n, "oscillator") }
+        if not n then return { facts = facts, error = "Delete chosen; the oscillator tabs cannot be counted now" } end
+        if how == "unchanged" then return { facts = facts, note = "unchanged, " .. plural(n, "oscillator") } end
+        return { facts = facts, focus = "osc-menu-" .. math.min(n, i), said = plural(n, "oscillator") }
       end
-      if how == "unchanged" then return { note = item .. " chosen; nothing VPS Avenger shows changed" } end
-      return { said = item .. " chosen" }
+      if how == "unchanged" then
+        return { facts = facts, note = item .. " chosen; nothing VPS Avenger shows changed" }
+      end
+      return { facts = facts, said = item .. " chosen" }
     end,
   }
 end
@@ -285,19 +360,25 @@ A.drums_menu_item = tabMenu(T.DRUMS_TAB_X, "Drums")
 A.trig_menu_item = tabMenu(T.TRIG_TAB_X, "Trig")
 
 -- The selected oscillator's controls a double-click resets, by the page's names: the knob, the
--- reader's value and its words. Pan is Level's knob and Random Pitch Fine Tune's, with the right
--- button (OSC.RIGHT_BUTTON).
+-- reader's value, its words, and the value's words alone (`value`, for a reset's answer). Pan is
+-- Level's knob and Random Pitch Fine Tune's, with the right button (OSC.RIGHT_BUTTON).
+local function percent(v) return v .. " percent" end
+local function semitones(v) return v .. " semitones" end
+local function cents(v) return v .. " cents" end
 local CONTROLS = {
-  volume = { field = "volume", words = function(v) return "Volume " .. v .. " percent" end },
-  pan = { field = "pan", words = function(v) return "Pan " .. v end },
-  transpose = { field = "transpose", words = function(v) return "Transpose " .. v .. " semitones" end },
-  fine_tune = { field = "fineTune", words = function(v) return "Fine Tune " .. v .. " cents" end },
-  random_pitch = { field = "randomPitch", words = function(v) return "Random Pitch " .. v end },
+  volume = { field = "volume", value = percent, words = function(v) return "Volume " .. percent(v) end },
+  pan = { field = "pan", value = tostring, words = function(v) return "Pan " .. v end },
+  transpose = { field = "transpose", value = semitones, words = function(v) return "Transpose " .. semitones(v) end },
+  fine_tune = { field = "fineTune", value = cents, words = function(v) return "Fine Tune " .. cents(v) end },
+  random_pitch = { field = "randomPitch", value = tostring, words = function(v) return "Random Pitch " .. v end },
 }
 A.CONTROLS = CONTROLS
 A.CONTROL_NAMES = { volume = "Volume", pan = "Pan", transpose = "Transpose", fine_tune = "Fine Tune",
   random_pitch = "Random Pitch" }
 
+-- A reset: the double-click, then the knob read and said against the control's default (the tool's,
+-- OSC.DEFAULTS; Act.resetAnswer): reset, already at its default, not its default, unchanged, or not
+-- read.
 function A.reset_osc_control(args, label)
   local key = args.control
   local c, p = CONTROLS[key], OSC.CONTROLS[key]
@@ -312,25 +393,24 @@ function A.reset_osc_control(args, label)
       if vb.selectedType ~= "osc" then return nil, "the selected tab cannot be read now" end
       return { at = p, double = true, button = OSC.RIGHT_BUTTON[key] and "right" or nil }
     end,
-    -- The knob's picture (Knob.BOX): the reader looks within 18 of the project's pixels (9 points
+    -- The knob's picture (Knob.BOX): the reader looks within 16 of the project's pixels (16 points
     -- at 50 %).
     watch = function() return { box(p, Knob.BOX.osc) } end,
     same = function(vb, va)
       local a = valueOf(va)
       return a ~= nil and a == valueOf(vb)
     end,
-    answer = function(_, va, how)
-      local a = valueOf(va)
-      if a == nil then return { error = A.CONTROL_NAMES[key] .. " cannot be read now" } end
-      local words = c.words(a)
-      if how == "unchanged" then return { note = "unchanged, " .. words, said = words .. ", unchanged" } end
-      return { said = words, focus = "osc-reset-" .. string.gsub(key, "_", "-") }
+    answer = function(vb, va)
+      return Act.resetAnswer(label, A.CONTROL_NAMES[key], c.value, valueOf(vb), valueOf(va), OSC.DEFAULTS[key],
+        "osc-reset-" .. string.gsub(key, "_", "-"))
     end,
   }
 end
 
--- The tab read as selected, in words (the ring's Oscillator stepper says it).
+-- The tab read as selected, in words (the ring's Oscillator stepper says it), and an OSC tab's name
+-- (its Mute and Solo, the knobs' sentences: ring.luau, src/amount.luau), from reads of this moment.
 A.tabWords = tabWords
+A.oscName = oscName
 -- The count the dots read, and an index within it (the OSC tab's rename, src/handover.luau).
 A.counted = counted
 

@@ -30,17 +30,24 @@
 //!
 //! And for the preset database, the same day's later decision: the module may orient itself on the
 //! avenger_control project's database, installed as an optional data module
-//! (`modules/vps-avenger-presets`), and marks whatever it says that was not read off the screen.
-//! Its scenarios load the data module's real reader against a small fixture catalog (`T.FIXTURE`),
-//! never the real data: without the module the ring and the steps are stage 1's; a database that
-//! cannot be read changes nothing but Preset info's answer; a name read is placed in the catalog
-//! the tool's way; ◀ and ▶ say what was read and add the database's neighbour, marked, when the
-//! read failed or disagrees; and the position is forgotten when the preset may have changed.
+//! (`modules/vps-avenger-presets`) — and since 2026-10-26 says what it gives plainly, marking only
+//! a name the database put where the screen's read is not. Its scenarios load the data module's
+//! real reader against a small fixture catalog (`T.FIXTURE`), never the real data: without the
+//! module the ring and the steps are stage 1's; a database that cannot be read changes nothing but
+//! Preset info's answer; a name read is placed in the catalog the tool's way; ◀ and ▶ say what was
+//! read and add the database's neighbour, marked, when the read failed or disagrees; and the
+//! position is forgotten when the preset may have changed.
 //!
 //! And for the first Mac test of the page (2026-10-14): ◀ and ▶ are unavailable where the name read
 //! is Init Preset, which Avenger steps no preset from — said as Tab reaches them, and a press
 //! clicks nothing and says why — until a read of a preset, and claim nothing where the preset may
 //! have changed with nothing read since (Undo, a button of the module's own, among them).
+//!
+//! And for the first Windows session (2026-10-30), where Avenger's editor was a KalliGuiWin child
+//! rather than a JUCE window: on Avenger's own window no read is a "no" — `identify` raises while
+//! it cannot tell, which the runtime does not count, every undecided read asks for the next at
+//! once, and the module reads at most eight times a visit — while a Mac's panel keeps its rule;
+//! and the factor the window's width gives is logged there, and used for nothing.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,16 +66,30 @@ use super::overlay_menu_tests::{finish, harness, RUNTIME};
 const AV: &str = r##"
 local S = T.S
 -- Every click, in order; S.onClick(n), when set, runs at the n-th: Avenger answering it at once.
+-- S.browserClick(x, y, button), when set, runs first at every click: the expansion browser's model
+-- (avenger_browser_tests.rs) answering it.
 S.clicks = {}
 S.onClick = nil
+S.browserClick = nil
+-- Every turn of the wheel, in order: { x, y, notches }; S.onScroll(n, notches, x, y), when set, runs
+-- at the n-th.
+S.scrolls = {}
+S.onScroll = nil
 S.owns = true
 S.ownsAsked = {}
 S.marked = {}
 
--- The ring's controls of the oscillator strip and the macros, after Zoom (src/ring.luau).
-T.RING_LABELS = "Oscillator|Mute|Solo|Add oscillator|Level|Pan|Transpose|Fine tune|Random pitch|Macro tab|"
-  .. "Add macro tab|Delete last macro tab|Macro 1|Macro 2|Macro 3|Macro button 1|Macro button 2"
-T.RING_CONTROLS = 17
+-- The ring's controls of the oscillator strip, the Drums tab and the macros, after Zoom
+-- (src/ring.luau): the Drums tab's group shown only while the strip reads the Drums tab — the
+-- drumkit's Back and Next in it after Drum lock, as the developer's panel has them (VPS Avenger
+-- 0.18) — and DRUM SQ's in it only while the central tab reads DRUM SQ; each knob followed by its
+-- reset, the tool's, all ten left out while the tab read is Drums or Trig.
+T.RING_LABELS = "Oscillator|Mute|Solo|Add oscillator|Drum pattern|Drum mode|Drum lock|Back|Next|Drum slot|"
+  .. "Slot mute|Slot solo|Central tab|Pattern chain|Auto follow|Pattern|Pattern B|Pattern C|Pattern D|Level|"
+  .. "Reset level|Pan|Reset pan|Transpose|Reset transpose|Fine tune|Reset fine tune|Random pitch|"
+  .. "Reset random pitch|Macro tab|Add macro tab|Delete last macro tab|Macro 1|Reset macro 1|Macro 2|"
+  .. "Reset macro 2|Macro 3|Reset macro 3|Macro button 1|Macro button 2"
+T.RING_CONTROLS = 40
 
 -- The arbiter is the shared one with the rule a module with a dialog layer needs
 -- (`overlay_host_panel_tests::SPECIFICITY_ARBITER`), its claims Avenger's.
@@ -84,6 +105,16 @@ rawset(T.host.window, "windowsOf", function()
   S.windowLists += 1
   return S.windows
 end)
+-- The display's scaling at a window (host.screen.scaling): S.scaling, { scale, system }, where a
+-- scenario sets it; otherwise the build for other systems' answer, nil and `not_supported` — the
+-- display factor not known on Avenger's own window, as before 0.16. Every window asked about is
+-- noted in S.scalingAsked.
+S.scalingAsked = {}
+rawset(T.host.screen, "scaling", function(at, y)
+  S.scalingAsked[#S.scalingAsked + 1] = type(at) == "table" and at.id or { at, y }
+  if S.scaling then return { scale = S.scaling.scale, system = S.scaling.system } end
+  return nil, T.E("not_supported", "not supported on this platform yet")
+end)
 -- The recognition languages: English and German, or German alone with S.english = false (a German
 -- Windows without English OCR); every read records the language it asked for.
 rawset(T.host.ocr, "resolveLanguage", function(l)
@@ -91,13 +122,35 @@ rawset(T.host.ocr, "resolveLanguage", function(l)
   if l == "en" and S.english ~= false then return "en-US" end
   return nil
 end)
+-- The page key's first text read (read/open.luau, Open.read with `done`: key "vps-avenger page"),
+-- kept apart in S.pageReads and answered on the next turn, after the screen's answers of that turn,
+-- as the host answers a read with a callback — from the snapshot it names, as a waited read is
+-- (T.readWhat) — unless S.holdPageReads keeps it out until a scenario lets it go.
+S.pageReads = {}
 do
   local read = T.submit
   T.submit = function(what, opts, cb)
     local n = #S.reads
     read(what, opts, cb)
     -- Only a read that stayed in S.reads: the runtime's focus reads go to S.focusReads.
-    if #S.reads > n then S.reads[#S.reads].lang = opts and opts.lang end
+    if #S.reads > n then
+      S.reads[#S.reads].lang = opts and opts.lang
+      if opts and opts.key == "vps-avenger page" then
+        local r = table.remove(S.reads)
+        r.what = what
+        S.pageReads[#S.pageReads + 1] = r
+      end
+    end
+  end
+end
+function T.answerPageReads()
+  local due = S.pageReads
+  if #due == 0 or S.holdPageReads then return end
+  S.pageReads = {}
+  S.epoch += 1
+  for _, r in ipairs(due) do
+    r.answered = true
+    T.call("answer", r.cb, T.readWhat(r.what, r.snapshot))
   end
 end
 -- A shot with its marks: written at once where a handler waits for it, and with a callback
@@ -169,7 +222,7 @@ rawset(T.host.screen, "cells", function(opts, cb)
     answer.value = { cells = T.paintCells(snap.picture or S.picture, r, opts.cols, opts.rows, opts.predicate),
       x = r[1], y = r[2], w = r[3] - r[1], h = r[4] - r[2] }
   else
-    answer.why = "the region is not inside the snapshot"
+    answer.why = T.E("outside", "the region is not inside the snapshot")
   end
   if cb == nil then return answer.value, answer.why end
   if opts.key then S.out[opts.key] = (S.out[opts.key] or 0) + 1 end
@@ -201,7 +254,7 @@ rawset(T.host.screen, "profile", function(opts, cb)
   if within(r, snap) then
     answer.value = T.paintProfile(snap.picture or S.picture, r, opts.axes == "both")
   else
-    answer.why = "the region does not overlap the snapshot"
+    answer.why = T.E("outside", "the region does not overlap the snapshot")
   end
   if cb == nil then return answer.value, answer.why end
   if opts.key then S.out[opts.key] = (S.out[opts.key] or 0) + 1 end
@@ -219,7 +272,9 @@ do
       assert(type(p) == "table" and #p == 2 and p[1] == math.floor(p[1]) and p[2] == math.floor(p[2]),
         "host.screen.pixels: points[" .. i .. "] is not { x, y } in whole numbers")
       local g = snap.region
-      if p[1] < g[1] or p[2] < g[2] or p[1] >= g[3] or p[2] >= g[4] then return nil, "the point is not inside the snapshot" end
+      if p[1] < g[1] or p[2] < g[2] or p[1] >= g[3] or p[2] >= g[4] then
+        return nil, T.E("outside", "the point is not inside the snapshot")
+      end
     end
     S.pointLists[#S.pointLists + 1] = #points
     return T.paintPixels(snap.picture or S.picture, points)
@@ -227,36 +282,41 @@ do
 end
 
 -- The answers of the page's grids, profiles and pictures, on the next turn, the epoch turned over
--- first, each as an event of the module.
+-- first, each as an event of the module — unless S.holdScreenOut, which keeps them out (pending)
+-- until a scenario lets them go. Then the page key's first text read (T.answerPageReads).
 do
   local runDue = T.runDue
   T.runDue = function()
     runDue()
     local out = S.screenOut
-    if #out == 0 then return end
-    S.screenOut = {}
-    if S.turnsAtAnswers == false then S.turnsAtAnswers = T.interrupts() end
-    S.epoch += 1
-    for _, a in ipairs(out) do
-      if a.key then S.out[a.key] -= 1 end
-      T.call("answer", a.cb, a.value, a.why, {})
+    if #out > 0 and not S.holdScreenOut then
+      S.screenOut = {}
+      if S.turnsAtAnswers == false then S.turnsAtAnswers = T.interrupts() end
+      S.epoch += 1
+      for _, a in ipairs(out) do
+        if a.key then S.out[a.key] -= 1 end
+        T.call("answer", a.cb, a.value, a.why, {})
+      end
     end
+    T.answerPageReads()
   end
 end
 
 -- The module disabled and enabled again while requests are out: they are dropped, their callbacks
--- never run, and none of their keys is pending any more.
+-- never run, and none of their keys is pending any more — the page key's first text read too.
 function T.dropScreen()
   for _, a in ipairs(S.screenOut) do
     if a.key then S.out[a.key] -= 1 end
   end
   S.screenOut = {}
+  S.pageReads = {}
 end
 
 -- A snapshot of corners against the module's budget, as the host keeps it (docs/api/screen.md):
 -- w * h * 4 bytes, five times that on a Mac, on top of S.snapHeld — what the module's other
--- snapshots hold, nothing unless a scenario says — within 128 MiB, or the call raises the host's
--- sentence. S.snapFails is the reason a capture that fails answers. (The primary screen is
+-- snapshots hold, nothing unless a scenario says — within 128 MiB, or the call answers nil and the
+-- host's error value (`too_large`). S.snapFails is the message of the error value (`failed`) a
+-- capture that fails answers. (The primary screen is
 -- S.screenSize, 2560 x 1440 unless a scenario says: overlay_host_panel_tests.rs, T.modules.)
 S.snapHeld = 0
 -- The change waits out (host.screen.snapshot with `change`): each answered on the turn after the
@@ -265,7 +325,9 @@ S.snapHeld = 0
 -- Each keeps its options (`minPixels`, `settle`, `tolerance`, `watch`) for a scenario to look at;
 -- with S.honourMinPixels a changed picture counts only where at least `minPixels` of the watched
 -- pixels (the region without `watch`) differ from the baseline by more than `tolerance`
--- (T.paintDiff), as the host counts them; `settle` is not played: a change stands still at once.
+-- (T.paintDiff), as the host counts them; `settle` is not played: a change stands still at once —
+-- unless S.neverSettles, where a change is answered at the wait's timeout, still changing, with
+-- `changed = true, settled = false`, as the host answers one whose still spell never lasted `settle`.
 -- S.onSnapshotWait, when set, runs inside a picture a handler waits for, before it is answered:
 -- the user going elsewhere meanwhile.
 S.changeWaits = {}
@@ -307,11 +369,11 @@ do
     if cb == nil and type(r) == "table" and #r == 4 then
       local bytes = (r[3] - r[1]) * (r[4] - r[2]) * 4 * (T.host.os.current == "macos" and 5 or 1)
       if S.snapHeld + bytes > 128 * 1024 * 1024 then
-        error(string.format("host.screen.snapshot: this module's snapshots would hold %.1f MiB; the limit is 128 MiB "
+        return nil, T.E("too_large", string.format("this module's snapshots would hold %.1f MiB; the limit is 128 MiB "
           .. "per module VM (512 MiB in the whole application). Release the ones you no longer need with s:release()",
-          (S.snapHeld + bytes) / 1048576), 2)
+          (S.snapHeld + bytes) / 1048576))
       end
-      if S.snapFails then return nil, S.snapFails end
+      if S.snapFails then return nil, T.E("failed", S.snapFails) end
     end
     if cb ~= nil and opts.change ~= nil then
       local c = opts.change
@@ -339,11 +401,16 @@ do
       if s and S.onSnapshotWait then S.onSnapshotWait(opts) end
       return s, why
     end
-    -- A plain picture with a callback: of the picture as it is when it is answered.
-    return snapshot(opts, function(s, why, info)
+    -- A plain picture with a callback: of the picture as it is when it is answered; with a key,
+    -- out (host.screen.pending) until its callback runs, or a disable drops it (T.disable).
+    local key = opts and opts.key
+    if key then S.out[key] = (S.out[key] or 0) + 1 end
+    snapshot(opts, function(s, why, info)
+      if key then S.out[key] -= 1 end
       if s then s.picture = S.picture end
       cb(s, why, info)
     end)
+    S.asyncs[#S.asyncs].key = key
   end)
   local runDue = T.runDue
   T.runDue = function()
@@ -362,9 +429,10 @@ do
         end
         changed = n >= w.minPixels
       end
-      if changed or S.now >= w.asked + w.timeout then
+      local bound = S.now >= w.asked + w.timeout
+      if (changed and not S.neverSettles) or bound then
         table.remove(S.changeWaits, i)
-        due[#due + 1] = { w = w, changed = changed }
+        due[#due + 1] = { w = w, changed = changed, settled = changed and not S.neverSettles }
       else
         i += 1
       end
@@ -375,7 +443,7 @@ do
       local s = T.snap(d.w.region)
       s.picture = S.picture
       T.call("answer", d.w.cb, s, nil, { time = S.now, waited = S.now - d.w.asked, frames = 1,
-        changed = d.changed, settled = d.changed, rebased = false })
+        changed = d.changed, settled = d.settled, rebased = false })
     end
   end
 end
@@ -390,8 +458,16 @@ end
 -- Avenger as a picture shows it, for the page's reads: shapes at the points of the module's own
 -- tables (src/tables), from Avenger's corner (cx, cy) at factor k, over a dark background. What
 -- is drawn is `spec`'s:
---   osc = n            n OSC tabs, each with its green dot
+--   osc = n            n OSC tabs, each with its coloured rule and its green dot
+--   measured           the dots as the developer's pictures of 2026-11-11 measure them (larger)
+--   dots               { { x, w, colour }, … } at 50 %: the dots as listed, in place of the green ones
 --   selected, index    the tab whose bottom strip is dark: "osc" (and which), "drums" or "trig"
+--   strips             { [i] = shade, drums = shade, trig = shade }: those bottom strips in shades of
+--                      their own, every row of them
+--   meters             { [i] = width, drums = width, trig = width }: Avenger's level meter under those
+--                      tabs, a light bar (195) one row tall at 80 %, from 38.55 to 39.15, centred
+--                      under the tab, `width` at 50 % — lit while the oscillator sounds (the
+--                      developer's Mac test of 2026-10-31)
 --   mute, solo         { [i] = true } for the OSC tabs lit red
 --   drumsMute, drumsSolo, trigMute, trigSolo   lit red
 --   pattern, lock, mode   the Drums tab: its pattern switch red, its lock green, and "sq" or
@@ -399,27 +475,45 @@ end
 --                      brighter is SEQUENCE)
 --   central            the central tab whose bottom strip is dark
 --   sq = { chain, follow, on = { b = true }, selected }   DRUM SQ's boxes
+--   sqDrawn = { on = { a = true }, selected }   DRUM SQ's patterns as Avenger draws them
 --   macroShown         the macro tab whose bottom strip is dark
 --   buttons = { on, on }, amounts = { a, a, a }   the macro buttons lit, the knobs' pointers
 --   volume, transpose, fine   the selected oscillator's knobs' pointers
 --   fav                FAV lit
 --   lasting            { x1, y1, x2, y2 } at 50 %: a panel a click drew that outlasts its popup
---   popup              { x1, y1, x2, y2 } at 50 %: Avenger's popup over it all, painted inside it
+--   slots = { selected, lighter, mute, solo, lock, loop }   the drumkit table: the selected slot's
+--                      name cell (and `lighter`'s) lighter, the slots' buttons lit red ({ [i] = true })
+--   popup              { x1, y1, x2, y2, pointer = { x, y }? } at 50 %: Avenger's popup over it all,
+--                      painted inside it; `pointer`, the mouse pointer drawn over it with its tip at
+--                      x, y, as a Mac's picture of the popup can show it after a click
+--   submenu            { x1, y1, x2, y2 } at 50 %: a popup of its own, painted after `popup`
 --   editor             { x1, y1, x2, y2, fill = colour?, outline = colour?, selection = colour? } at
 --                      50 %: Avenger's text editor open over a name field, light by default, over
 --                      everything but a popup
+--   sampleTab          the sample editor's tab whose caption is the brightest, over the editor's
+--                      grey tab row: "sample", "amp", "pitch" or "eq"
+--   sampleOn           the shown tab's switch lit blue, the tool's blue (EQ's box on "eq")
+--   fields             { key = shade }: a field's box (tables/centre.luau's valueRect, or the
+--                      envelope's name with "envelope_name") in grey `shade`, so that another shade
+--                      is a change the change wait sees there
+--   steps              a shade: DRUM SQ's step area in it
+--   sqDark             DRUM SQ's patterns' row painted black over `sq`: too dark to be DRUM SQ's
 -- A pointer is a light ray out from the knob's middle, at the angle its value puts it: 135°
 -- (down and left) for nothing, 270° more clockwise for everything.
 function T.paintAvenger(cx, cy, k, spec)
   local function tables(name) return T.source("modules/vps-avenger/src/tables/" .. name .. ".luau")(T.host) end
   local ST, DR, CE, MA, EX = tables("strip"), tables("drums"), tables("centre"), tables("macros"), tables("expansion")
   local shapes = {}
-  local function rect(x1, y1, x2, y2, c)
-    shapes[#shapes + 1] = { kind = "rect", x1 = cx + k * x1, y1 = cy + k * y1, x2 = cx + k * x2, y2 = cy + k * y2, c = c }
+  -- `what`, where a scenario looks for a shape by it: "rule" and "dot" (the OSC tabs').
+  local function rect(x1, y1, x2, y2, c, what)
+    shapes[#shapes + 1] = { kind = "rect", x1 = cx + k * x1, y1 = cy + k * y1, x2 = cx + k * x2, y2 = cy + k * y2,
+      c = c, what = what }
   end
   local function box(p, w, h, c) rect(p[1] - w / 2, p[2] - h / 2, p[1] + w / 2, p[2] + h / 2, c) end
+  -- Round a point half a pixel right of and below the knob's middle as placed: there its pixels lie
+  -- evenly round it as the project measures them, from each pixel's corner (read/knob.luau).
   local function pointer(p, angle, r1, r2, width)
-    shapes[#shapes + 1] = { kind = "ray", cx = cx + k * p[1], cy = cy + k * p[2], angle = angle, r1 = r1 * k,
+    shapes[#shapes + 1] = { kind = "ray", cx = cx + k * p[1] + 0.5, cy = cy + k * p[2] + 0.5, angle = angle, r1 = r1 * k,
       r2 = r2 * k, width = width * k, c = { 235, 235, 235 } }
   end
   local RED, LIT, DARK, GREY = { 210, 40, 40 }, { 190, 190, 190 }, { 15, 15, 15 }, { 90, 90, 90 }
@@ -434,13 +528,51 @@ function T.paintAvenger(cx, cy, k, spec)
   elseif spec.selected == "trig" then
     rect(ST.TRIG_SELECTION[1], 36, ST.TRIG_SELECTION[2], 40, DARK)
   end
+  for key, shade in pairs(spec.strips or {}) do
+    local c = { shade, shade, shade }
+    if key == "drums" then
+      rect(ST.DRUMS_SELECTION[1], 36, ST.DRUMS_SELECTION[2], 40, c)
+    elseif key == "trig" then
+      rect(ST.TRIG_SELECTION[1], 36, ST.TRIG_SELECTION[2], 40, c)
+    else
+      local t = ST.tabSpan(key, n, 0, 0)
+      rect(t[1], 36, t[3], 40, c)
+    end
+  end
+  for key, w in pairs(spec.meters or {}) do
+    local x1, x2
+    if key == "drums" then
+      x1, x2 = ST.DRUMS_SELECTION[1], ST.DRUMS_SELECTION[2]
+    elseif key == "trig" then
+      x1, x2 = ST.TRIG_SELECTION[1], ST.TRIG_SELECTION[2]
+    else
+      local t = ST.tabSpan(key, n, 0, 0)
+      x1, x2 = t[1], t[3]
+    end
+    local mid = (x1 + x2) / 2
+    rect(mid - w / 2, 38.55, mid + w / 2, 39.15, { 195, 195, 195 })
+  end
   for i = 1, n or 0 do
     local t = ST.tabSpan(i, n, 0, 0)
-    rect(t[1] + 2, 34.5, t[1] + 5, 37.5, { 100, 220, 180 })
+    -- The tab's coloured rule above its name, where the developer's pictures of his Mac test of
+    -- 2026-11-11 draw it at 80 % (src/tables/strip.luau, the names' bounds): from 31.25 to 32.5
+    -- across the tab. And its dot: with `measured`, where those pictures draw it — from the tab's
+    -- left + 1.0 to + 5.4 and 34.4 to 38.1 — and otherwise the smaller one the reads' budgets were
+    -- measured with (avenger_page_tests.rs, the_open_reads_loop_over_no_pixels_in_luau: every pixel
+    -- of a dot is counted).
+    rect(t[1], 31.25, t[3], 32.5, { 113, 208, 161 }, "rule")
+    if spec.measured then
+      rect(t[1] + 1, 34.4, t[1] + 5.4, 38.1, { 100, 220, 180 }, "dot")
+    elseif not spec.dots then
+      rect(t[1] + 2, 34.5, t[1] + 5, 37.5, { 100, 220, 180 }, "dot")
+    end
     local x = ST.tabX(i, n)
     if spec.mute and spec.mute[i] then box({ x + ST.MUTE_X_OFFSET, ST.MUTE_Y }, 13, 8, RED) end
     if spec.solo and spec.solo[i] then box({ x + ST.SOLO_X_OFFSET, ST.MUTE_Y }, 13, 8, RED) end
   end
+  -- `dots` in place of the tabs' green ones: { x, w, colour } at 50 % — a dot's left and its width,
+  -- as tall from 34 — as Avenger's are drawn (read/strip.luau).
+  for _, d in ipairs(spec.dots or {}) do rect(d[1], 34, d[1] + d[2], 34 + d[2], d[3]) end
   if spec.drumsMute then box(ST.DRUMS_MUTE, 13, 8, RED) end
   if spec.drumsSolo then box(ST.DRUMS_SOLO, 13, 8, RED) end
   if spec.trigMute then box(ST.TRIG_MUTE, 13, 8, RED) end
@@ -468,11 +600,37 @@ function T.paintAvenger(cx, cy, k, spec)
     for _, key in ipairs({ "b", "c", "d" }) do
       box(CE.SQ_PATTERNS[key], 30, 8, sq.on and sq.on[key] and RED or { 40, 40, 40 })
     end
+    -- The selected pattern outlined, its inside red where it is on.
     if sq.selected then
       box(CE.SQ_PATTERNS[sq.selected], 30, 9, LIT)
-      box(CE.SQ_PATTERNS[sq.selected], 28, 7, { 30, 30, 30 })
+      box(CE.SQ_PATTERNS[sq.selected], 28, 7, sq.on and sq.on[sq.selected] and RED or { 30, 30, 30 })
     end
   end
+  -- DRUM SQ's patterns as Avenger draws them (`sqDrawn`, in place of `sq`'s): each box from 254 to
+  -- 261.5 over the dark rows between them, its fill 128 when on and 56 when off, its letter's bars
+  -- lighter (156 and 126), so that a box's brightest rows lead by about 7 when on and 17 when off —
+  -- an off one about 0.4 of the lead of a selected one that is on, as the letters do on the
+  -- pictures; and the selected one's top and bottom rows 172 and 132 — the second Mac test's
+  -- pictures' (read/drumsq.luau). `also`: a second box outlined, as while Avenger redraws.
+  local drawn = spec.sqDrawn
+  if drawn then
+    rect(330, 250, 490, 268, { 35, 35, 35 })
+    for _, key in ipairs({ "a", "b", "c", "d" }) do
+      local p = CE.SQ_PATTERNS[key]
+      local on = drawn.on and drawn.on[key]
+      local fill = on and 128 or 56
+      rect(p[1] - 15, 254, p[1] + 15, 261.5, { fill, fill, fill })
+      local letter = on and 156 or 126
+      rect(p[1] - 3, 255.5, p[1] + 3, 256.5, { letter, letter, letter })
+      rect(p[1] - 3, 258.5, p[1] + 3, 259.5, { letter, letter, letter })
+      if drawn.selected == key or drawn.also == key then
+        local edge = on and 172 or 132
+        rect(p[1] - 15, 254, p[1] + 15, 255, { edge, edge, edge })
+        rect(p[1] - 15, 260.5, p[1] + 15, 261.5, { edge, edge, edge })
+      end
+    end
+  end
+  if spec.sqDark then rect(330, 250, 490, 268, { 5, 5, 5 }) end
   -- The macros: the tabs' band and the one shown, the buttons, the knobs' pointers.
   rect(MA.TAB_SPANS[1][1], 429, MA.TAB_SPANS[4][3], 443, GREY)
   if spec.macroShown then
@@ -489,14 +647,62 @@ function T.paintAvenger(cx, cy, k, spec)
     pointer({ MA.FIELDS["macro" .. i][1], MA.AMOUNT_Y }, 135 + a / 100 * 270, 5, 13, 2.5)
   end
   -- The selected oscillator's knobs.
-  if spec.volume then pointer({ 346, 68 }, 135 + spec.volume / 200 * 270, 1.5, 7.5, 1.5) end
-  local function semitones(p, st) pointer(p, 135 + 5 + (st + 48) / 96 * 260, 1.5, 7.5, 1.5) end
+  -- 2 wide: a bare pointer of about 12 bright pixels at 50 % and 48 at 100 %, as Avenger's (the
+  -- project's PAN_BASE_PIXELS, 12.5 at 50 %).
+  if spec.volume then pointer({ 346, 68 }, 135 + spec.volume / 200 * 270, 1.5, 7.5, 2) end
+  local function semitones(p, st) pointer(p, 135 + 5 + (st + 48) / 96 * 260, 1.5, 7.5, 2) end
   if spec.transpose then semitones({ 346, 114 }, spec.transpose) end
   if spec.fine then semitones({ 346, 160 }, spec.fine / 100 * 48) end
   if spec.fav then box(EX.FAVORITE_VIEW, 25, 10, { 220, 220, 220 }) end
   if spec.lasting then
     local q = spec.lasting
     rect(q[1], q[2], q[3], q[4], { 60, 60, 66 })
+  end
+  -- The sample editor: its tab row, the shown tab's dark bottom strip, its switch; and the fields.
+  if spec.steps then
+    local q = CE.SQ_STEPS
+    rect(q[1], q[2], q[3], q[4], { spec.steps, spec.steps, spec.steps })
+  end
+  if spec.sampleTab then
+    local q = CE.EDITOR_TABS_ROW
+    rect(q[1], q[2], q[3], q[4], GREY)
+    -- As Avenger draws them (the second Mac test's `Sample Editor/…` pictures): each tab's caption,
+    -- over bottom strips that darken from Sample to EQ whatever is selected. A caption is letters:
+    -- strokes a unit wide, 3 apart, over softer pixels round them — the selected one's strokes the
+    -- brightest (205 against 145) and its soft pixels the darker (105 against 125), so that the
+    -- mean of every pixel brighter than 95 leads by about 5 and only its brightest pixels tell it
+    -- (read/sample.luau, topLumas).
+    for key, shade in pairs({ sample = 62, amp = 57, pitch = 45, eq = 34 }) do
+      local t = CE.EDITOR_TABS[key]
+      rect(t[1] - 18, 261, t[1] + 18, 265, { shade, shade, shade })
+      local selected = key == spec.sampleTab
+      local soft, core = selected and 105 or 125, selected and 205 or 145
+      rect(t[1] - 8, 256.5, t[1] + 8, 260.5, { soft, soft, soft })
+      for x = t[1] - 7, t[1] + 6, 3 do rect(x, 256.5, x + 1, 260.5, { core, core, core }) end
+    end
+    if spec.sampleOn then
+      box(spec.sampleTab == "eq" and CE.EQ_ENABLE_STATE or CE.ENABLE_STATE, 5, 5, { 120, 160, 210 })
+    end
+  end
+  for key, shade in pairs(spec.fields or {}) do
+    local q = key == "envelope_name" and CE.ENVELOPE_NAME or CE.valueRect(key)
+    rect(q[1], q[2], q[3], q[4], { shade, shade, shade })
+  end
+  -- The drumkit table (`slots`): the selected slot's name cell lighter than the others', and each
+  -- slot's Mute, Solo, Lock and Loop lit red; `lighter` lists more slots drawn as the selected one.
+  local slots = spec.slots
+  if slots then
+    local function light(i)
+      local y = DR.rowY(i)
+      rect(DR.NAME_COLUMN[1], y - DR.SLOT_HALF, DR.NAME_COLUMN[2], y + DR.SLOT_HALF, { 90, 90, 90 })
+    end
+    if slots.selected then light(slots.selected) end
+    for _, i in ipairs(slots.lighter or {}) do light(i) end
+    for _, col in ipairs({ "mute", "solo", "lock", "loop" }) do
+      for i, on in pairs(slots[col] or {}) do
+        if on then box(DR.columnPoint(i, col), 13, 8, RED) end
+      end
+    end
   end
   -- Avenger's editor over a name field (`editor`): its outline half a point outside the field, its
   -- fill, and its selection inside.
@@ -507,12 +713,20 @@ function T.paintAvenger(cx, cy, k, spec)
     if q.selection then rect(q[1] + 2, q[2] + 2, q[3] - 2, q[4] - 2, q.selection) end
   end
   -- Avenger's popup over it, painted inside its window: { x1, y1, x2, y2 } at 50 % (`popup`).
-  if spec.popup then
-    local q = spec.popup
+  local function popup(q)
     rect(q[1], q[2], q[3], q[4], { 70, 70, 76 })
     for row = q[2] + 4, q[4] - 6, 11.5 do rect(q[1] + 4, row, q[3] - 8, row + 3, { 210, 210, 210 }) end
   end
+  if spec.popup then popup(spec.popup) end
+  local tip = spec.popup and spec.popup.pointer
+  if tip then rect(tip[1], tip[2], tip[1] + 5, tip[2] + 7, { 250, 250, 250 }) end
+  -- A submenu of it, painted the same way, after it (`submenu`).
+  if spec.submenu then popup(spec.submenu) end
+  -- The expansion browser's model, where a scenario has one (avenger_browser_tests.rs): its shapes
+  -- under the popups, and the words its reads read, kept with the picture.
+  if T.browserShapes then T.browserShapes(shapes, cx, cy, k, spec) end
   S.picture = { bg = { 40, 40, 40 }, shapes = shapes }
+  if T.browserReads then S.picture.browser = T.browserReads(cx, cy, k) end
   S.painted = { cx = cx, cy = cy, k = k, spec = spec }
 end
 
@@ -522,41 +736,68 @@ function T.words(words)
   S.ocr = function(_, name) return S.words[name] or "" end
 end
 
--- A text read the module waits for, answered at once: a region's text is S.ocr(region, name) —
--- a string, or a whole reading — and a list is answered (list, byName), as the host answers one.
+-- Whether picture `p` (S.picture's form) draws anything in screen rectangle `r` but its
+-- background: a shape whose box meets it.
+function T.drawnIn(p, r)
+  for _, s in ipairs(p and p.shapes or {}) do
+    local x1, y1, x2, y2
+    if s.kind == "rect" then
+      x1, y1, x2, y2 = s.x1, s.y1, s.x2, s.y2
+    else
+      local reach = (s.r2 or s.r or 0) + (s.width or 0)
+      x1, y1, x2, y2 = s.cx - reach, s.cy - reach, s.cx + reach, s.cy + reach
+    end
+    if x1 < r[3] and x2 > r[1] and y1 < r[4] and y2 > r[2] then return true end
+  end
+  return false
+end
+
+-- A text read the module waits for, answered at once: a region's text is S.ocr(region, name, snap)
+-- — a string, or a whole reading; `snap` the snapshot read, if any — and a list is answered (list,
+-- byName), as the host answers one. An empty string is "blank" where the picture draws nothing in
+-- the region — the host's crop finds no content (docs/api/ocr.md) — and "none" where it does.
 -- Every region asked is noted in S.recognized, with its name.
+-- One region's reading, as the host answers it: region `r`, named `name`, of snapshot `snap`
+-- (nil: the screen). Noted in S.recognized.
+function T.readOne(r, name, snap)
+  S.recognized[#S.recognized + 1] = { r[1], r[2], r[3], r[4], name = name, snapshot = snap }
+  -- Cut to the snapshot, as the host reads one: a region it holds nothing of is "failed".
+  local g = snap and snap.region
+  if g and (r[3] <= g[1] or r[4] <= g[2] or r[1] >= g[3] or r[2] >= g[4]) then
+    return { text = "", words = {}, lines = {}, skipped = false, status = "failed",
+      error = T.E("outside", "the region does not overlap the snapshot"), name = name }
+  end
+  local said = S.ocr and S.ocr(r, name, snap) or ""
+  local reading
+  if type(said) == "table" then
+    reading = table.clone(said)
+  else
+    local words = said ~= "" and { { text = said, x = r[1], y = r[2], w = r[3] - r[1], h = r[4] - r[2] } } or {}
+    local status = said ~= "" and "text" or (T.drawnIn(snap and snap.picture or S.picture, r) and "none" or "blank")
+    reading = { text = said, words = words, lines = {}, skipped = status == "blank", status = status }
+  end
+  reading.name = name
+  return reading
+end
+
+-- What a read of `what` (a region, an entry or a list of them) of snapshot `snap` reads: one
+-- reading, or (list, byName) for a list, as the host answers one.
+function T.readWhat(what, snap)
+  if type(what[1]) == "table" then
+    local list, byName = {}, {}
+    for i, e in ipairs(what) do
+      local reading = T.readOne(e.region or e, e.name, snap)
+      list[i] = reading
+      if e.name then byName[e.name] = reading end
+    end
+    return list, byName
+  end
+  return T.readOne(what.region or what, what.name, snap)
+end
+
 function T.listReads()
   T.answerWaits(function(what, opts)
-    local function one(r, name)
-      local snap = opts and opts.snapshot
-      S.recognized[#S.recognized + 1] = { r[1], r[2], r[3], r[4], name = name, snapshot = snap }
-      -- Cut to the snapshot, as the host reads one: a region it holds nothing of is "failed".
-      local g = snap and snap.region
-      if g and (r[3] <= g[1] or r[4] <= g[2] or r[1] >= g[3] or r[2] >= g[4]) then
-        return { text = "", words = {}, lines = {}, skipped = false, status = "failed",
-          error = "the region does not overlap the snapshot", name = name }
-      end
-      local said = S.ocr and S.ocr(r, name) or ""
-      local reading
-      if type(said) == "table" then
-        reading = table.clone(said)
-      else
-        local words = said ~= "" and { { text = said, x = r[1], y = r[2], w = r[3] - r[1], h = r[4] - r[2] } } or {}
-        reading = { text = said, words = words, lines = {}, skipped = false, status = said == "" and "none" or "text" }
-      end
-      reading.name = name
-      return reading
-    end
-    if type(what[1]) == "table" then
-      local list, byName = {}, {}
-      for i, e in ipairs(what) do
-        local reading = one(e.region or e, e.name)
-        list[i] = reading
-        if e.name then byName[e.name] = reading end
-      end
-      return list, byName
-    end
-    return one(what.region or what, what.name)
+    return T.readWhat(what, opts and opts.snapshot)
   end)
 end
 
@@ -583,20 +824,23 @@ function T.logic(zoom)
     bounds = { x = 0, y = 30, w = w + 4, h = h + 117 }, client = { x = 0, y = 30, w = w + 4, h = h + 117 } }
 end
 
--- REAPER's FX chain on Windows, with Avenger's JUCE child at (248, 60) sized for `zoom` on a
--- display of factor `d`, the keyboard in it.
+-- REAPER's FX chain on Windows, with Avenger's own child window (its class as the first Windows
+-- session's probe read it) at (250, 62) sized for `zoom` on a display of factor `d`, the keyboard
+-- in it. Avenger is drawn 2 pixels left of the child's corner and 2 above it (geometry.luau,
+-- G.OWN_WINDOW_DIFF, the third Windows session's measure): at (248, 60), where these scenarios
+-- paint it and place its header's words — so every point they pin is where Avenger is drawn.
 T.WFX = { id = 60, title = 'FX: Track 1 "VPS Avenger"', class = "#32770",
   app = { pid = 4242, exe = "reaper.exe" },
   bounds = { x = 0, y = 0, w = 3800, h = 2600 }, client = { x = 8, y = 30, w = 3784, h = 2562 } }
 T.WLIST = { id = 61, class = "SysListView32", bounds = { x = 8, y = 60, w = 230, h = 600 },
   client = { x = 8, y = 60, w = 230, h = 600 } }
-function T.juce(zoom, d)
+function T.kalliGui(zoom, d)
   local w, h = T.size(zoom, d)
-  return { id = 70, class = "JUCE_1a05739a091", bounds = { x = 248, y = 60, w = w, h = h },
-    client = { x = 248, y = 60, w = w, h = h } }
+  return { id = 70, class = "KalliGuiWin18360-000000000D72C850", bounds = { x = 250, y = 62, w = w, h = h },
+    client = { x = 250, y = 62, w = w, h = h } }
 end
 function T.onWindows(zoom, d)
-  local j = T.juce(zoom, d)
+  local j = T.kalliGui(zoom, d)
   S.listed = { T.WFX }
   S.front, S.controls, S.chain = T.WFX, { T.WLIST, j }, { j, T.WFX }
   T.turn()
@@ -639,6 +883,29 @@ function T.lastRead(key)
   return nil
 end
 
+-- How many reads have been asked for with `key`.
+function T.readsOf(key)
+  local n = 0
+  for _, r in ipairs(S.reads) do
+    if r.key == key then n += 1 end
+  end
+  return n
+end
+
+-- Counts the onFocus callbacks the module's header registers in S.headerFocus — told apart from
+-- the runtime's by the chunk the registration comes from — from here on: called before
+-- T.avenger(), whose overlays bind and ask `identify` the first time.
+function T.countHeaderFocus()
+  local onFocus = rawget(T.host.window, "onFocus")
+  S.headerFocus = 0
+  rawset(T.host.window, "onFocus", function(cb)
+    if string.find(debug.info(2, "s") or "", "vps-avenger/src/header.luau", 1, true) then
+      S.headerFocus += 1
+    end
+    return onFocus(cb)
+  end)
+end
+
 -- ── The page's host (src/page.luau) ──────────────────────────────────────────
 -- The module's own host calls for its page, apart from the runtime's, so that the runtime's
 -- settings stay as the menu tests count them: host.gui.webview as a page object that records what
@@ -648,12 +915,17 @@ end
 -- host.hotkey.register, which keeps the page key's callback (S.pageKeys), and host.window.focus,
 -- noted in the page's order.
 S.pages = {}        -- every page described, in order: { opts, shows, hides, posts, prepares, closed, page }
-S.pageAnswers = {}  -- what the next shows answer, in turn: { ok, why }; then "not ready yet" until loaded
+S.pageAnswers = {}  -- what the next shows answer, in turn: { ok, err } (`hidden = true`: declined and
+                    -- hidden again); then `not_ready` until loaded
 S.pageLoaded = false
 S.pageOrder = {}    -- "post <kind>", "show", "hide", "focus <id>", "sound <path>", in order
+S.postRaises = nil  -- a message: the next page:post raises it, as the host's does for what it cannot write
 S.settings, S.settingDefs, S.settingCbs = {}, {}, {}
+S.settingSets = 0   -- every host.settings.set of the module's, counted
 S.pageKeys, S.pageKeyIds = {}, {}  -- spec -> callback; id -> spec, while registered
-S.badKeys = {}      -- spec -> the reasons host.keys.check gives for a key the platform cannot hold
+S.badKeys = {}      -- spec -> the reasons host.keys.check gives for it; `ok` as the host's (keys.md)
+S.registerRefuses = {} -- spec -> the error value host.hotkey.register answers with nil: a key the system keeps
+S.registerNotHeld = {} -- spec -> the one it answers beside the id: a claim made that another program holds now
 S.sounds = {}
 
 -- The page's window as host.window reports it while the page is in front: one of this
@@ -672,8 +944,13 @@ function T.pageHost(AH)
       assert(self == p and not st.closed, "page:show on the page in use")
       st.shows[#st.shows + 1] = { focus = o and o.focus, avoid = o and o.avoid }
       S.pageOrder[#S.pageOrder + 1] = "show"
-      local a = table.remove(S.pageAnswers, 1) or (S.pageLoaded and { true } or { false, "not ready yet" })
-      if a[1] or a[2] == "declined by the system" then
+      local a = table.remove(S.pageAnswers, 1) or (S.pageLoaded and { true } or { false, T.E("not_ready", "not ready yet") })
+      if a.hidden then
+        -- Declined over the rectangle to avoid: the host hides it again (gui.md).
+        assert(not a[1] and T.is(a[2], "refused"), "only a declined show is hidden again")
+        st.shown = false
+        p.window = T.PAGE_WIN.id
+      elseif a[1] or T.is(a[2], "refused") then
         st.shown = true
         p.window = T.PAGE_WIN.id
       end
@@ -691,6 +968,15 @@ function T.pageHost(AH)
     end
     function p.post(self, v)
       assert(self == p, "page:post is a method")
+      -- Written as the host writes it, by its own encoder, raising where it raises: a value JSON
+      -- cannot hold (a list too sparse, a function) is refused, as the module's page meets it.
+      if S.postRaises then
+        local why = S.postRaises
+        S.postRaises = nil
+        error("page:post: " .. why, 0)
+      end
+      local written, why = pcall(T.jsonEncode, v)
+      if not written then error((string.gsub(tostring(why), "host%.json%.encode", "page:post", 1)), 0) end
       if v.kind == "state" and S.turnsAtState == false then S.turnsAtState = T.interrupts() end
       st.posts[#st.posts + 1] = v
       S.pageOrder[#S.pageOrder + 1] = "post " .. tostring(v.kind)
@@ -699,7 +985,7 @@ function T.pageHost(AH)
       assert(self == p, "page:prepare is a method")
       st.prepares += 1
       if S.pageLoaded then return true end
-      return false, "not ready yet"
+      return false, T.E("not_ready", "not ready yet")
     end
     function p.isShown() return st.shown end
     function p.focus() return st.shown end
@@ -729,6 +1015,7 @@ function T.pageHost(AH)
       assert(d ~= nil and type(v) == type(d.default), "set: " .. tostring(key))
       if d.opts.oneOf then assert(table.find(d.opts.oneOf, v) ~= nil, "not one of its choices") end
       if d.opts.min then assert(v >= d.opts.min and v <= d.opts.max, "out of its bounds") end
+      S.settingSets += 1
       local old = S.settings[key]
       S.settings[key] = v
       for _, cb in ipairs(S.settingCbs[key] or {}) do cb(v, old) end
@@ -741,10 +1028,11 @@ function T.pageHost(AH)
   local register, unregister = T.host.hotkey.register, T.host.hotkey.unregister
   rawset(T.host.hotkey, "register", function(spec, fn)
     assert(S.badKeys[spec] == nil, "registered a key check refuses: " .. spec)
+    if S.registerRefuses[spec] then return nil, S.registerRefuses[spec] end
     local id = register(spec, fn)
     S.pageKeyIds[id] = spec
     S.pageKeys[spec] = fn
-    return id
+    return id, S.registerNotHeld[spec]
   end)
   rawset(T.host.hotkey, "unregister", function(id)
     local spec = S.pageKeyIds[id]
@@ -755,11 +1043,45 @@ function T.pageHost(AH)
   AH.sound = T.strict("host.sound", { play = function(path)
     S.sounds[#S.sounds + 1] = path
     S.pageOrder[#S.pageOrder + 1] = "sound " .. path
+    return true
   end })
+  -- `ok` false only for the reasons that mean the key cannot work here; a tap, `altgr` and
+  -- `composes` leave it true (docs/api/keys.md, host.keys.check).
+  local CANNOT = { parse = true, reserved = true, no_keycode = true, voiceover = true }
+  -- host.keys.normalize as the host's, for the specs these tests write: the modifiers by their role,
+  -- in the platform's order and words, and the key with its first letter capitalised; nil where a
+  -- modifier is none of the spec's words (docs/api/keys.md, host.keys.normalize).
+  local ROLE = { ctrl = "ctrl", cmd = "ctrl", alt = "alt", option = "alt", shift = "shift", win = "win", meta = "win" }
+  local ORDER = T.host.os.pick({
+    macos = { { "win", "Meta" }, { "alt", "Option" }, { "shift", "Shift" }, { "ctrl", "Cmd" } },
+    windows = { { "ctrl", "Ctrl" }, { "alt", "Alt" }, { "shift", "Shift" }, { "win", "Win" } },
+  })
   AH.keys = setmetatable({
     check = function(spec)
-      local bad = S.badKeys[spec]
-      return { ok = bad == nil, resolved = spec, reasons = bad or {} }
+      local reasons, ok = S.badKeys[spec] or {}, true
+      for _, why in ipairs(reasons) do
+        if CANNOT[why] then ok = false end
+      end
+      return { ok = ok, resolved = spec, reasons = reasons }
+    end,
+    normalize = function(spec)
+      local parts = {}
+      for part in string.gmatch(tostring(spec), "[^+]+") do
+        parts[#parts + 1] = string.lower((string.gsub(part, "^%s*(.-)%s*$", "%1")))
+      end
+      local key = table.remove(parts)
+      if key == nil or key == "" then return nil end
+      local held = {}
+      for _, m in ipairs(parts) do
+        if not ROLE[m] then return nil end
+        held[ROLE[m]] = true
+      end
+      local out = {}
+      for _, o in ipairs(ORDER) do
+        if held[o[1]] then out[#out + 1] = o[2] end
+      end
+      out[#out + 1] = string.upper(string.sub(key, 1, 1)) .. string.sub(key, 2)
+      return table.concat(out, "+")
     end,
   }, { __index = T.host.keys })
   local focus = T.host.window.focus
@@ -795,8 +1117,9 @@ function T.lastPost(kind)
   end
   return nil
 end
--- The page sends `m`; the page has loaded; the page's window goes ("user" or "failed"); the
--- settings dialog's OK for `key`, its callbacks run as the module's handlers.
+-- The page sends `m`; the page has loaded; the page's window goes ("user" alone, or "failed" with
+-- the host's error value beside it); the settings dialog's OK for `key`, its callbacks run as the
+-- module's handlers.
 function T.pageMsg(m)
   local got = T.call("page message", T.page().opts.onMessage, m)
   assert(got == "Ran", "the page's message: " .. got)
@@ -806,8 +1129,8 @@ function T.pageReady()
   local got = T.call("page ready", T.page().opts.onReady)
   assert(got == "Ran", "the page's onReady: " .. got)
 end
-function T.pageClosed(why)
-  local got = T.call("page close", T.page().opts.onClose, why)
+function T.pageClosed(how)
+  local got = T.call("page close", T.page().opts.onClose, how, how == "failed" and T.E("failed", "the page failed") or nil)
   assert(got == "Ran", "the page's onClose: " .. got)
 end
 function T.setting(key, v)
@@ -885,9 +1208,60 @@ function T.avenger()
     return b
   end
   rawset(T.host, "input", T.strict("host.input", {
-    click = function(x, y, opts)
-      S.clicks[#S.clicks + 1] = { x, y, button = opts and opts.button }
-      if S.onClick then S.onClick(#S.clicks) end
+    -- S.clickAnswers, when set: one entry per click, `true` for a click made or the error value a
+    -- refused one is answered with, nothing clicked (host.input.click's `false, err`). A
+    -- double-click (`clicks = 2`) as the host makes one on a thread of its own: its first click at
+    -- the call — the entry it takes the call's answer, refused there with nothing clicked — and its
+    -- second, and its callback, 100 ms later, as long as the host's gesture takes — the entry it
+    -- takes the callback's: an error value sends no second click and is what the callback hears.
+    -- Each click is an entry of S.clicks, marked `double` with its number for a double-click's. A
+    -- callback is answered once, on a later tick, as the host answers it. S.holdClick, when set:
+    -- the next single click is one Windows holds out of a double-click on the host's gesture thread
+    -- (host.input.click, Windows) for that many ms — `true` at the call, made then, and its callback
+    -- with it.
+    click = function(x, y, opts, cb)
+      local function later(fn, ms) S.after[#S.after + 1] = { at = S.now + (ms or 0), fn = fn } end
+      local double = opts and opts.clicks == 2 or nil
+      local function made(n)
+        S.clicks[#S.clicks + 1] = { x, y, button = opts and opts.button, double = double and n }
+        if S.browserClick then S.browserClick(x, y, opts and opts.button) end
+        if S.onClick then S.onClick(#S.clicks) end
+      end
+      local answer = S.clickAnswers and table.remove(S.clickAnswers, 1)
+      if answer ~= nil and answer ~= true then
+        if cb then later(function() cb(false, answer) end) end
+        return false, answer
+      end
+      if S.holdClick and not double then
+        local ms = S.holdClick
+        S.holdClick = nil
+        later(function()
+          made(1)
+          if cb then cb(true) end
+        end, ms)
+        return true
+      end
+      made(1)
+      if double then
+        later(function()
+          local second = S.clickAnswers and table.remove(S.clickAnswers, 1)
+          if second ~= nil and second ~= true then
+            if cb then cb(false, second) end
+            return
+          end
+          made(2)
+          if cb then cb(true) end
+        end, 100)
+      elseif cb then
+        later(function() cb(true) end)
+      end
+    end,
+    -- The wheel, as the host turns it (docs/api/input.md): at whole pixels, by `notches`, positive up.
+    scroll = function(x, y, notches)
+      point("host.input.scroll", x, y)
+      assert(type(notches) == "number" and notches ~= 0, "host.input.scroll: notches is a number, not 0")
+      S.scrolls[#S.scrolls + 1] = { x, y, notches }
+      if S.onScroll then S.onScroll(#S.scrolls, notches, x, y) end
     end,
     send = function(combo) S.sent[#S.sent + 1] = combo end,
     mouseDown = function(x, y, opts)
@@ -915,6 +1289,15 @@ function T.avenger()
       if i then table.remove(S.heldButtons, i) end
     end,
     held = function() return table.clone(S.heldButtons) end,
+    -- A drag, as the host makes one (docs/api/input.md): recorded as { "drag", x1, y1, x2, y2,
+    -- button = b }; S.onDrag(n), when set, runs at the n-th: Avenger answering it.
+    drag = function(x1, y1, x2, y2, opts)
+      point("host.input.drag", x1, y1)
+      point("host.input.drag", x2, y2)
+      S.input[#S.input + 1] = { "drag", x1, y1, x2, y2, button = button(opts) }
+      S.drags = (S.drags or 0) + 1
+      if S.onDrag then S.onDrag(S.drags) end
+    end,
   }))
   local AH = setmetatable({}, { __index = T.host })
   AH.path = function(p) return "C:/modules/vps-avenger/" .. p end
@@ -946,6 +1329,9 @@ end
 -- it holds let go of by the host, where the pointer is, with the host's line (S.hostReleases).
 function T.disable()
   T.page().shown = false
+  for _, r in ipairs(S.asyncs) do
+    if r.key then S.out[r.key] -= 1 end
+  end
   S.after, S.asyncs, S.reads = {}, {}, {}
   T.dropScreen()
   S.changeWaits = {}
@@ -1133,6 +1519,29 @@ function T.presets(files)
   return S.presets
 end
 
+-- A catalog in the data module's format for T.presets, of the expansions `list` names, in its order:
+-- { { expansion, { { preset, { its OSC tabs' names }? }, … }, category? }, … } — each expansion's
+-- presets in one category (default "Arp"), a preset with no tabs given one with Avenger's own name,
+-- every macro Avenger's own. For scenarios on a few of the shipped catalog's names, where its facts
+-- matter (a name in two expansions, the place a step leads to); NOT the shipped data.
+function T.catalogOf(list)
+  local files = {}
+  local index = { format = 1, exported = "2026-11-13 10:00", factoryStandard = { list[1][1] }, expansions = {} }
+  for e, x in ipairs(list) do
+    local file = "data/expansions/c" .. e .. ".json"
+    local presets, names = {}, {}
+    for i, p in ipairs(x[2]) do
+      names[i] = p[1]
+      presets[i] = { name = p[1], osc = p[2] or { "" }, macros = { { "", "", "", "", "" } } }
+    end
+    index.expansions[e] = { name = x[1], file = file, presets = names }
+    files[file] = T.jsonEncode({ format = 1, name = x[1],
+      categories = { { name = x[3] or "Arp", start = 1, count = #presets } }, presets = presets })
+  end
+  files["data/index.json"] = T.jsonEncode(index)
+  return files
+end
+
 -- REAPER's floating window at 80 % with Avenger identified, the name reading `name` on the event
 -- loop (nil: nothing), arrival said: the header overlay, the box overlay.
 function T.avengerAt80(name)
@@ -1206,6 +1615,15 @@ pub(crate) fn run_on(os: &str, scenario: &str) {
         .expect("the window prelude compiles");
     t.set("windowPrelude", prelude).unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // A file of the repository as text: the shipped preset database's, for the scenarios that run
+    // on it (avenger_browser_tests.rs).
+    let files = root.clone();
+    t.set(
+        "repoText",
+        lua.create_function(move |_, rel: String| std::fs::read_to_string(files.join(&rel)).map_err(mlua::Error::external))
+            .unwrap(),
+    )
+    .unwrap();
     let source = lua
         .create_function(move |lua, rel: String| {
             let src = std::fs::read_to_string(root.join(&rel)).map_err(mlua::Error::external)?;
@@ -1216,8 +1634,10 @@ pub(crate) fn run_on(os: &str, scenario: &str) {
         })
         .unwrap();
     t.set("source", source).unwrap();
-    // The host's own JSON decoder, for the preset database's reader (T.presets).
+    // The host's own JSON decoder, for the preset database's reader (T.presets), and its encoder,
+    // which page:post writes with.
     t.set("jsonDecode", lua.create_function(crate::json::decode).unwrap()).unwrap();
+    t.set("jsonEncode", lua.create_function(crate::json::encode).unwrap()).unwrap();
     // The page's picture (T.paint…, AV): painted from shapes and reduced by the host's own code.
     t.set("paintCells", lua.create_function(paint_cells).unwrap()).unwrap();
     t.set("paintProfile", lua.create_function(paint_profile).unwrap()).unwrap();
@@ -1249,6 +1669,19 @@ pub(crate) fn run_on(os: &str, scenario: &str) {
         }
     }
     if let Err(e) = lua.load(scenario).set_name("scenario").exec() {
+        panic!("{e}");
+    }
+    // A message page:post refused is logged by the module (page.luau) and never reaches the page:
+    // no scenario ends with one, unless it says it may.
+    let refused = r#"
+        local S = T.S
+        if not S.postsMayFail then
+          for _, l in ipairs(S.logs) do
+            assert(not string.find(l, "message could not be posted", 1, true), "a post was refused: " .. l)
+          end
+        end
+    "#;
+    if let Err(e) = lua.load(refused).set_name("the end of the scenario").exec() {
         panic!("{e}");
     }
     finish(&lua);
@@ -1359,7 +1792,7 @@ fn paint_cells(_: &Lua, (p, region, cols, rows, pred): (Table, Table, u32, u32, 
     let pred = Predicate::parse(&pred).map_err(|e| mlua::Error::external(e.to_string()))?;
     let spec = CellSpec::new(cols, rows, pred).map_err(mlua::Error::external)?;
     let img = picture_of(&p)?.image(x, y, w, h);
-    let cells = of_capture(&img, w as i32, h as i32, &spec).map_err(mlua::Error::external)?;
+    let cells = of_capture(&img, w as i32, h as i32, &spec).map_err(|e| mlua::Error::external(e.to_string()))?;
     Ok(to_hex(&cells))
 }
 
@@ -1597,8 +2030,9 @@ fn in_logic_the_ring_stays_up_after_its_own_click_with_the_keyboard_on_nothing()
 }
 
 /// The ring's Load and Initialize in Logic, Logic reporting the keyboard on nothing after MENU's
-/// click (l.2228-2233 and l.2667-2672 of the log): each item is chosen in Avenger's popup, and
-/// Initialize goes on to look for the warning box.
+/// click (l.2228-2233 and l.2667-2672 of the log): Load is clicked at the project's point 180 ms
+/// after MENU, the overlay still in front, and Initialize is chosen in Avenger's popup and goes on to
+/// look for the warning box.
 #[test]
 fn in_logic_load_and_initialize_from_the_ring_are_chosen_after_logic_reports_nothing() {
     run_mac(r##"
@@ -1611,21 +2045,23 @@ fn in_logic_load_and_initialize_from_the_ring_are_chosen_after_logic_reports_not
         T.event()
         T.run(400)
         T.ok(header.active, T.dump())
-        -- MENU: 262 x 1.6 = 419.2 -> 419, 120 + 14 x 1.6 = 142.4 -> 142. Its popup (245, 20) from the
-        -- corner in 50 % units: (392, 152), 192 x 96; Load's row 120 + 32 x 1.6 = 171.2 -> 171, across
-        -- its middle 392 + 96 = 488.
+        -- MENU: 262 x 1.6 = 419.2 -> 419, 120 + 14 x 1.6 = 142.4 -> 142. Load at the project's point
+        -- 180 ms later (D1): 257 x 1.6 = 411.2 -> 411, 120 + 32 x 1.6 = 171.2 -> 171 — where mt-verified
+        -- puts it in the developer's Mac test of 2026-10-31.
         T.pressAt(header, 4)
         T.ok(T.clickAt() == "419,142", T.clickAt())
         T.show(L, {})
         T.ok(header.active, T.dump())
         T.popup(300, 392, 152, 192, 96)
-        T.tick(1)
-        T.ok(T.clickAt() == "488,171", T.clickAt())
+        T.tick(3)
+        T.ok(T.clickAt() == "411,171", T.clickAt())
         T.closePopups()
         T.tick(2)
-        T.ok(T.count("[menu item] 'VPS Avenger': 'Load preset' chosen — clicked 1 time(s) at (488,171)") == 1, T.dump())
+        -- Clicked once, with no menu test (main.luau, "Load preset and Save preset as").
+        T.ok(T.count("[menu item] 'VPS Avenger': 'Load preset'") == 0
+          and T.count("[avenger] 'Load preset': at its item (411,171) the plug-in's window is drawn") == 1, T.dump())
         -- Initialize's row: 120 + 68 x 1.6 = 228.8 -> 229.
-        T.pressAt(header, 7)
+        T.pressAt(header, 6)
         T.show(L, {})
         T.popup(301, 392, 152, 192, 96)
         T.tick(1)
@@ -1788,23 +2224,24 @@ fn a_step_overtaken_by_a_second_press_leaves_the_last_word_to_it() {
     "##);
 }
 
-/// On Windows Avenger is its own JUCE child window, matched by the shape of JUCE's class and
-/// identified by the same header read; its corner is the child's, with no DAW difference added —
-/// the log line gives the offsets with the panel's (-2, +2) as well, so one Windows session says
-/// which of the two it is. At 150 % display scaling Avenger is drawn half again as large at the
-/// same zoom, which the header says: the zoom field reads 80 %, MENU and UNDO sit where a factor of
-/// 2.4 puts them, and the display factor is 1.5. A display scaled to 110 % — no quarter step —
+/// On Windows Avenger is its own child window, matched by its class's KalliGuiWin prefix and
+/// identified by the same header read; its corner is the child's + (-2, -2), where the third
+/// Windows session (2026-11-01) measured it drawn — the log line gives the offsets with no
+/// difference added as well (+0,+0), so the next session says what is left over. At 150 % display
+/// scaling Avenger is drawn half again as large at the same zoom, which the header says: the zoom
+/// field reads 80 %, MENU and UNDO sit where a factor of 2.4 puts them, and the display factor is
+/// 1.5. A display scaled to 110 % — no quarter step —
 /// fits nothing: the captions are Avenger's, but it is not taken as Avenger until a factor fits.
 /// Where English OCR is not installed the header is read in the user's own language.
 #[test]
-fn on_windows_avenger_is_its_juce_child_and_a_display_factor_is_learned_from_the_header() {
+fn on_windows_avenger_is_its_kalligui_child_and_a_display_factor_is_learned_from_the_header() {
     run(r##"
         local S = T.S
         local J = T.onWindows(80, 1.5)
         local header = T.avenger()
         local r = T.lastRead("vps-avenger header")
-        -- The child at (248, 60), 2091 across: 940.95 -> 941, and 76.8 -> 77 down.
-        T.ok(r and T.region(r.region) == "248,60,1189,137", r and T.region(r.region))
+        -- The child at (250, 62), 2091 across: 940.95 -> 941, and 76.8 -> 77 down.
+        T.ok(r and T.region(r.region) == "250,62,1191,139", r and T.region(r.region))
         T.ok(not header.active)
         T.answer(r, T.header(248, 60, 2.4, 80))
         -- Picked up through the `again` the runtime hands `identify` on the pattern's path too: on
@@ -1812,12 +2249,14 @@ fn on_windows_avenger_is_its_juce_child_and_a_display_factor_is_learned_from_the
         T.ok(S.rechecks == 0 and not header.active, "asked again through identify's own function: " .. S.rechecks)
         T.runDue()
         T.ok(header.active and header:origin().id == 70)
-        T.ok(T.count("attachEmbedded: matched control [JUCE_1a05739a091] id=70, identify=true") == 1)
+        T.ok(T.count("attachEmbedded: matched control [KalliGuiWin18360-000000000D72C850] id=70, identify=true") == 1)
         T.ok(T.count("zoom 80 % (read), factor 2.4000, display factor 1.50") == 1)
-        T.ok(T.count("from where the table puts them with Avenger's corner at the panel's +0,+0, "
-          .. "(+2.0,-2.0) and (+2.0,-2.0) with it at -2,+2") == 1, "no DAW difference on the plug-in's own window")
+        -- Avenger drawn at (248, 60), 2 left of and above the child's corner: where the table puts
+        -- MENU and UNDO with the own window's (-2, -2), and 2 left and up of where it would without.
+        T.ok(T.count("(+0.0,+0.0) and (+0.0,+0.0) from where the table puts them with Avenger's corner at the panel's "
+          .. "-2,-2, (-2.0,-2.0) and (-2.0,-2.0) with it at +0,+0") == 1, "the own window's difference: " .. T.dump())
         -- Undo: (305, 14) x 2.4 from (248, 60) = (980, 93.6), rounded once: (980, 94).
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(T.clickAt() == "980,94", T.clickAt())
         T.ok(S.ownsAsked[#S.ownsAsked][1] == 70, "asked of Avenger's window")
         T.ok(T.lastSaid() == "Undo, activated", T.said())
@@ -1841,6 +2280,42 @@ fn on_windows_avenger_is_its_juce_child_and_a_display_factor_is_learned_from_the
     "##);
 }
 
+/// B1 (the maintainer's decision of 2026-11-01): on Avenger's own window the corner the tables start
+/// at is the child's + (-2, -2), as the third Windows session measured Avenger drawn — its child at
+/// 242,129, 1394 x 894, Avenger at 80 % on a display at 100 %, factor 1.6. The grid's bottom
+/// scrollbar point (228, 222) lands at (605, 482), on the Mac's pixel of the bar, where that
+/// session's (607, 484) lay on the very end of its track; Factory's tile (23, 68) at (277, 236);
+/// Undo at (728, 149), 2 left of and above (730, 151). A DAW's panel keeps its (-2, +2); a window
+/// of another class adds nothing.
+#[test]
+fn on_windows_avengers_corner_is_its_childs_two_pixels_left_and_up() {
+    run(r##"
+        local S = T.S
+        local j = { id = 70, class = "KalliGuiWin18360-000000000D72C850", bounds = { x = 242, y = 129, w = 1394, h = 894 },
+          client = { x = 242, y = 129, w = 1394, h = 894 } }
+        S.listed = { T.WFX }
+        S.front, S.controls, S.chain = T.WFX, { T.WLIST, j }, { j, T.WFX }
+        T.turn()
+        S.scaling = { scale = 1, system = 1 }
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(240, 127, 1.6, 80))
+        T.runDue()
+        T.ok(header.active, T.dump())
+        local G = S.included["modules/vps-avenger/src/geometry.luau"][1]
+        local function at(x, y)
+          local px, py = G.place(j, 1.6, x, y)
+          return px .. "," .. py
+        end
+        T.ok(at(228, 222) == "605,482" and at(23, 68) == "277,236", at(228, 222) .. " " .. at(23, 68))
+        -- Undo: 240 + 1.6 x 305 = 728, 127 + 22.4 -> 149.
+        T.pressAt(header, 7)
+        T.ok(T.clickAt() == "728,149", T.clickAt())
+        local function frame(class) return table.concat({ G.frameOf({ class = class }) }, ",") end
+        T.ok(frame("KalliGuiWin18360-000000000D72C850") == "-2,-2" and frame("host-panel") == "-2,2"
+          and frame("Unmatched") == "0,0", "the frames")
+    "##);
+}
+
 /// On Windows the runtime asks `identify` once per CONTROL, and a zoom step resizes Avenger's child
 /// window without making it another control: the new size is Avenger's still, a first read there
 /// that misses the header is read again ("lost"), never a "no" that would leave the overlay up with
@@ -1855,7 +2330,7 @@ fn on_windows_a_zoom_step_keeps_the_control_avengers_and_an_unread_zoom_is_not_g
         T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 2.4, 80))
         T.event()
         T.run(400)
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         -- The zoom field: 248 + 2.4 x 21 = 298.4 -> 298, 60 + 33.6 -> 94.
         T.ok(T.clickAt() == "298,94", T.clickAt())
         -- The list, rows of 27.6, 584 tall: a border of 2.2; entry 8 at 110 + 2.2 + 27.6 x 7.5 =
@@ -1871,7 +2346,7 @@ fn on_windows_a_zoom_step_keeps_the_control_avengers_and_an_unread_zoom_is_not_g
         T.event()
         T.tick(1)
         local r = T.lastRead("vps-avenger header")
-        T.ok(r and not r.answered and T.region(r.region) == "248,60,1248,142", r and T.region(r.region))
+        T.ok(r and not r.answered and T.region(r.region) == "250,62,1250,144", r and T.region(r.region))
         T.answer(r, T.reading({ { text = "Loading", x = 300, y = 80, w = 60, h = 20 } }))
         T.ok(header.active, "still up")
         T.ok(T.count("not VPS Avenger") == 0, "a miss at a new size of Avenger's own control is no 'no'")
@@ -1883,7 +2358,7 @@ fn on_windows_a_zoom_step_keeps_the_control_avengers_and_an_unread_zoom_is_not_g
         T.tick(1)
         T.ok(T.lastSaid() == "Zoom, 85 percent, slider", T.said())
         -- Undo at the new factor: 248 + 2.55 x 305 = 1025.75 -> 1026, 60 + 35.7 -> 96.
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(T.clickAt() == "1026,96", T.clickAt())
     "##);
     run(r##"
@@ -1896,14 +2371,306 @@ fn on_windows_a_zoom_step_keeps_the_control_avengers_and_an_unread_zoom_is_not_g
         T.ok(header.active)
         T.ok(T.count("zoom not known (the display's scaling is not known, and the zoom field was not read), "
           .. "factor 2.0000 from the header's size") == 1, T.dump())
-        T.ok(header.controls[10].text(header) == "cannot be read now")
+        T.ok(header.controls[9].text(header) == "cannot be read now")
         local clicks = #S.clicks
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.tick(1)
         T.ok(#S.clicks == clicks and T.lastSaid() == "Zoom, cannot be read now, slider", "nothing opened: " .. T.said())
         -- Undo at the size's factor: 248 + 610 = 858, 60 + 28 = 88.
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(T.clickAt() == "858,88", T.clickAt())
+    "##);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The first Windows session (2026-10-30): on Avenger's own window no read is a "no", `identify`
+// raises while it cannot tell, every undecided read asks for the next at once, and the module
+// bounds itself at eight such reads per visit — the maintainer's decisions of the same day.
+// ---------------------------------------------------------------------------------------------
+
+/// A first read of "Loading" — Avenger still painting its header — is "not yet" on Avenger's own
+/// window, never the "no" the runtime would keep for as long as the child lives: no `not VPS
+/// Avenger`, and the next read asked for at once through the runtime's `again`, with no window
+/// event; the header then brings the overlay up.
+#[test]
+fn on_windows_a_first_read_without_the_header_is_not_yet_and_read_again_at_once() {
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1.5)
+        local header = T.avenger()
+        local r = T.lastRead("vps-avenger header")
+        T.answer(r, T.reading({ { text = "Loading", x = 300, y = 80, w = 60, h = 20 } }))
+        T.ok(not header.active and T.count("not VPS Avenger") == 0, "no 'no': " .. T.dump())
+        T.ok(T.count("[avenger] 'FX: Track 1 \"VPS Avenger\"' (2091x1346): neither MENU nor UNDO was read in "
+          .. "the header band at 250,62 941x77: \"Loading\" — no verdict yet (read 1 of 8 in this visit)") == 1, T.dump())
+        T.runDue()
+        local r2 = T.lastRead("vps-avenger header")
+        T.ok(r2 ~= r and not r2.answered and T.readsOf("vps-avenger header") == 2,
+          "read again on the module's next turn, no window event: " .. T.dump())
+        T.answer(r2, T.header(248, 60, 2.4, 80))
+        T.runDue()
+        T.ok(header.active and header:origin().id == 70, T.dump())
+        T.ok(T.count("identify raised: VPS Avenger's header has given no verdict yet — taken as could not tell "
+          .. "yet, and not counted") >= 1, T.dump())
+        T.ok(T.count("identify could not tell") == 0, "nothing counted towards the runtime's eight")
+    "##);
+}
+
+/// While a read of Avenger's own window is out `identify` raises one fixed message, which the
+/// runtime does not count: twelve evaluations meanwhile — each asks it twice here, the control
+/// being among the window's children and on the focus chain — are never taken as a "no", and the
+/// header, when it lands, brings the overlay up.
+#[test]
+fn on_windows_evaluations_while_a_read_is_out_are_never_taken_as_no() {
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1.5)
+        local header = T.avenger()
+        local r = T.lastRead("vps-avenger header")
+        for _ = 1, 12 do T.event() end
+        T.ok(T.readsOf("vps-avenger header") == 1 and not r.answered and not header.active,
+          "one read out, asked once: " .. T.readsOf("vps-avenger header"))
+        T.ok(T.count("identify could not tell") == 0 and T.count("identify=false") == 0, "never a no: " .. T.dump())
+        T.answer(r, T.header(248, 60, 2.4, 80))
+        T.runDue()
+        T.ok(header.active, T.dump())
+        T.ok(T.count("attachEmbedded: matched control [KalliGuiWin18360-000000000D72C850] id=70, identify=true") == 1)
+    "##);
+}
+
+/// A read that saw nothing (blank) and one that read only half the header (MENU without UNDO) are
+/// no answer on Avenger's own window either: each is read again at once through `again`, with no
+/// window event between — where before nothing read again until the user's next focus change.
+#[test]
+fn on_windows_a_blank_or_half_read_is_read_again_through_again() {
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1.5)
+        local header = T.avenger()
+        local r = T.lastRead("vps-avenger header")
+        T.answer(r, { status = "blank", text = "", words = {} })
+        T.runDue()
+        local r2 = T.lastRead("vps-avenger header")
+        T.ok(r2 ~= r and not r2.answered, "a blank read is read again at once: " .. T.dump())
+        local half = T.header(248, 60, 2.4, 80)
+        table.remove(half.words, 5)
+        T.answer(r2, half)
+        T.ok(T.count("no UNDO was read in the header band at 250,62 941x77") == 1
+          and T.count("no verdict yet (read 2 of 8 in this visit)") == 1, T.dump())
+        T.runDue()
+        local r3 = T.lastRead("vps-avenger header")
+        T.ok(r3 ~= r2 and not r3.answered, "half the header is read again at once: " .. T.dump())
+        T.answer(r3, T.header(248, 60, 2.4, 80))
+        T.runDue()
+        T.ok(header.active and T.count("not VPS Avenger") == 0, T.dump())
+    "##);
+}
+
+/// What the runtime no longer counts, the module bounds: a KalliGui editor whose header reads
+/// "Menu" and "Undo" in mixed case — another plug-in of the same toolkit — is never taken for
+/// Avenger and is read eight times in one visit, each read asked for at once, then not again in
+/// that visit, said once. Another window in front and REAPER's FX window again is a new visit:
+/// read again, eight more at most, the re-arming said once. The visits are counted by an onFocus
+/// callback of the module's, registered once, at the first `identify` about Avenger's own window.
+#[test]
+fn on_windows_an_editor_that_is_not_avenger_is_read_eight_times_a_visit() {
+    run(r##"
+        local S = T.S
+        T.countHeaderFocus()
+        local J = T.onWindows(80, 1.5)
+        local header = T.avenger()
+        T.ok(S.headerFocus == 1, "one onFocus callback, at the first identify: " .. S.headerFocus)
+        local function notAvenger()
+          local reading = T.header(248, 60, 2.4, 80)
+          reading.words[4].text, reading.words[5].text = "Menu", "Undo"
+          return reading
+        end
+        -- Every read answered as it is asked, and the module's turns played: no window event.
+        local function answerAll(turns)
+          for _ = 1, turns do
+            local r = T.lastRead("vps-avenger header")
+            if r and not r.answered then T.answer(r, notAvenger()) end
+            T.runDue()
+          end
+        end
+        answerAll(12)
+        T.ok(T.readsOf("vps-avenger header") == 8, "eight reads in the visit: " .. T.readsOf("vps-avenger header"))
+        T.ok(not header.active and T.count("not VPS Avenger") == 0, T.dump())
+        T.ok(T.count("[avenger] 'FX: Track 1 \"VPS Avenger\"' (2091x1346): 8 reads of the header in this visit "
+          .. "gave no verdict — not read again until another window has been in front and this one is again") == 1, T.dump())
+        -- More events in the same visit read nothing, and say nothing more.
+        T.event()
+        T.event()
+        T.ok(T.readsOf("vps-avenger header") == 8 and T.count("gave no verdict") == 1, T.dump())
+        -- A moment with nothing in front, and the same FX window again, is no visit.
+        T.hide(T.WFX)
+        T.event()
+        T.show(T.WFX, { J, T.WFX })
+        T.ok(T.readsOf("vps-avenger header") == 8 and T.count("another visit") == 0,
+          "nothing in front is no window: " .. T.dump())
+        -- Another window, then REAPER's FX window again: a new visit.
+        T.show(T.OTHER)
+        T.ok(T.readsOf("vps-avenger header") == 8, "nothing read while another window is in front")
+        T.show(T.WFX, { J, T.WFX })
+        T.ok(T.count("[avenger] 'FX: Track 1 \"VPS Avenger\"' (2091x1346): another visit — the header is "
+          .. "read again, up to 8 times") == 1, T.dump())
+        answerAll(12)
+        T.ok(T.readsOf("vps-avenger header") == 16, "eight more: " .. T.readsOf("vps-avenger header"))
+        T.ok(T.count("gave no verdict") == 2 and T.count("another visit") == 1 and not header.active, T.dump())
+        T.ok(T.count("identify could not tell") == 0 and T.count("identify=false") == 0, T.dump())
+        T.ok(S.headerFocus == 1, "still one callback: " .. S.headerFocus)
+    "##);
+}
+
+/// The visit's eighth read out while the user goes to another window and back: it lands in the
+/// new visit and counts there — read 1 of 8 in this visit, the next read asked for at once —
+/// instead of ending, unread, a visit that has only begun (the review of 2026-10-31). The new
+/// visit then has its eight reads and no more, said once, and no stop was said that had to end.
+#[test]
+fn on_windows_a_read_that_lands_in_the_next_visit_counts_there() {
+    run(r##"
+        local S = T.S
+        local J = T.onWindows(80, 1.5)
+        local header = T.avenger()
+        local function notAvenger()
+          local reading = T.header(248, 60, 2.4, 80)
+          reading.words[4].text, reading.words[5].text = "Menu", "Undo"
+          return reading
+        end
+        for _ = 1, 7 do
+          T.answer(T.lastRead("vps-avenger header"), notAvenger())
+          T.runDue()
+        end
+        local r8 = T.lastRead("vps-avenger header")
+        T.ok(T.readsOf("vps-avenger header") == 8 and not r8.answered, "the eighth out: " .. T.dump())
+        -- Away and back while it is out: a new visit, and nothing more read meanwhile.
+        T.show(T.OTHER)
+        T.show(T.WFX, { J, T.WFX })
+        T.ok(T.readsOf("vps-avenger header") == 8, T.dump())
+        T.answer(r8, notAvenger())
+        T.ok(T.count("no verdict yet (read 1 of 8 in this visit)") == 2 and T.count("gave no verdict") == 0,
+          "counted in the visit it landed in: " .. T.dump())
+        T.runDue()
+        T.ok(T.readsOf("vps-avenger header") == 9, "the next read at once, no window event: " .. T.dump())
+        for _ = 1, 12 do
+          local r = T.lastRead("vps-avenger header")
+          if not r.answered then T.answer(r, notAvenger()) end
+          T.runDue()
+        end
+        T.ok(T.readsOf("vps-avenger header") == 15, "eight in the new visit: " .. T.readsOf("vps-avenger header"))
+        T.ok(T.count("gave no verdict") == 1 and T.count("another visit") == 0 and not header.active, T.dump())
+    "##);
+}
+
+/// READS_MAX bounds only the reads of a state already held as Avenger's: seven reads of "Loading"
+/// and then the header use none of it. A zoom step to 85 % leaves 80 %'s state without a factor;
+/// the child back at 80 % with no step of ours (the zoom changed some other way) reads its header
+/// again and places at 80 %'s factor — where the seven "Loading" reads, counted there, would have
+/// stopped it unread until the overlay left the front.
+#[test]
+fn on_windows_undecided_reads_leave_a_held_state_its_rereads() {
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1.5)
+        local header = T.avenger()
+        for _ = 1, 7 do
+          T.answer(T.lastRead("vps-avenger header"), T.reading({ { text = "Loading", x = 300, y = 80, w = 60, h = 20 } }))
+          T.runDue()
+        end
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 2.4, 80))
+        T.runDue()
+        T.ok(header.active and T.readsOf("vps-avenger header") == 8, T.dump())
+        T.event()
+        T.run(400)
+        T.stepAt(header, 9, 1)
+        T.popup(500, 270, 110, 150, 584)
+        T.tick(1)
+        T.closePopups()
+        T.tick(2)
+        T.ok(T.count("[avenger] zoom step from 80 % chosen") == 1, T.dump())
+        -- REAPER resizes the child to Avenger at 85 %, whose header ends the step.
+        T.onWindows(85, 1.5)
+        T.event()
+        T.tick(1)
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 2.55, 85))
+        T.tick(1)
+        T.ok(T.lastSaid() == "Zoom, 85 percent, slider", T.said())
+        -- Back at 80 %, no step of ours: its state, without a factor since the step, is read again
+        -- when a control is placed there — Undo pressed, and nothing clicked until the read lands.
+        T.onWindows(80, 1.5)
+        T.event()
+        local clicks = #S.clicks
+        T.pressAt(header, 7)
+        local r = T.lastRead("vps-avenger header")
+        T.ok(r and not r.answered and T.region(r.region) == "250,62,1191,139", "read again: " .. T.dump())
+        T.ok(#S.clicks == clicks and T.count("brought no zoom") == 0, T.dump())
+        T.answer(r, T.header(248, 60, 2.4, 80))
+        T.tick(1)
+        -- Undo at 80 %'s factor again: (980, 94).
+        T.pressAt(header, 7)
+        T.ok(T.clickAt() == "980,94", T.clickAt())
+    "##);
+}
+
+/// On a DAW's panel (a Mac) the rule is the one it was: `identify` answers nil while a read is out
+/// — no raise — text without Avenger's captions is a "no" kept for the stay, and the module
+/// registers no onFocus callback of its own: the visits are Avenger's own window's.
+#[test]
+fn on_a_mac_panel_text_without_the_captions_stays_no_for_the_stay() {
+    run_mac(r##"
+        local S = T.S
+        T.countHeaderFocus()
+        local W = T.float(80)
+        S.listed = { W }
+        T.at(W)
+        local header = T.avenger()
+        local r = T.lastRead("vps-avenger header")
+        T.event()
+        T.ok(T.count("identify raised") == 0, "nil on a panel, not a raise: " .. T.dump())
+        T.answer(r, T.reading({ { text = "Loading", x = 300, y = 100, w = 60, h = 20 } }))
+        T.runDue()
+        T.event()
+        T.event()
+        T.ok(not header.active and T.lastRead("vps-avenger header") == r, "kept as no for the stay: " .. T.dump())
+        T.ok(T.count("[avenger] 'VST3i: VPS Avenger - Track 1' (1394x898): not VPS Avenger — neither MENU nor "
+          .. "UNDO was read in the header band") == 1, T.dump())
+        T.ok(T.count("no verdict yet") == 0 and T.count("by the window's width") == 0, T.dump())
+        T.ok(S.headerFocus == 0, "no onFocus of the module's on a Mac: " .. S.headerFocus)
+    "##);
+}
+
+/// The factor Avenger's own window's width gives is logged beside the one read, and used for
+/// nothing (the maintainer's decision of 2026-10-30): a child 1307 wide — 75 % by its width —
+/// whose header reads 80 % is placed at 80 %'s factor, 1.6. On a DAW's panel the line has no such
+/// part: the panel's width is the DAW's window's.
+#[test]
+fn the_width_factor_of_avengers_own_window_is_logged_and_nothing_else() {
+    run(r##"
+        local S = T.S
+        local J = T.onWindows(80, 1)
+        -- 1307 / 871.25 = 1.50014: Avenger's width at 75 %.
+        J.bounds.w, J.client.w = 1307, 1307
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 1.6, 80))
+        T.runDue()
+        T.ok(header.active, T.dump())
+        T.ok(T.count("[avenger] 'FX: Track 1 \"VPS Avenger\"' (1307x898): VPS Avenger, the zoom field reads 80 % — "
+          .. "zoom 80 % (read), factor 1.6000, display factor 1.00; by the window's width 1.5001 (1307 / 871.25), "
+          .. "logged only. MENU read at") == 1, T.dump())
+        -- Undo at 80 %'s factor: 248 + 1.6 x 305 = 736, 60 + 22.4 -> 82.
+        T.pressAt(header, 7)
+        T.ok(T.clickAt() == "736,82", T.clickAt())
+    "##);
+    run_mac(r##"
+        local S = T.S
+        local W = T.float(80)
+        S.listed = { W }
+        T.at(W)
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(98, 84, 1.6, 80))
+        T.runDue()
+        T.ok(header.active and T.count("zoom 80 % (read), factor 1.6000, display factor 1.00. MENU read at") == 1, T.dump())
+        T.ok(T.count("by the window's width") == 0, "not on a panel")
     "##);
 }
 
@@ -2022,12 +2789,12 @@ fn every_click_lands_where_the_table_puts_it_at_50_80_and_200_percent() {
           T.ok(T.clickAt() == e[2], zoom .. " % next: " .. T.clickAt())
           T.pressAt(header, 4)
           T.ok(T.clickAt() == e[3] and T.lastSaid() == "Load preset, activated", zoom .. " % MENU: " .. T.clickAt())
-          T.pressAt(header, 8)
+          T.pressAt(header, 7)
           T.ok(T.clickAt() == e[4] and S.clicks[#S.clicks].button == nil, zoom .. " % undo: " .. T.clickAt())
-          T.pressAt(header, 9)
+          T.pressAt(header, 8)
           T.ok(T.clickAt() == e[4] and S.clicks[#S.clicks].button == "right", zoom .. " % redo list: " .. T.clickAt())
           -- A step that has an entry beside it: up from 50 and 80, down from 200.
-          T.stepAt(header, 10, zoom == 200 and -1 or 1)
+          T.stepAt(header, 9, zoom == 200 and -1 or 1)
           T.ok(T.clickAt() == e[5], zoom .. " % zoom field: " .. T.clickAt())
           T.run(9000)
           T.closePopups()
@@ -2041,8 +2808,9 @@ fn every_click_lands_where_the_table_puts_it_at_50_80_and_200_percent() {
 
 /// ▶ is clicked, and then nothing is said until the preset's name READ on screen differs from the
 /// one read just before the click: a read that still shows the old name is not said, the new one
-/// is. ◀ that changes nothing is said as it is, "unchanged", when the watch gives up. Something
-/// drawn over ▶ is not clicked.
+/// is. ◀ that changes nothing is said as it is, "<name>, still in VPS Avenger", when the watch gives
+/// up — only what was read, never "unchanged" or that Avenger did not step (the maintainer's decision
+/// of 2026-11-13, A13). Something drawn over ▶ is not clicked.
 #[test]
 fn previous_and_next_say_the_new_name_once_it_is_on_screen() {
     run_mac(r##"
@@ -2087,12 +2855,12 @@ fn previous_and_next_say_the_new_name_once_it_is_on_screen() {
           local r = T.lastRead("vps-avenger name")
           if r and not r.answered then T.answer(r, name("BA Deep Sub")) end
         end
-        T.ok(T.lastSaid() == "BA Deep Sub, unchanged", T.said())
+        T.ok(T.lastSaid() == "BA Deep Sub, still in VPS Avenger", T.said())
         -- Something drawn over ▶: not clicked, and said.
         S.owns = function(id) return id ~= 31 end
         local clicks = #S.clicks
         T.pressAt(header, 3)
-        T.ok(#S.clicks == clicks and T.lastSaid() == "something else is covering Next preset", T.said())
+        T.ok(#S.clicks == clicks and T.lastSaid() == "something else is covering Next preset, or its window is gone", T.said())
     "##);
 }
 
@@ -2144,13 +2912,19 @@ fn a_name_before_the_click_that_cannot_be_read_is_not_taken_for_a_change() {
     "##);
 }
 
-/// MENU's items are chosen in Avenger's own popup once newWindow sees it — not after a wait —
-/// across the popup's middle, at the row the table puts the item from Avenger's corner, and on a
-/// Mac asked of the popup's own window by its number in the window list. A popup that opened above
-/// MENU, where JUCE puts one with no room below, is not chosen in, and is closed by clicking MENU
-/// again. On Windows the popup's own window is asked whether it is drawn at the item.
+/// MENU's Load preset and Save preset as like the original (the maintainer's decision of 2026-10-31,
+/// D1): MENU clicked, and 180 ms after that click was made (its callback, a tick after the call) —
+/// the project's _MENU_OPEN_DELAY_SEC, the documented exception to the rule against timers — the
+/// item ONCE at the project's fixed point (257, 32) or
+/// (257, 55), placed through the frame and the factor, with no menu test and no popup seen first.
+/// Something drawn over the item that came with no window of the plug-in's process is not clicked,
+/// and is said. Initialize is still chosen in the popup a menu test sees: one that opened above
+/// MENU, where JUCE puts one with no room below (JUCE-like behaviour, unmeasured on Avenger's Windows
+/// toolkit, KalliGui), is not chosen in, and is closed by clicking MENU again; a tooltip-sized window
+/// first is passed over. On Windows a popup that is a window of its own over the item — ownsPoint
+/// false for the plug-in's window there — is asked about itself, and the item clicked in it.
 #[test]
-fn menu_items_are_chosen_in_avengers_popup_once_it_is_seen() {
+fn menus_load_and_save_as_are_clicked_like_the_original_and_initialize_in_the_popup_seen() {
     run_mac(r##"
         local S = T.S
         local W = T.float(80)
@@ -2162,38 +2936,58 @@ fn menu_items_are_chosen_in_avengers_popup_once_it_is_seen() {
         T.pressAt(header, 4)
         T.ok(T.clickAt() == "517,106" and T.lastSaid() == "Load preset, activated", T.clickAt())
         local clicks = #S.clicks
-        T.tick(3)
-        T.ok(#S.clicks == clicks, "no popup, no item: nothing on a timer")
-        -- MENU's popup below MENU: (245, 20) from Avenger's corner in 50 % units, 120 x 60. Load's row
-        -- is y 32: 84 + 51.2 -> 135; the middle of the popup across, 490 + 96 = 586.
-        T.popup(300, 490, 116, 192, 96)
-        T.tick(1)
-        T.ok(T.clickAt() == "586,135", T.clickAt())
-        T.ok(T.count("[avenger] 'Load preset': MENU's popup at (245.0,20.0) 120.0x60.0 from Avenger's "
-          .. "corner in 50 % units; the item 11.9 below its top, across its middle") == 1)
-        T.ok(T.count("its window 300 of the window list is asked what is drawn there") == 1)
-        T.closePopups()
+        -- The tick MENU's click answers that it was made, and 150 ms after it.
         T.tick(2)
-        -- Save as, and a popup JUCE moved up above MENU: (28 - 84) / 1.6 = -35. Said, and closed with
-        -- a second click on MENU.
+        T.ok(#S.clicks == clicks, "not before the project's 180 ms")
+        T.tick(1)
+        -- Load at the project's (257, 32): 98 + 411.2 -> 509, 84 + 51.2 -> 135 — no popup seen.
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "509,135", T.clickAt())
+        T.ok(T.count("[avenger] 'Load preset': clicking MENU (517,106), and 180 ms after that click is made its item "
+          .. "at (509,135), the project's (257,32) — the original's way, no menu test") == 1, T.dump())
+        T.ok(T.count("[avenger] 'Load preset': at its item (509,135) the plug-in's window is drawn (ownsPoint true) "
+          .. "— clicking it") == 1, T.dump())
+        T.ok(T.count("drawn: armed") == 0 and T.count("[menu item]") == 0, "no menu test, no choice: " .. T.dump())
+        T.run(9000)
+        T.ok(#S.clicks == clicks + 1, "the item once, MENU never again: " .. #S.clicks - clicks)
+        -- Save as at (257, 55): 84 + 88 -> 172.
+        T.pressAt(header, 5)
+        T.tick(3)
+        T.ok(T.clickAt() == "509,172", T.clickAt())
+        T.run(9000)
+        -- Something drawn over the item, and no window of the plug-in's process with MENU's click.
+        S.owns = function(_, x, y) return not (x == 509 and y == 135) end
+        clicks = #S.clicks
+        T.pressAt(header, 4)
+        T.tick(3)
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "517,106", "MENU alone: " .. T.clickAt())
+        T.ok(T.lastSaid() == "something else is covering Load preset, or its window is gone", T.said())
+        T.ok(T.count("[avenger] 'Load preset': at its item (509,135) another window is drawn, and no window of the "
+          .. "plug-in's process came with MENU's click — not clicking") == 1, T.dump())
+        S.owns = true
+        T.run(400)
+        -- Initialize, in a popup moved up above MENU, as JUCE moves one: (28 - 84) / 1.6 = -35. Said,
+        -- and closed with a second click on MENU.
         T.pressAt(header, 6)
         T.popup(301, 490, 28, 192, 96)
         T.tick(1)
-        T.ok(T.lastSaid() == "Save preset as is not available now", T.said())
-        T.ok(T.count("[avenger] 'Save preset as': MENU's popup opened at (245.0,-35.0) 120.0x60.0 from "
+        T.ok(T.lastSaid() == "Initialize preset is not available now", T.said())
+        T.ok(T.count("[avenger] 'Initialize preset': MENU's popup opened at (245.0,-35.0) 120.0x60.0 from "
           .. "Avenger's corner in 50 % units — not below MENU, where the table's rows are; nothing chosen") == 1)
         T.ok(T.clickAt() == "517,106", "MENU again, to close it: " .. T.clickAt())
-        T.ok(T.count("[avenger] 'Save preset as': its popup was left open (unplaced) — clicking its opener again to close it") == 1)
+        T.ok(T.count("[avenger] 'Initialize preset': its popup was left open (unplaced) — clicking its opener again "
+          .. "to close it") == 1)
         T.closePopups()
         T.tick(2)
-        -- A tooltip-sized window first is passed over; the popup after it is chosen in.
-        T.pressAt(header, 4)
+        -- A tooltip-sized window first is passed over; the popup after it is chosen in, its row 68
+        -- (84 + 108.8 -> 193) across its middle, 490 + 96 = 586, asked of its own window.
+        T.pressAt(header, 6)
         T.popup(302, 520, 120, 40, 14)
         T.tick(1)
         T.ok(T.count("which its menuItem function says is not its menu (under two rows tall)") == 1, T.dump())
         T.popup(303, 490, 116, 192, 96)
         T.tick(1)
-        T.ok(T.clickAt() == "586,135", T.clickAt())
+        T.ok(T.clickAt() == "586,193", T.clickAt())
+        T.ok(T.count("its window 303 of the window list is asked what is drawn there") == 1, T.dump())
     "##);
     run(r##"
         local S = T.S
@@ -2204,13 +2998,83 @@ fn menu_items_are_chosen_in_avengers_popup_once_it_is_seen() {
         T.pressAt(header, 4)
         -- MENU: 248 + 419.2 -> 667, 60 + 22.4 -> 82.
         T.ok(T.clickAt() == "667,82", T.clickAt())
+        -- MENU's popup a window of its own (unmeasured on KalliGui), over the item: the plug-in's
+        -- window is not what is drawn there, the popup is.
         T.popup(300, 640, 92, 192, 96)
-        T.tick(1)
-        -- Load's row: 60 + 51.2 -> 111; across, 640 + 96 = 736.
-        T.ok(T.clickAt() == "736,111", T.clickAt())
+        S.owns = function(id) return id == 300 end
+        T.tick(3)
+        -- Load at the project's point: 248 + 411.2 -> 659, 60 + 51.2 -> 111.
+        T.ok(T.clickAt() == "659,111", T.clickAt())
         local asked = S.ownsAsked[#S.ownsAsked]
-        T.ok(asked[1] == 300 and asked[2] == 736 and asked[3] == 111, "asked of the popup's own window")
+        T.ok(asked[1] == 300 and asked[2] == 659 and asked[3] == 111, "asked of the popup's own window")
+        T.ok(T.count("[avenger] 'Load preset': at its item (659,111) another window is drawn — window 300 of the "
+          .. "plug-in's process, 192x96 at 640,92, listed since MENU's click, is taken for MENU's popup as a window of "
+          .. "its own (ownsPoint true) — clicking it") == 1, T.dump())
     "##);
+}
+
+/// The review of 0.16 (its findings 1 and 5): the 180 ms run from MENU's click MADE, not asked for.
+/// On Windows a click within the double-click time and rectangle of the host's last press of its
+/// button is held on the host's gesture thread (D4; here 450 ms, after a click on MENU just before),
+/// and an item asked for 180 ms after the call would queue behind it and go out with it, before the
+/// popup is drawn: Load's item comes 180 ms after MENU's click went out. And an item left unclicked
+/// because VPS Avenger left the front meanwhile is said — queued, the user being in another window
+/// by then — as well as logged.
+#[test]
+fn menus_load_waits_from_menus_click_made_and_an_item_left_unclicked_is_said() {
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1)
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 1.6, 80))
+        T.event()
+        T.run(400)
+        local clicks = #S.clicks
+        S.holdClick = 450
+        T.pressAt(header, 4)
+        T.ok(#S.clicks == clicks and T.lastSaid() == "Load preset, activated", "MENU's click held: " .. T.said())
+        T.tick(2)
+        T.ok(#S.clicks == clicks, "nothing before MENU's click is made: " .. T.clickAt())
+        T.tick(1)
+        -- MENU: 248 + 419.2 -> 667, 60 + 22.4 -> 82, made 450 ms after the press.
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "667,82", "MENU first: " .. T.clickAt())
+        T.tick(1)
+        T.ok(#S.clicks == clicks + 1, "not 150 ms after it: " .. T.clickAt())
+        T.tick(1)
+        -- Load at the project's point: 248 + 411.2 -> 659, 60 + 51.2 -> 111.
+        T.ok(#S.clicks == clicks + 2 and T.clickAt() == "659,111", "Load 180 ms after MENU's click: " .. T.clickAt())
+        T.run(9000)
+        -- VPS Avenger leaves the front before the item: not clicked, and said.
+        clicks = #S.clicks
+        T.pressAt(header, 5)
+        T.show(T.OTHER)
+        T.ok(not header.active, T.dump())
+        T.tick(3)
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "667,82", "MENU alone: " .. T.clickAt())
+        T.ok(T.lastSaid() == "Save preset as: not clicked — VPS Avenger is no longer in front"
+          and S.speech[#S.speech].interrupt == false, T.said())
+        T.ok(T.count("[avenger] 'Save preset as': its item is not clicked — the overlay is no longer in front on the "
+          .. "window MENU was clicked in") == 1, T.dump())
+    "##);
+}
+
+/// MENU's items in the ring are Load preset, Save preset as and Initialize preset — Save preset left
+/// out as the project leaves it out (mt-verified, finding 2) — with and without the preset database.
+#[test]
+fn menus_items_in_the_ring_are_load_save_as_and_initialize() {
+    for db in [false, true] {
+        let scenario = r##"
+            if @DB@ then T.presets() end
+            local header = T.avengerAt80("AR Band Pass Slide")
+            local labels = {}
+            for i, c in ipairs(header.controls) do labels[i] = c.label end
+            local menu = @DB@ and 5 or 4
+            T.ok(labels[menu] == "Load preset" and labels[menu + 1] == "Save preset as"
+              and labels[menu + 2] == "Initialize preset" and labels[menu + 3] == "Undo", table.concat(labels, "|"))
+            for _, l in ipairs(labels) do T.ok(l ~= "Save preset", "no Save preset: " .. table.concat(labels, "|")) end
+        "##;
+        run_mac(&scenario.replace("@DB@", if db { "true" } else { "false" }));
+    }
 }
 
 /// The zoom stepper opens Avenger's zoom list and chooses the entry beside the zoom READ — placed by
@@ -2230,11 +3094,11 @@ fn the_zoom_stepper_chooses_the_entry_beside_the_zoom_read_and_says_the_new_one(
         T.answer(T.lastRead("vps-avenger header"), T.header(98, 84, 1.6, 80))
         T.event()
         T.run(400)
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.ok(T.clickAt() == "132,106", "the zoom field: " .. T.clickAt())
         -- Right again before the list is seen: not sent.
         local clicks = #S.clicks
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.ok(#S.clicks == clicks, "the field is not clicked a second time")
         -- The list below the field, 96 x 390 at (114, 114): rows of 18.4, a border of
         -- (390 - 386.4) / 2 = 1.8. Entry 8, 85 %: 114 + 1.8 + 18.4 x 7.5 = 253.8 -> 254; across, the
@@ -2249,7 +3113,7 @@ fn the_zoom_stepper_chooses_the_entry_beside_the_zoom_read_and_says_the_new_one(
         T.ok(T.count("[avenger] zoom step from 80 % chosen") == 1)
         -- Right again while the field has not been read again: not sent either.
         clicks = #S.clicks
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.ok(#S.clicks == clicks and T.count("the last step still waits for the zoom field — this press is not sent") == 1, T.dump())
         local r1 = T.lastRead("vps-avenger header")
         T.ok(r1 and not r1.answered, "the header is read again")
@@ -2265,11 +3129,11 @@ fn the_zoom_stepper_chooses_the_entry_beside_the_zoom_read_and_says_the_new_one(
         for _, s in ipairs(S.speech) do if s.text == "Zoom, 85 percent, slider" then says += 1 end end
         T.ok(says == 1, "said once, not once per press: " .. T.said())
         -- Undo at the new factor: 98 + 1.7 x 305 = 616.5 -> 617, 84 + 23.8 -> 108.
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(T.clickAt() == "617,108", T.clickAt())
         -- A list that scrolls: 200 tall where 21 rows of 19.55 are 410.6. Said, and closed with the
         -- field: 98 + 1.7 x 21 = 133.7 -> 134, 84 + 23.8 -> 108.
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.popup(311, 114, 114, 96, 200)
         T.tick(1)
         T.ok(T.lastSaid() == "Zoom is not available now", T.said())
@@ -2288,7 +3152,7 @@ fn the_zoom_stepper_chooses_the_entry_beside_the_zoom_read_and_says_the_new_one(
         T.event()
         T.run(400)
         local clicks = #S.clicks
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.tick(1)
         T.ok(#S.clicks == clicks and T.lastSaid() == "Zoom, 200 percent, slider", "at once, nothing opened: " .. T.said())
         T.ok(T.count("[avenger] 'Zoom': no step up from 200 % — nothing opened") == 1)
@@ -2310,7 +3174,7 @@ fn the_overlay_stays_up_through_its_own_zoom_step_when_the_window_resizes() {
         T.answer(T.lastRead("vps-avenger header"), T.header(98, 84, 1.6, 80))
         T.event()
         T.run(400)
-        T.stepAt(header, 10, 1)
+        T.stepAt(header, 9, 1)
         T.popup(310, 114, 114, 96, 390)
         T.tick(1)
         T.closePopups()
@@ -2354,7 +3218,7 @@ fn a_stay_is_carried_over_once_after_our_own_popup_and_checked_by_its_read() {
         T.run(400)
         local POP = { id = 77, title = "", class = "AXWindow/AXUnknown/", app = T.MAC_REAPER,
           bounds = { x = 560, y = 116, w = 200, h = 150 }, client = { x = 560, y = 116, w = 200, h = 150 } }
-        T.pressAt(header, 9)
+        T.pressAt(header, 8)
         T.popup(77, 560, 116, 200, 150)
         T.show(POP)
         T.closePopups()
@@ -2380,7 +3244,7 @@ fn a_stay_is_carried_over_once_after_our_own_popup_and_checked_by_its_read() {
         T.run(400)
         local POP = { id = 77, title = "", class = "AXWindow/AXUnknown/", app = T.MAC_REAPER,
           bounds = { x = 560, y = 116, w = 200, h = 150 }, client = { x = 560, y = 116, w = 200, h = 150 } }
-        T.pressAt(header, 9)
+        T.pressAt(header, 8)
         T.popup(77, 560, 116, 200, 150)
         T.show(POP)
         T.closePopups()
@@ -2389,12 +3253,12 @@ fn a_stay_is_carried_over_once_after_our_own_popup_and_checked_by_its_read() {
         local eq = T.reading({ { text = "Channel", x = 110, y = 90, w = 50, h = 12 }, { text = "EQ", x = 170, y = 90, w = 16, h = 12 } })
         T.answer(T.lastRead("vps-avenger header"), eq)
         T.ok(T.count("not VPS Avenger after all") == 0, "one read without the header is not enough")
-        header.controls[10].text(header)
+        header.controls[9].text(header)
         T.answer(T.lastRead("vps-avenger header"), eq)
         T.ok(T.count("not VPS Avenger after all — neither MENU nor UNDO was read in 2 reads in a row since "
           .. "the stay was carried over") == 1, T.dump())
         local clicks = #S.clicks
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(#S.clicks == clicks and T.lastSaid() == "Undo is not available now", T.said())
     "##);
 }
@@ -2417,8 +3281,8 @@ fn an_unread_zoom_field_takes_the_step_the_header_lands_on_and_the_offset_is_log
         T.event()
         T.ok(header.active)
         T.ok(T.count("the zoom field was not read — zoom 80 % (seen from the header's size, not read), factor 1.6000") == 1)
-        header.focus = 10
-        T.ok(header.controls[10].text(header) == "80 percent")
+        header.focus = 9
+        T.ok(header.controls[9].text(header) == "80 percent")
     "##);
     run_mac(r##"
         local S = T.S
@@ -2471,7 +3335,7 @@ fn the_warning_box_is_an_overlay_of_its_own_while_it_is_up() {
         T.run(400)
         T.poll(500)
         T.ok(T.lastRead("vps-avenger dialog") == nil, "not looked for before it is expected")
-        T.pressAt(header, 7)
+        T.pressAt(header, 6)
         T.popup(300, 490, 116, 192, 96)
         T.tick(1)
         -- Initialize's row: 84 + 1.6 x 68 = 192.8 -> 193.
@@ -2521,10 +3385,11 @@ fn the_warning_box_is_an_overlay_of_its_own_while_it_is_up() {
     "##);
 }
 
-/// A second box on the same window — Save's after Initialize's — starts on its own text again, not
-/// on the button the first was answered with: a user who counts stops from the text lands where
-/// they expect. While it is up, a reading of nothing, a reading with one of the buttons misread
-/// ("N0") and one text reading without them do not give it up.
+/// A second box on the same window — a second Initialize's after the first's — starts on its own
+/// text again, not on the button the first was answered with: a user who counts stops from the
+/// text lands where they expect. While it is up, a reading of nothing, a reading with one of the
+/// buttons misread ("N0") and one text reading without them do not give it up. (Save's overwrite
+/// box was this test's second box until 0.16, which leaves Save out as the project does.)
 #[test]
 fn a_second_warning_box_starts_on_its_text_and_is_not_given_up_on_one_miss() {
     run_mac(r##"
@@ -2536,7 +3401,7 @@ fn a_second_warning_box_starts_on_its_text_and_is_not_given_up_on_one_miss() {
         T.answer(T.lastRead("vps-avenger header"), T.header(98, 84, 1.6, 80))
         T.event()
         T.run(400)
-        T.choose(header, 7, 490, 116, 192, 96)
+        T.choose(header, 6, 490, 116, 192, 96)
         T.poll(500)
         T.answer(T.lastRead("vps-avenger dialog"), T.boxReading("Are you sure?"))
         T.event()
@@ -2552,26 +3417,26 @@ fn a_second_warning_box_starts_on_its_text_and_is_not_given_up_on_one_miss() {
         T.event()
         T.run(400)
         T.ok(header.active and T.lastSaid() == "Initialize preset, button", T.said())
-        -- Save's box: row 43.5, 84 + 69.6 -> 154.
-        T.pressAt(header, 5)
+        -- The second Initialize: its row 68, 84 + 108.8 -> 193.
+        T.pressAt(header, 6)
         T.popup(300, 490, 116, 192, 96)
         T.tick(1)
-        T.ok(T.clickAt() == "586,154", T.clickAt())
+        T.ok(T.clickAt() == "586,193", T.clickAt())
         T.closePopups()
         T.tick(2)
         T.poll(500)
-        T.answer(T.lastRead("vps-avenger dialog"), T.boxReading("Overwrite preset?", "YES", "N0"))
+        T.answer(T.lastRead("vps-avenger dialog"), T.boxReading("Initialize again?", "YES", "N0"))
         T.event()
         T.run(400)
         T.ok(box.active and box.focus == 1, "on its first stop: " .. tostring(box.focus))
-        T.ok(T.lastSaid() == "Avenger asks, Overwrite preset?", T.said())
+        T.ok(T.lastSaid() == "Avenger asks, Initialize again?", T.said())
         -- Nothing read, then text without the buttons once: still up.
         T.poll(500)
         T.answer(T.lastRead("vps-avenger dialog"), { status = "none", text = "", words = {} })
         T.poll(500)
         T.answer(T.lastRead("vps-avenger dialog"), T.noBox())
         T.poll(500)
-        T.answer(T.lastRead("vps-avenger dialog"), T.boxReading("Overwrite preset?"))
+        T.answer(T.lastRead("vps-avenger dialog"), T.boxReading("Initialize again?"))
         T.event()
         T.ok(box.active, "not given up on one miss: " .. T.dump())
         T.ok(T.count("the warning box has gone") == 1, "only the first box's")
@@ -2589,12 +3454,11 @@ fn a_warning_box_that_does_not_come_is_looked_for_eight_reads() {
         local header = T.avenger()
         T.answer(T.lastRead("vps-avenger header"), T.header(98, 84, 1.6, 80))
         T.event()
-        T.pressAt(header, 5)
+        T.pressAt(header, 6)
         T.popup(300, 490, 116, 192, 96)
         T.tick(1)
-        -- Save's row, 43.5 (the project's "about 43", between Load's 32 and Save as's 55): 84 + 69.6
-        -- -> 154.
-        T.ok(T.clickAt() == "586,154", T.clickAt())
+        -- Initialize's row, 68: 84 + 108.8 -> 193.
+        T.ok(T.clickAt() == "586,193", T.clickAt())
         T.closePopups()
         T.tick(2)
         local reads = 0
@@ -2607,15 +3471,15 @@ fn a_warning_box_that_does_not_come_is_looked_for_eight_reads() {
           end
         end
         T.ok(reads == 8, reads)
-        T.ok(T.count("[avenger] 'Save preset': no warning box in 8 reads after it was chosen — not looked for any more") == 1)
+        T.ok(T.count("[avenger] 'Initialize preset': no warning box in 8 reads after it was chosen — not looked for any more") == 1)
     "##);
 }
 
 /// Avenger at 200 % in Logic reaches past the bottom of the screen, and its warning box is drawn in
-/// its middle: Initialize and Save would open a modal box no read and no key of ours reaches. They
-/// are refused, said with the reason; Load, which opens no box, is not.
+/// its middle: Initialize would open a modal box no read and no key of ours reaches. It is refused,
+/// said with the reason; Load, which opens no box, is not.
 #[test]
-fn initialize_and_save_are_refused_where_their_box_would_lie_off_the_screen() {
+fn initialize_is_refused_where_its_box_would_lie_off_the_screen() {
     run_mac(r##"
         local S = T.S
         local L = T.logic(200)
@@ -2628,12 +3492,10 @@ fn initialize_and_save_are_refused_where_their_box_would_lie_off_the_screen() {
         local clicks = #S.clicks
         -- The box's band, (280, 200)-(600, 336) x 4 from (0, 120): down to 1464, past the 1440 of
         -- the screen.
-        T.pressAt(header, 7)
+        T.pressAt(header, 6)
         T.ok(#S.clicks == clicks, "nothing clicked")
         T.ok(T.lastSaid() == "Initialize preset: Avenger's warning box would open off the screen at 200 percent — zoom out first", T.said())
         T.ok(T.count("[avenger] 'Initialize preset' not chosen: Avenger's warning box would lie at (1120,920)-(2400,1464), past the screen's 2560x1440") == 1, T.dump())
-        T.pressAt(header, 5)
-        T.ok(#S.clicks == clicks)
         T.pressAt(header, 4)
         T.ok(#S.clicks == clicks + 1 and T.lastSaid() == "Load preset, activated", T.said())
     "##);
@@ -2676,7 +3538,7 @@ fn a_calibrating_run_draws_where_the_overlay_clicks_and_reads() {
         T.ok(T.count(string.format("  -- %-24s no position", "Undo")) == 1, T.dump())
         T.ok(T.count("-> C:/modules/overlay-runtime/calibration/VPS-Avenger.png") == 1, "the runtime's shot in the runtime's folder")
         -- The warning box, after Initialize.
-        T.choose(header, 7, 490, 116, 192, 96)
+        T.choose(header, 6, 490, 116, 192, 96)
         T.poll(500)
         local function w(text, x, y, ww, hh) return { text = text, x = x, y = y, w = ww, h = hh } end
         T.answer(T.lastRead("vps-avenger dialog"), { status = "text", text = "Are you sure?\nYES NO",
@@ -2706,7 +3568,7 @@ fn a_popup_of_ours_in_front_does_not_take_the_overlay_down_with_it() {
         T.event()
         T.run(400)
         local reads = #S.reads
-        T.pressAt(header, 9)
+        T.pressAt(header, 8)
         T.ok(S.clicks[#S.clicks].button == "right" and T.clickAt() == "586,106", T.clickAt())
         T.ok(T.lastSaid() == "Redo list, activated", T.said())
         local POP = { id = 77, title = "", class = "AXWindow/AXUnknown/", app = T.MAC_REAPER,
@@ -2749,19 +3611,21 @@ fn avenger_in_a_reaper_fx_chain_on_a_mac() {
         T.event()
         T.ok(header.active)
         -- Undo: 237 + 488 = 725, 114 + 22.4 -> 136.
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(T.clickAt() == "725,136", T.clickAt())
     "##);
 }
 
 // ---------------------------------------------------------------------------------------------
 // The preset database (modules/vps-avenger-presets), an optional dependency: the maintainer's
-// decisions of 2026-09-28 — the module may orient itself on it, and says what it did not read off
-// the screen marked "from the database". Against T.FIXTURE, a catalog of four small expansions,
-// never the real data.
+// decisions of 2026-09-28 — the module may orient itself on it — and of 2026-10-26: what it gives
+// is said plainly, and "from the database" follows only a name it put where the screen's read is
+// not (a read taken for a catalog name by similarity, the neighbour where the read failed or
+// disagrees, the last position's name where Preset info reads nothing). Against T.FIXTURE, a
+// catalog of four small expansions, never the real data.
 // ---------------------------------------------------------------------------------------------
 
-/// Not installed: the module is stage 1's — ten stops and no Preset info, and a step says the name
+/// Not installed: the module is stage 1's — nine stops and no Preset info, and a step says the name
 /// it read, as it was read.
 #[test]
 fn without_the_preset_database_the_module_is_stage_1s() {
@@ -2770,7 +3634,7 @@ fn without_the_preset_database_the_module_is_stage_1s() {
         local header = T.avengerAt80("AR Band Pass Slide")
         local labels = {}
         for i, c in ipairs(header.controls) do labels[i] = c.label end
-        T.ok(table.concat(labels, "|") == "Preset|Previous preset|Next preset|Load preset|Save preset|"
+        T.ok(table.concat(labels, "|") == "Preset|Previous preset|Next preset|Load preset|"
           .. "Save preset as|Initialize preset|Undo|Redo list|Zoom|" .. T.RING_LABELS, table.concat(labels, "|"))
         T.ok(T.step(header, 3, "AR Band Pass Slide", "AR Bond Pess Slide") == "AR Bond Pess Slide", T.said())
         T.ok(T.step(header, 2, nil, nil) == "the preset name cannot be read now", T.said())
@@ -2780,14 +3644,15 @@ fn without_the_preset_database_the_module_is_stage_1s() {
 
 /// Installed but not readable — its index missing, or of another format: Preset info says so, the
 /// log says why, the index is not read again, and ◀ and ▶ say what they read, as without it.
-/// Nothing is read at load.
+/// Nothing is read at load. The reader answers nil and an error value, `invalid`, its message the
+/// sentence the log has, and the same one at every call after.
 #[test]
 fn a_preset_database_that_cannot_be_read_leaves_the_steps_as_they_were() {
     run_mac(r##"
         local S = T.S
         T.presets({})
         local header = T.avengerAt80("AR Band Pass Slide")
-        T.ok(#header.controls == 11 + T.RING_CONTROLS and header.controls[4].label == "Preset info", tostring(#header.controls))
+        T.ok(#header.controls == 10 + T.RING_CONTROLS and header.controls[4].label == "Preset info", tostring(#header.controls))
         T.ok(#S.presetReads == 0, "nothing read at load")
         T.ok(T.info(header, "AR Band Pass Slide") == "the preset database cannot be read", T.said())
         T.ok(T.count("[avenger] the preset database cannot be read: data/index.json cannot be read: The "
@@ -2802,6 +3667,10 @@ fn a_preset_database_that_cannot_be_read_leaves_the_steps_as_they_were() {
         local header = T.avengerAt80("AR Band Pass Slide")
         T.ok(T.info(header, "AR Band Pass Slide") == "the preset database cannot be read", T.said())
         T.ok(T.count("data/index.json is format 2, and this reader reads format 1") == 1, T.dump())
+        local idx, err = S.presets.index()
+        T.ok(idx == nil and T.is(err, "invalid", "data/index.json is format 2, and this reader reads format 1"), T.what(err))
+        local x, err2 = S.presets.expansion("Alpha")
+        T.ok(x == nil and rawequal(err2, err), "the index's error, the same value: " .. T.what(err2))
     "##);
 }
 
@@ -2829,7 +3698,7 @@ fn the_preset_databases_reader_interprets_its_format() {
         T.ok(#tabs == 2 and tabs[1].buttons[2].name == "Gate" and tabs[2].knobs[1].name == "Macro 4"
           and tabs[2].knobs[1].default and tabs[2].knobs[2].name == "Wobble" and tabs[2].buttons[1].name == "MacroBtn 3")
         local none, why = P.expansion("Omega")
-        T.ok(none == nil and why == "the index has no expansion 'Omega'", tostring(why))
+        T.ok(none == nil and T.is(why, "not_found", "the index has no expansion 'Omega'"), T.what(why))
         local reads = table.concat(S.presetReads, " ")
         T.ok(reads == "data/index.json data/expansions/alpha.json", reads)
     "##);
@@ -2841,55 +3710,54 @@ fn the_preset_databases_reader_interprets_its_format() {
 /// first in the expansion Avenger was last known in, then in the whole catalog, where it also has
 /// to stand out from every other name by 0.05; a name that begins with a catalog name and goes on,
 /// and "Init Preset", are not in it. A name in several expansions is placed in the one Avenger was
-/// last known in, and otherwise names them, the marker before the list. Preset info says where the
-/// preset is, its oscillators and its macros, each part marked.
+/// last known in, and otherwise names them. Preset info says where the preset is, its oscillators
+/// and its macros, plainly (the maintainer's decision of 2026-10-26).
 #[test]
-fn preset_info_places_the_name_read_in_the_catalog_and_marks_what_the_database_says() {
+fn preset_info_places_the_name_read_in_the_catalog_and_says_what_the_database_has() {
     run_mac(r##"
         local S = T.S
         T.presets()
         local header = T.avengerAt80("AR Band Pass Slide")
-        local band = "AR Band Pass Slide. Expansion Alpha, category Arp, 1 of 2, from the database. 3 oscillators, "
-          .. "from the database: Arp, OSC 2, Lead. Macros, from the database: Tone, Macro 2, Drive; buttons: +12, MacroBtn 2"
+        local band = "AR Band Pass Slide. Expansion Alpha, category Arp, 1 of 2. 3 oscillators: Arp, OSC 2, Lead. "
+          .. "Macros: Tone, Macro 2, Drive; buttons: +12, MacroBtn 2"
         T.ok(T.info(header, "AR Band Pass Slide") == band, T.said())
         T.ok(T.info(header, "ar band pass slide") == band, T.said())
         T.ok(T.info(header, "AR Bond Pess Slide") == "AR Band Pass Slide, from the database"
           .. string.sub(band, #"AR Band Pass Slide" + 1), T.said())
         T.ok(T.count("[avenger] 'Preset info': read 'AR Bond Pess Slide' — Alpha 1 of 6 (by similarity 0.89)") == 1, T.dump())
-        T.ok(T.info(header, "LD Palm's Lead 1") == "LD Palm's Lead 1. Expansion Alpha, category Leads, 1 of 1, from the "
-          .. "database. 2 oscillators, from the database: Lead, Sub. Macros, from the database: Glide, Macro 2, Macro 3; "
-          .. "buttons: MacroBtn 1, MacroBtn 2", T.said())
-        T.ok(T.info(header, "AR Deep Arp") == "AR Deep Arp. Expansion Alpha, category Arp, 2 of 2, from the database. "
-          .. "1 oscillator, from the database: One Osc. 2 macro tabs, from the database. Tab 1: Cut, Res, Env; buttons: "
-          .. "Hold, Gate. Tab 2: Macro 4, Wobble, Macro 6; buttons: MacroBtn 3, MacroBtn 4", T.said())
-        T.ok(T.info(header, "PD  Soft Pad") == "PD Soft Pad. Expansion Beta, category Pads, 1 of 1, from the database. "
-          .. "1 oscillator, from the database: Soft. Macros, from the database: Air, Macro 2, Macro 3; buttons: "
-          .. "MacroBtn 1, MacroBtn 2", T.said())
-        T.ok(T.starts(T.info(header, "pl üsch"), "PL Üsch. Expansion Gamma, category Plucked, 1 of 1, from the database"), T.said())
+        T.ok(T.info(header, "LD Palm's Lead 1") == "LD Palm's Lead 1. Expansion Alpha, category Leads, 1 of 1. "
+          .. "2 oscillators: Lead, Sub. Macros: Glide, Macro 2, Macro 3; buttons: MacroBtn 1, MacroBtn 2", T.said())
+        T.ok(T.info(header, "AR Deep Arp") == "AR Deep Arp. Expansion Alpha, category Arp, 2 of 2. 1 oscillator: One Osc. "
+          .. "2 macro tabs. Tab 1: Cut, Res, Env; buttons: Hold, Gate. Tab 2: Macro 4, Wobble, Macro 6; buttons: "
+          .. "MacroBtn 3, MacroBtn 4", T.said())
+        T.ok(T.info(header, "PD  Soft Pad") == "PD Soft Pad. Expansion Beta, category Pads, 1 of 1. 1 oscillator: Soft. "
+          .. "Macros: Air, Macro 2, Macro 3; buttons: MacroBtn 1, MacroBtn 2", T.said())
+        T.ok(T.starts(T.info(header, "pl üsch"), "PL Üsch. Expansion Gamma, category Plucked, 1 of 1. "), T.said())
         -- Not in the catalog: somebody's own variant, and Avenger's blank preset.
         T.ok(T.info(header, "BA Deep Sub mine") == "BA Deep Sub mine, not in the database", T.said())
         T.ok(T.count("read 'BA Deep Sub mine' — a name of its own that begins with 'BA Deep Sub'") == 1, T.dump())
         T.ok(T.info(header, "Init Preset") == "Init Preset, not in the database", T.said())
         -- In three expansions, with none known: named, not placed.
-        T.ok(T.info(header, "BA Deep Sub") == "BA Deep Sub, in 3 expansions, from the database: Alpha, Beta and Gamma", T.said())
+        T.ok(T.info(header, "BA Deep Sub") == "BA Deep Sub, in 3 expansions: Alpha, Beta and Gamma", T.said())
         -- Known to be in Beta: placed there.
         T.info(header, "SQ Feel It")
-        T.ok(T.starts(T.info(header, "BA Deep Sub"), "BA Deep Sub. Expansion Beta, category Bass, 1 of 1, from the database. "), T.said())
-        -- Nothing read: the position the last read placed, marked.
+        T.ok(T.starts(T.info(header, "BA Deep Sub"), "BA Deep Sub. Expansion Beta, category Bass, 1 of 1. "), T.said())
+        -- Nothing read: the position the last read placed — its name marked, the database's guess
+        -- for the preset shown, and what it has on that preset plain.
         T.ok(T.starts(T.info(header, nil), "the preset name cannot be read now; BA Deep Sub, from the "
-          .. "database. Expansion Beta, category Bass, 1 of 1, from the database. "), T.said())
+          .. "database. Expansion Beta, category Bass, 1 of 1. "), T.said())
         -- One case apart from Alpha's "BA Reese": exact is Gamma's; any case is both.
-        T.ok(T.starts(T.info(header, "Ba Reese"), "Ba Reese. Expansion Gamma, category Bass, 1 of 2, from the database. "), T.said())
+        T.ok(T.starts(T.info(header, "Ba Reese"), "Ba Reese. Expansion Gamma, category Bass, 1 of 2. "), T.said())
         T.info(header, "Init Preset")
-        T.ok(T.info(header, "BA REESE") == "BA Reese, in 2 expansions, from the database: Alpha and Gamma", T.said())
+        T.ok(T.info(header, "BA REESE") == "BA Reese, in 2 expansions: Alpha and Gamma", T.said())
         T.ok(T.info(header, nil) == "the preset name cannot be read now", T.said())
         -- A name the catalog does not have, as like three of its names as like each: none of them.
         T.ok(T.info(header, "LD Lead 4") == "LD Lead 4, not in the database", T.said())
         T.ok(T.count("[avenger] 'Preset info': read 'LD Lead 4' — not in the catalog: 'LD Lead 1' (0.89) is no "
           .. "closer than another name (0.89)") == 1, T.dump())
-        -- Found by similarity, and in three expansions: each part marked.
-        T.ok(T.info(header, "BA Dcep Sub") == "BA Deep Sub, from the database, in 3 expansions, from the database: "
-          .. "Alpha, Beta and Gamma", T.said())
+        -- Found by similarity, and in three expansions: the name marked, the expansions plain.
+        T.ok(T.info(header, "BA Dcep Sub") == "BA Deep Sub, from the database, in 3 expansions: Alpha, Beta and Gamma",
+          T.said())
         -- A poor read like names in two expansions: over the whole catalog, the one it is clearly
         -- closer to; in the expansion Avenger was last known in, that one's, by the threshold alone.
         T.ok(T.starts(T.info(header, "PD Sarm Pad"), "PD Warm Pad, from the database. Expansion Alpha, category Pads, "), T.said())
@@ -2906,8 +3774,8 @@ fn preset_info_places_the_name_read_in_the_catalog_and_marks_what_the_database_s
         for k, v in pairs(T.FIXTURE) do if k ~= "data/expansions/gamma.json" then files[k] = v end end
         T.presets(files)
         local header = T.avengerAt80("PL Üsch")
-        T.ok(T.info(header, "PL Üsch") == "PL Üsch. Expansion Gamma, from the database; its categories, oscillators "
-          .. "and macros cannot be read from it", T.said())
+        T.ok(T.info(header, "PL Üsch") == "PL Üsch. Expansion Gamma; its categories, oscillators and macros cannot be "
+          .. "read from it", T.said())
         T.ok(T.count("[avenger] 'Preset info': Gamma's file cannot be read: data/expansions/gamma.json cannot be read") == 1, T.dump())
     "##);
     run_mac(r##"
@@ -2919,8 +3787,53 @@ fn preset_info_places_the_name_read_in_the_catalog_and_marks_what_the_database_s
         T.presets({ ["data/index.json"] = '{"format":1,"exported":"2026-09-26 18:57","factoryStandard":[],'
           .. '"expansions":[' .. table.concat(rows, ",") .. ']}' })
         local header = T.avengerAt80("PD Everywhere")
-        T.ok(T.info(header, "PD Everywhere") == "PD Everywhere, in 7 expansions, from the database: E1, E2, E3, E4, E5 "
-          .. "and 2 more", T.said())
+        T.ok(T.info(header, "PD Everywhere") == "PD Everywhere, in 7 expansions: E1, E2, E3, E4, E5 and 2 more", T.said())
+    "##);
+}
+
+/// The maintainer's decision of 2026-10-26, in place of 2026-09-28's mark on everything not read
+/// off the screen: what the database has on a preset placed by its words is said with no "from
+/// the database" anywhere in a Preset info — its expansion, category, oscillators and macros, one
+/// macro tab or two, and the expansions a name is in. The mark stays after each name the database
+/// put where the screen's read is not, once per such name: a read taken for a catalog name by
+/// similarity, the last position's name where Preset info reads nothing, the neighbour where a
+/// step reads nothing after its click, and the neighbour beside a read that disagrees with it.
+#[test]
+fn the_databases_values_are_said_plainly_and_only_its_guesses_are_marked() {
+    run_mac(r##"
+        local S = T.S
+        T.presets()
+        local header = T.avengerAt80("AR Band Pass Slide")
+        local function marks(said)
+          local n = 0
+          for _ in string.gmatch(said, "from the database") do n += 1 end
+          return n
+        end
+        -- Read by their words: no mark, with one macro tab or two, and in several expansions.
+        for _, name in ipairs({ "AR Band Pass Slide", "AR Deep Arp", "LD Palm's Lead 1", "PD Soft Pad", "PL Üsch" }) do
+          local said = T.info(header, name)
+          T.ok(marks(said) == 0 and string.find(said, ". Expansion ", 1, true) ~= nil
+            and string.find(said, " oscillator", 1, true) ~= nil, said)
+        end
+        T.info(header, "Init Preset")
+        local several = T.info(header, "BA Deep Sub")
+        T.ok(several == "BA Deep Sub, in 3 expansions: Alpha, Beta and Gamma", several)
+        -- A read the database took for a catalog name by similarity: that name marked, once.
+        local fuzzy = T.info(header, "AR Bond Pess Slide")
+        T.ok(marks(fuzzy) == 1 and T.starts(fuzzy, "AR Band Pass Slide, from the database. Expansion Alpha, "), fuzzy)
+        T.info(header, "Init Preset")
+        several = T.info(header, "BA Dcep Sub")
+        T.ok(marks(several) == 1 and T.starts(several, "BA Deep Sub, from the database, in 3 expansions: "), several)
+        -- Nothing read: the last position's name marked, once, and the rest plain.
+        T.info(header, "AR Deep Arp")
+        local kept = T.info(header, nil)
+        T.ok(marks(kept) == 1 and T.starts(kept, "the preset name cannot be read now; AR Deep Arp, from the database. "
+          .. "Expansion Alpha, category Arp, 2 of 2. 1 oscillator: One Osc. 2 macro tabs. Tab 1: "), kept)
+        -- ◀ and ▶: the neighbour read as it stands, plain; the neighbour where nothing was read
+        -- after the click, and beside a read that disagrees, marked.
+        T.ok(T.step(header, 3, "AR Band Pass Slide", "AR Deep Arp") == "AR Deep Arp", T.said())
+        T.ok(T.step(header, 3, "AR Deep Arp", nil) == "BA Deep Sub, from the database", T.said())
+        T.ok(T.step(header, 3, "PD Warm Pad", "PD Soft Pad") == "PD Soft Pad; LD Palm's Lead 1, from the database", T.said())
     "##);
 }
 
@@ -2958,7 +3871,7 @@ fn previous_and_next_say_what_was_read_and_the_databases_neighbour_marked_when_i
         T.ok(T.count("the database's neighbour: none, BA Deep Sub is at the start of its expansion") == 1, T.dump())
         -- Unchanged on screen: said so, and the neighbour the database expected.
         T.ok(T.step(header, 3, "AR Band Pass Slide", "AR Band Pass Slide")
-          == "AR Band Pass Slide, unchanged; AR Deep Arp, from the database", T.said())
+          == "AR Band Pass Slide, still in VPS Avenger; AR Deep Arp, from the database", T.said())
         -- A name the catalog does not have: as read, and the neighbour.
         T.ok(T.step(header, 3, "AR Band Pass Slide", "Zzz Custom Thing") == "Zzz Custom Thing; AR Deep Arp, from the database", T.said())
         -- ... and with no position after it, the next step has no neighbour to add.
@@ -2986,12 +3899,14 @@ fn a_step_says_the_screens_words_where_they_disagree_with_the_databases_neighbou
         -- A swallowed click, the name read poorly the same way before and after: placed on LD Lead 1
         -- before the click, and the screen then says it did not move — LD Lead 2, as like the read
         -- as it is, is only what the database expected.
-        T.ok(T.step(header, 3, "LD Laed 1", "LD Laed 1") == "LD Laed 1, unchanged; LD Lead 2, from the database", T.said())
+        T.ok(T.step(header, 3, "LD Laed 1", "LD Laed 1") == "LD Laed 1, still in VPS Avenger; LD Lead 2, from the database",
+          T.said())
         T.ok(T.count("[avenger] 'Next preset': read 'LD Laed 1', as before the click — Delta 1 of 3 (by similarity "
           .. "0.89, said as read); not the database's neighbour 'LD Lead 2'") == 1, T.dump())
         -- Even when the unchanged read is as like the neighbour as like the name it was placed on
         -- (in the known expansion the first of equals, LD Lead 1).
-        T.ok(T.step(header, 3, "LD Lead 4", "LD Lead 4") == "LD Lead 4, unchanged; LD Lead 2, from the database", T.said())
+        T.ok(T.step(header, 3, "LD Lead 4", "LD Lead 4") == "LD Lead 4, still in VPS Avenger; LD Lead 2, from the database",
+          T.said())
         -- The name after the neighbour, read poorly: closer to LD Lead 3 than to the expected LD Lead
         -- 1 — as read, then the neighbour; and no position after it.
         T.ok(T.step(header, 2, "LD Lead 2", "LD Laed 3") == "LD Laed 3; LD Lead 1, from the database", T.said())
@@ -3004,9 +3919,53 @@ fn a_step_says_the_screens_words_where_they_disagree_with_the_databases_neighbou
         T.ok(T.count("the database's neighbour: none, LD Palm's Lead 1 is at the end of its expansion") == 1, T.dump())
         T.ok(T.step(header, 2, nil, nil) == "the preset name cannot be read now", T.said())
         -- Read unchanged there, it stays where it was: the step back has its neighbour.
-        T.ok(T.step(header, 3, "LD Palm's Lead 1", "LD Palm's Lead 1") == "LD Palm's Lead 1, unchanged", T.said())
+        T.ok(T.step(header, 3, "LD Palm's Lead 1", "LD Palm's Lead 1") == "LD Palm's Lead 1, still in VPS Avenger",
+          T.said())
         T.ok(T.step(header, 2, nil, "PD Warm Pad") == "PD Warm Pad", T.said())
         T.ok(T.count("read 'PD Warm Pad', the database's neighbour exactly") == 1, T.dump())
+    "##);
+}
+
+/// The ring's ▶ from a name read in another case than the catalog's (the Windows session of
+/// 2026-11-11: 'VC find Me (female)', Euro Rave 90s 1's 137th): the name read after the click in the
+/// catalog's case, 'VC Find Me (female)', is the name before it — no change, though it is a catalog
+/// name, which counts at its first reading — and the watch goes on until Avenger shows the next one,
+/// the database's neighbour, said as it is and nothing else (the maintainer's decision of 2026-11-13,
+/// A7: until 0.18 that read was taken for the step's, and the preset Avenger had left was said).
+/// Without the database the same text alone is no change: the stage-1 watch as it was.
+#[test]
+fn the_rings_step_takes_the_name_before_read_in_another_case_for_no_change() {
+    run_mac(r##"
+        local S = T.S
+        T.presets(T.catalogOf({ { "Euro Rave 90s 1", { { "VC Find A Reason (female)" }, { "VC Find Me (female)" },
+          { "VC Itopia Pads" } }, "Voice" } }))
+        local header = T.avengerAt80("VC find Me (female)")
+        local function step(before, answers)
+          T.nameIs(before)
+          local said = #S.speech
+          T.pressAt(header, 3)
+          local i = 0
+          for _ = 1, 25 do
+            T.run(150)
+            local r = T.lastRead("vps-avenger name")
+            if r and not r.answered then
+              i += 1
+              T.answer(r, T.nameRead(answers[math.min(i, #answers)]))
+            end
+          end
+          T.ok(#S.speech == said + 1, "one thing said per step: " .. T.said(said + 1))
+          return T.lastSaid()
+        end
+        T.ok(step("VC find Me (female)", { "VC Find Me (female)", "VC Find Me (female)", "VC Itopia Pads" })
+          == "VC Itopia Pads", T.said())
+        T.ok(T.count("read 'VC Itopia Pads', the database's neighbour exactly") == 1, T.dump())
+        -- Read again in another case to the watch's bound: the name, still in VPS Avenger.
+        T.ok(step("VC Itopia Pads", { "VC itopia pads" }) == "VC Itopia Pads, still in VPS Avenger", T.said())
+    "##);
+    run_mac(r##"
+        local S = T.S
+        local header = T.avengerAt80("VC find Me (female)")
+        T.ok(T.step(header, 3, "VC find Me (female)", "VC Find Me (female)") == "VC Find Me (female)", T.said())
     "##);
 }
 
@@ -3015,7 +3974,8 @@ fn a_step_says_the_screens_words_where_they_disagree_with_the_databases_neighbou
 /// by another press decides nothing: its neighbour is never said, and the position is the later
 /// step's — and a press made before the step before it has seen its name change has no neighbour
 /// when it reads the name that step started from. After Save preset as and Load preset the name
-/// is the user's own until a step shows another, and is not looked for by similarity.
+/// is the user's own until a step shows another, and is not looked for by similarity; ▶ on it is
+/// clicked all the same, and a name that stays is said "<name>, still in VPS Avenger".
 #[test]
 fn the_databases_position_is_forgotten_when_the_preset_may_have_changed() {
     run_mac(r##"
@@ -3027,7 +3987,7 @@ fn the_databases_position_is_forgotten_when_the_preset_may_have_changed() {
         T.ok(T.count("[avenger] the database's position (Alpha 2 of 6) is forgotten: Load preset chosen") == 1, T.dump())
         T.ok(T.info(header, nil) == "the preset name cannot be read now", T.said())
         T.info(header, "AR Deep Arp")
-        T.pressAt(header, 10)
+        T.pressAt(header, 9)
         T.ok(T.lastSaid() == "Redo list, activated", T.said())
         T.ok(T.count("is forgotten: the redo list opened") == 1, T.dump())
         T.run(3000)
@@ -3091,11 +4051,16 @@ fn the_databases_position_is_forgotten_when_the_preset_may_have_changed() {
         local header = T.avengerAt80("AR Band Pass Slide")
         -- After Save preset as, Avenger shows the name the user typed: a catalog name like it is a
         -- coincidence, so it is looked up as the same words only — until a step shows another name.
-        T.choose(header, 7, 490, 116, 192, 96)
+        T.choose(header, 6, 490, 116, 192, 96)
         T.ok(T.info(header, "AR Bond Pess Slide") == "AR Bond Pess Slide, not in the database", T.said())
         T.ok(T.count("read 'AR Bond Pess Slide' — not in the catalog as it stands — after Load or Save as, not "
           .. "looked for by similarity") == 1, T.dump())
-        T.ok(T.step(header, 3, "AR Bond Pess Slide", "AR Bond Pess Slide") == "AR Bond Pess Slide, unchanged", T.said())
+        -- ▶ on it is clicked — the module refuses nothing after a Save as (the developer's Mac test of
+        -- 2026-11-11, where Avenger did not step from the file just saved) — and what was read said.
+        local clicks = #S.clicks
+        T.ok(T.step(header, 3, "AR Bond Pess Slide", "AR Bond Pess Slide") == "AR Bond Pess Slide, still in VPS Avenger",
+          T.said())
+        T.ok(#S.clicks == clicks + 1 and T.clickAt() == "469,106", "▶ clicked once: " .. T.clickAt())
         T.ok(T.step(header, 3, "AR Bond Pess Slide", "AR Deap Arp") == "AR Deep Arp, from the database", T.said())
         T.ok(T.starts(T.info(header, "AR Bond Pess Slide"), "AR Band Pass Slide, from the database. Expansion Alpha, "), T.said())
         -- Load preset alike.
@@ -3197,7 +4162,9 @@ fn previous_and_next_are_unavailable_on_init_preset_and_a_press_clicks_nothing()
         T.pressAt(header, 3)
         T.ok(T.lastSaid() == refused("Next preset"), T.said())
         T.choose(header, 4, 490, 116, 192, 96)
-        T.ok(T.count("[menu item] 'VPS Avenger': 'Load preset' chosen") == 1, T.dump())
+        -- Clicked at its point 180 ms after MENU, with no menu test (main.luau, "Load preset and Save
+        -- preset as").
+        T.ok(T.count("[avenger] 'Load preset': at its item (509,135) the plug-in's window is drawn") == 1, T.dump())
         T.ok(tabFrom("Previous preset") == "Next preset" and T.lastSaid() == "Next preset, button", T.said())
         clicks = #S.clicks
         T.pressAt(header, 3)
@@ -3240,7 +4207,7 @@ fn undo_the_redo_list_and_a_late_read_out_answer_leave_no_claim_of_init_preset()
         end
         T.ok(previous() == "Previous preset, unavailable on Init Preset, button", T.said())
         local clicks = #S.clicks
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(#S.clicks == clicks + 1 and T.clickAt() == "586,106" and S.clicks[#S.clicks].button == nil,
           "UNDO: " .. T.clickAt())
         T.ok(T.lastSaid() == "Undo, activated" and T.count("[avenger] 'Undo': clicking (586,106)") == 1, T.said())
@@ -3248,7 +4215,7 @@ fn undo_the_redo_list_and_a_late_read_out_answer_leave_no_claim_of_init_preset()
         -- Init Preset read again by a press, then the redo list opened and closed.
         T.pressAt(header, 3)
         T.ok(previous() == "Previous preset, unavailable on Init Preset, button", T.said())
-        T.pressAt(header, 9)
+        T.pressAt(header, 8)
         T.ok(T.clickAt() == "586,106" and S.clicks[#S.clicks].button == "right", "UNDO, right: " .. T.clickAt())
         T.ok(T.lastSaid() == "Redo list, activated", T.said())
         T.popup(320, 586, 110, 150, 200)
@@ -3373,7 +4340,188 @@ fn avenger_in_an_ableton_live_window_on_a_mac() {
         T.ok(T.count("panel of 'VPS Avenger/1-MIDI' id=51 at 0,16 1394x898 from its content origin, identify=true") == 1, T.dump())
         T.ok(T.count("(+0.0,+0.0) and (+0.0,+0.0) from where the table puts them with Avenger's corner at the panel's -2,+2") == 1, T.dump())
         -- Undo: 298 + 488 = 786, 218 + 22.4 -> 240.
-        T.pressAt(header, 8)
+        T.pressAt(header, 7)
         T.ok(T.clickAt() == "786,240", T.clickAt())
+    "##);
+}
+
+// ---------------------------------------------------------------------------------------------
+// VPS Avenger 0.16 (the second Windows session and the developer's Mac test of 2026-10-31, and the
+// maintainer's decisions of that day).
+// ---------------------------------------------------------------------------------------------
+
+/// D5: on Avenger's own window the display factor is 1 where nothing on the desktop is scaled — the
+/// window's monitor at 100 % and the system's DPI 96 (host.screen.scaling, both 1) — and then the
+/// existing panel rule takes the zoom from the header's size: the second Windows session's MENU and
+/// UNDO 3 px left (a header of about 1.5895, 0.67 % from 80 %), its zoom field never read, is
+/// "80 % (seen)", factor 1.6000; Undo clicks at the table's point, Zoom says 80 percent and Left opens
+/// the list from the zoom field. With the zoom field unread, the band's words left of the preset's
+/// name are said once (avw2-verified, A3's 1a). A desktop scaled to 125 % leaves the display factor
+/// unknown, as before, and says what the scaling was; so does a monitor at 100 % on a system whose
+/// DPI is 144.
+#[test]
+fn on_windows_a_display_scaled_nowhere_gives_the_zoom_from_the_headers_size() {
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1)
+        S.scaling = { scale = 1, system = 1 }
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 1.6, false, { -3, -1 }))
+        T.event()
+        T.ok(header.active, T.dump())
+        -- Both comparisons: against the own window's corner (-2, -2), and against the child's corner.
+        T.ok(T.count("(-3.0,-1.0) and (-3.0,-1.0) from where the table puts them with Avenger's corner at the panel's "
+          .. "-2,-2, (-5.0,-3.0) and (-5.0,-3.0) with it at +0,+0") == 1, T.dump())
+        T.ok(T.count("zoom 80 % (seen from the header's size, not read), factor 1.6000, display factor 1.00 (the "
+          .. "display's scaling 1.00, the system's 1.00)") == 1, T.dump())
+        T.ok(S.scalingAsked[#S.scalingAsked] == 70, "asked of Avenger's own window: " .. tostring(S.scalingAsked[#S.scalingAsked]))
+        T.ok(T.count("the zoom field was not read — left of the preset's name the band reads nothing") == 1, T.dump())
+        T.run(400)
+        T.ok(header.controls[9].text(header) == "80 percent", tostring(header.controls[9].text(header)))
+        -- Undo at 1.6: 248 + 488 = 736, 60 + 22.4 -> 82.
+        T.pressAt(header, 7)
+        T.ok(T.clickAt() == "736,82", T.clickAt())
+        -- Left: 75 %, the list opened from the zoom field, 248 + 33.6 -> 282, 82.
+        T.stepAt(header, 9, -1)
+        T.ok(T.clickAt() == "282,82", T.clickAt())
+    "##);
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1)
+        S.scaling = { scale = 1, system = 1 }
+        local header = T.avenger()
+        -- The zoom field read as "8096": no zoom; the line says what the band read there.
+        local reading = T.header(248, 60, 1.6, false)
+        table.insert(reading.words, 1, { text = "8096", x = 267.2, y = 75.2, w = 28.8, h = 14.4 })
+        T.answer(T.lastRead("vps-avenger header"), reading)
+        T.event()
+        T.ok(header.active, T.dump())
+        T.ok(T.count("the zoom field was not read — left of the preset's name the band reads \"8096\" at 282,82 (29x14)")
+          == 1, T.dump())
+    "##);
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1.25)
+        S.scaling = { scale = 1.25, system = 1 }
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 2, false))
+        T.event()
+        T.ok(header.active)
+        T.ok(T.count("zoom not known (the display factor is not known — the display's scaling 1.25, the system's 1.00, "
+          .. "not both 1 — and the zoom field was not read), factor 2.0000 from the header's size") == 1, T.dump())
+        T.ok(header.controls[9].text(header) == "cannot be read now")
+    "##);
+    // The window's monitor at 100 % and the system's DPI 144 (the review of 0.16, its finding 4): not
+    // both 1, so no display factor — a window drawn at the system's DPI would be drawn at 1.5 there —
+    // and the zoom not guessed from the header's size.
+    run(r##"
+        local S = T.S
+        T.onWindows(80, 1)
+        S.scaling = { scale = 1, system = 1.5 }
+        local header = T.avenger()
+        T.answer(T.lastRead("vps-avenger header"), T.header(248, 60, 1.6, false))
+        T.event()
+        T.ok(header.active)
+        T.ok(T.count("zoom not known (the display factor is not known — the display's scaling 1.00, the system's 1.50, "
+          .. "not both 1 — and the zoom field was not read), factor 1.6000 from the header's size") == 1, T.dump())
+        T.ok(T.count("zoom 80 % (seen") == 0, T.dump())
+        T.ok(header.controls[9].text(header) == "cannot be read now")
+    "##);
+}
+
+/// F7: Avenger's loading bar in the name's field — a fill of (183, 213, 255) from the left, pure black
+/// right of it — is no name, however a recogniser reads it: the picture the name is read off shows
+/// the bar, no text is read off it, and the reading counts as one that is never a name. A step says
+/// the name read once the bar has gone. A reading only in boxes PaddleOCR guessed ("PY", read twice
+/// alike in the developer's Mac test of 2026-10-31 and said as the preset) is no name either, unless
+/// the database has it as it stands.
+#[test]
+fn a_step_does_not_take_avengers_loading_bar_even_read_twice_alike() {
+    for variant in ["bar", "approx"] {
+        let s = r##"
+            local S = T.S
+            local header = T.avengerAt80("AR Catch Me")
+            -- The name's field at 80 %: 152,95 to 440,119.
+            local function bar(to)
+              S.picture = { bg = { 21, 23, 30 }, shapes = {
+                { kind = "rect", x1 = 152, y1 = 95, x2 = to, y2 = 119, c = { 183, 213, 255 } },
+                { kind = "rect", x1 = to, y1 = 95, x2 = 440, y2 = 119, c = { 0, 0, 0 } } } }
+            end
+            local said = #S.speech
+            if "@V@" == "bar" then bar(300) end
+            T.pressAt(header, 3)
+            local asked = 0
+            for i = 1, 25 do
+              T.run(150)
+              if "@V@" == "bar" and i == 6 then S.picture = { bg = { 21, 23, 30 }, shapes = {} } end
+              local r = T.lastRead("vps-avenger name")
+              if r and not r.answered then
+                asked += 1
+                if "@V@" == "approx" and asked <= 2 then
+                  T.answer(r, { status = "text", text = "PY", words = { { text = "PY", x = 152, y = 95, w = 288, h = 24,
+                    approx = true } } })
+                else
+                  T.answer(r, T.nameRead("MU Turn"))
+                end
+              end
+            end
+            T.ok(#S.speech == said + 1 and T.lastSaid() == "MU Turn", T.said(said + 1))
+            T.ok(T.count("-> PY") == 0 and T.count("'PY'") <= 1, T.dump())
+            if "@V@" == "bar" then
+              T.ok(T.count("the name's field shows VPS Avenger's loading bar (its left end 100 % the bar's blue, its right "
+                .. "end 100 % black) — a reading, and no name") == 1, T.dump())
+            else
+              T.ok(T.count("'PY' was read only in boxes the recogniser guessed, and is no catalog name as it stands — not "
+                .. "taken for the name") == 1, T.dump())
+            end
+        "##;
+        run_mac(&s.replace("@V@", variant));
+    }
+}
+
+/// A bar nearly full has a blue right end — the right end's black alone would miss it — and is the
+/// bar by its left end; still shown at the watch's bound, nothing is taken for the name.
+#[test]
+fn a_bar_near_full_is_still_loading() {
+    run_mac(r##"
+        local S = T.S
+        local header = T.avengerAt80("AR Catch Me")
+        S.picture = { bg = { 21, 23, 30 }, shapes = {
+          { kind = "rect", x1 = 152, y1 = 95, x2 = 436, y2 = 119, c = { 183, 213, 255 } },
+          { kind = "rect", x1 = 436, y1 = 95, x2 = 440, y2 = 119, c = { 0, 0, 0 } } } }
+        local said = #S.speech
+        T.pressAt(header, 3)
+        T.nameReads("MU Turn")
+        T.ok(T.lastRead("vps-avenger name") == nil, "no name read off the bar")
+        T.ok(T.count("its left end 100 % the bar's blue, its right end 50 % black") == 1, T.dump())
+        T.ok(T.count("'Next preset': VPS Avenger still shows its loading bar at the bound — no name taken") == 1, T.dump())
+        T.ok(T.lastSaid() == "the preset name cannot be read now", T.said(said + 1))
+    "##);
+}
+
+/// The Preset read-out says no name a recogniser only guessed (the reading the runtime hands an OCR
+/// button's `value` since 0.16.2): "cannot be read now", and the name is not noted; a catalog name
+/// as it stands is a name however it was read. A lone bullet word before a name is no part of it
+/// (avw2-verified, A6), said once in the log: "o VO Hey Mr Robo" is "VO Hey Mr Robo"; "0 dB Lead"
+/// keeps its zero, "oVO" its o.
+#[test]
+fn the_preset_read_out_says_no_guessed_name_and_drops_a_lone_bullet() {
+    run_mac(r##"
+        local S = T.S
+        T.presets()
+        local header = T.avengerAt80("LD Lead 1")
+        local value = header.controls[1].value
+        local function guessed(text) return { status = "text", text = text, words = { { text = text, approx = true } } } end
+        T.ok(value(header, "PY", guessed("PY")) == "cannot be read now", "a guessed name")
+        T.ok(T.count("[avenger] 'Preset': 'PY' was read only in boxes the recogniser guessed") == 1, T.dump())
+        T.ok(value(header, "LD Lead 2", guessed("LD Lead 2")) == "LD Lead 2", "a catalog name, however read")
+        T.ok(value(header, "o LD Lead 3", T.nameRead("o LD Lead 3")) == "LD Lead 3", "a bullet dropped")
+        T.ok(value(header, "o LD Lead 3", T.nameRead("o LD Lead 3")) == "LD Lead 3", "again")
+        T.ok(T.count("[avenger] the name read 'o LD Lead 3' begins with a lone 'o' — taken as 'LD Lead 3'") == 1, T.dump())
+        local R = S.included["modules/vps-avenger/src/read/ocr.luau"][1]
+        for _, c in ipairs({ { "o VO Hey Mr Robo", "VO Hey Mr Robo" }, { "• Soft Pad", "Soft Pad" }, { "Init Preset", "Init Preset" },
+          { "0 dB Lead", "0 dB Lead" }, { "oVO", "oVO" }, { "° Bass", "Bass" }, { "* Arp", "Arp" } }) do
+          T.ok(R.presetName(c[1]) == c[2], c[1] .. " -> " .. tostring(R.presetName(c[1])))
+        end
     "##);
 }

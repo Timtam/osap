@@ -42,8 +42,11 @@ T.PAGE = { id = 4000, title = "Click helper", class = "wxWindowNR", own = true,
   bounds = { x = 900, y = 100, w = 520, h = 640 }, client = { x = 908, y = 130, w = 504, h = 602 } }
 
 -- host.gui.webview: the page, described once. `show` answers the page's `answers` in turn, and
--- when they run out "not ready yet" until the page has loaded (T.ready), true after; accepted
--- with focus, the page is in front. Declined, it is shown and the window in front stays.
+-- when they run out `not_ready` ("not ready yet") until the page has loaded (T.ready), true after;
+-- accepted with focus, the page is in front. Declined (`refused`), it is shown and the window in
+-- front stays — or, with `hidden = true` beside the answer, hidden again, as the host hides a
+-- declined page where it would be over the rectangle to avoid (gui.md). A scenario's answers are
+-- what the host answers: `true`, `true, err` or `false, err`.
 S.pg = { shows = {}, hides = 0, posts = {}, answers = {}, shown = false, prepares = 0, ready = false,
   prepareAnswers = {} }
 rawset(T.host, "gui", T.strict("host.gui", {
@@ -55,8 +58,12 @@ rawset(T.host, "gui", T.strict("host.gui", {
       assert(self == p, "page:show is a method")
       st.shows[#st.shows + 1] = { focus = o and o.focus, avoid = o and o.avoid }
       S.order[#S.order + 1] = "show"
-      local a = table.remove(st.answers, 1) or (st.ready and { true } or { false, "not ready yet" })
-      if a[1] or a[2] == "declined by the system" then
+      local a = table.remove(st.answers, 1) or (st.ready and { true } or { false, T.E("not_ready", "not ready yet") })
+      if a.hidden then
+        assert(not a[1] and T.is(a[2], "refused"), "only a declined show is hidden again")
+        st.shown = false
+        p.window = T.PAGE.id
+      elseif a[1] or T.is(a[2], "refused") then
         st.shown = true
         p.window = T.PAGE.id
       end
@@ -83,7 +90,7 @@ rawset(T.host, "gui", T.strict("host.gui", {
       local a = table.remove(st.prepareAnswers, 1)
       if a then return a[1], a[2] end
       if st.ready then return true end
-      return false, "not ready yet"
+      return false, T.E("not_ready", "not ready yet")
     end
     function p.isShown(self) return st.shown end
     function p.focus(self) return st.shown end
@@ -175,17 +182,21 @@ function T.key()
   S.epoch += 1
   ran("hotkey", fn)
 end
--- The page sends `m`; the page has loaded; the page's window goes ("user" or "failed").
+-- The page sends `m`; the page has loaded; the page's window goes ("user" alone, or "failed" with
+-- the host's error value beside it, as onClose(how, err) has them).
 function T.msg(m) ran("page message", S.pageOpts.onMessage, m) end
 function T.ready()
   S.pg.ready = true
   ran("page ready", S.pageOpts.onReady)
 end
-function T.closed(why) ran("page close", S.pageOpts.onClose, why) end
+function T.closed(how)
+  ran("page close", S.pageOpts.onClose, how, how == "failed" and T.E("failed", "the page failed") or nil)
+end
 
 -- The read asked last, answered through the module's mailbox: `rows` are { text, y } of the rows
--- read, 16 high (none: nothing read there), or `failed` names why it could not be read.
-function T.answer(rows, failed)
+-- read, 16 high (none: nothing read there), or `failed` is the message of the error value it could
+-- not be read with, `code` its code (default `failed`).
+function T.answer(rows, failed, code)
   local r = S.reads[#S.reads]
   assert(r and not r.answered, "no read waits")
   r.answered = true
@@ -200,7 +211,7 @@ function T.answer(rows, failed)
   local status = failed and "failed" or (#lines > 0 and "text" or "none")
   ran("answer", r.cb, { x = g[1], y = g[2], w = g[3] - g[1], h = g[4] - g[2], status = status,
     text = table.concat(texts, "\n"), lines = lines, words = words, lang = failed and "" or "en-US",
-    error = failed })
+    error = failed and T.E(code or "failed", failed) or nil })
 end
 
 -- What was said last, and whether it interrupted; the page's status line as it was last posted
@@ -303,7 +314,7 @@ fn notepad_coming_forward_prepares_the_page_until_it_has_loaded() {
         -- Failed: not tried again when Notepad comes forward, and the key builds the page.
         S.pg.ready = false
         T.arrive(T.OTHER)
-        S.pg.prepareAnswers = { { false, "could not be built" } }
+        S.pg.prepareAnswers = { { false, T.E("failed", "could not be built") } }
         T.arrive(T.NOTEPAD)
         T.ok(S.pg.prepares == 3, "prepared once more")
         T.ok(S.logs[#S.logs] == "Page demo: the page was not prepared (could not be built); the key builds it from now on.", S.logs[#S.logs])
@@ -318,7 +329,8 @@ fn notepad_coming_forward_prepares_the_page_until_it_has_loaded() {
 /// The key outside Notepad says where to press it and shows nothing. In Notepad, the first press
 /// builds the page and says so; the page comes once it has loaded, beside Notepad, with the
 /// keyboard, and with Notepad's title posted to it. Pressed in the page, the key goes back:
-/// Notepad asked to the front FIRST, the page hidden after; declined, the page stays.
+/// Notepad asked to the front FIRST, the page hidden after; declined, the page stays. A show
+/// Windows declines names the key; one hidden again, over Notepad, is not said to come by itself.
 #[test]
 fn the_key_shows_the_page_beside_notepad_and_in_the_page_goes_back() {
     run(r##"
@@ -354,12 +366,18 @@ fn the_key_shows_the_page_beside_notepad_and_in_the_page_goes_back() {
         -- is not there; any other reason as the page not coming.
         S.focusAnswer = true
         T.arrive(T.NOTEPAD)
-        S.pg.answers = { { false, "declined by the system" } }
+        S.pg.answers = { { false, T.E("refused", "declined by the system") } }
         T.key()
-        T.ok(T.last() == "Windows did not bring the page to the front; if it does not come by itself, the key brings it.", T.last())
-        S.pg.answers = { { false, "could not be built" } }
+        T.ok(T.last() == "Windows did not bring the page to the front; if it does not come by itself, Ctrl+Shift+Win+Alt+F12 "
+          .. "brings it.", T.last())
+        S.pg.answers = { { false, T.E("failed", "could not be built") } }
         T.key()
         T.ok(T.last() == "The page did not come to the front: could not be built.", T.last())
+        -- Hidden again, over Notepad: it cannot come by itself, and only the key is named.
+        S.pg.answers = { { false, T.E("refused", "declined by the system"), hidden = true } }
+        T.key()
+        T.ok(not S.pg.shown and T.last() == "Windows did not bring the page to the front; Ctrl+Shift+Win+Alt+F12 brings it.",
+          T.last())
     "##);
 }
 
@@ -433,7 +451,7 @@ fn a_button_clicks_once_notepad_is_in_front_and_the_page_comes_back_with_the_lin
         -- A read that failed is said with its reason.
         T.msg({ action = "middle" })
         T.arrive(T.NOTEPAD)
-        T.answer(nil, "the text recogniser has not answered a region for 5 s")
+        T.answer(nil, "the text recogniser has not answered a region for 5 s", "timeout")
         T.ok(T.status() == "Clicked the middle. It could not be read: the text recogniser has not answered a region for 5 s.", T.status())
     "##);
 }
@@ -454,7 +472,7 @@ fn a_covered_point_a_declined_focus_or_another_window_clicks_nothing() {
         T.arrive(T.NOTEPAD)
         T.ok(T.since(from) == "ownsPoint,post result,show", "the result first, then the page: " .. T.since(from))
         T.ok(#S.clicks == 0 and #S.reads == 0, "nothing clicked through a window drawn over it, nothing read")
-        T.ok(S.front == T.PAGE and T.status() == "Something covers Notepad there; nothing was clicked.", T.status())
+        T.ok(S.front == T.PAGE and T.status() == "Something covers Notepad there, or it has closed; nothing was clicked.", T.status())
         S.owns = true
         -- Declined.
         S.focusAnswer = false
@@ -479,7 +497,7 @@ fn a_covered_point_a_declined_focus_or_another_window_clicks_nothing() {
 /// A press that reaches the module while the page is not in front — it waited while the user went
 /// elsewhere — is not acted on, whichever button sent it; a problem the page reports is logged all
 /// the same. A page Windows does not bring back after the click is said through the host's
-/// speech, with the result, and logged; the page has the result as well, for when it comes. The
+/// speech, the result first, and logged; the page has the result as well, for when it comes. The
 /// key pressed while the line is being read gives the round trip up: its reading changes
 /// nothing.
 #[test]
@@ -502,11 +520,12 @@ fn a_press_away_from_the_page_a_page_not_brought_back_and_a_trip_given_up() {
         -- Not brought back.
         T.msg({ action = "middle" })
         T.arrive(T.NOTEPAD)
-        S.pg.answers = { { false, "declined by the system" } }
+        S.pg.answers = { { false, T.E("refused", "declined by the system") } }
         T.answer({ { "hello", 403 } })
         T.ok(T.status() == "Clicked the middle. The line there: hello", T.status())
         T.ok(S.logs[#S.logs] == "Page demo: the page did not come back (declined by the system); the result waits on it: Clicked the middle. The line there: hello", S.logs[#S.logs])
-        T.ok(T.last() == "Windows did not bring the page to the front; if it does not come by itself, the key brings it. Clicked the middle. The line there: hello", T.last())
+        T.ok(T.last() == "Clicked the middle. The line there: hello. Windows did not bring the page to the front; if it does "
+          .. "not come by itself, Ctrl+Shift+Win+Alt+F12 brings it.", T.last())
         T.ok(T.lastInterrupts() == true, "said at once: the user is in Notepad")
         -- Any other reason is said as the page not coming; the result is on the page as well.
         T.arrive(T.NOTEPAD)
@@ -514,10 +533,11 @@ fn a_press_away_from_the_page_a_page_not_brought_back_and_a_trip_given_up() {
         T.ok(S.front == T.PAGE, "the page again")
         T.msg({ action = "middle" })
         T.arrive(T.NOTEPAD)
-        S.pg.answers = { { false, "could not be built" } }
+        S.pg.answers = { { false, T.E("failed", "could not be built") } }
         T.answer({ { "hello again", 403 } })
         T.ok(T.status() == "Clicked the middle. The line there: hello again", T.status())
-        T.ok(T.last() == "The page did not come to the front: could not be built. Clicked the middle. The line there: hello again", T.last())
+        T.ok(T.last() == "Clicked the middle. The line there: hello again. The page did not come to the front: could not be built.",
+          T.last())
         -- Given up: the key pressed in Notepad while the line is read shows the page; the
         -- reading's answer comes to nothing.
         T.key()

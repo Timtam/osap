@@ -77,6 +77,10 @@ use crate::task_tests::{worker, Fake};
 
 pub(crate) const RUNTIME: &str = include_str!("../../../modules/overlay-runtime/src/main.luau");
 
+/// The runtime's own reasons, which its `host.include("src/errors.luau")` reads: the scripted host
+/// answers that include with this file, run once per VM, as the host's include is.
+pub(crate) const RUNTIME_ERRORS: &str = include_str!("../../../modules/overlay-runtime/src/errors.luau");
+
 /// The scripted host and the helpers the scenarios use, returned as the table `T`. Shared with
 /// `overlay_host_panel_tests.rs`, which loads it with the window prelude's real matcher.
 pub(crate) const HARNESS: &str = r##"
@@ -162,6 +166,7 @@ local S = {
   out = {},         -- key -> how many requests with a callback asked with it are out (host.screen.pending)
   captured = {},    -- spec -> callback, as host.keys.capture was last handed it
   holding = {},     -- spec -> token, while that capture has not been released
+  menuTaken = {},   -- spec -> true while its capture was made with { menu = "taken" }
   tokens = {},      -- token -> spec
   hot = {},         -- hotkey id -> spec, while registered
   finds = 0,
@@ -175,6 +180,8 @@ local S = {
   epoch = 0,
   every = nil,
   after = {},
+  timers = {},      -- token -> { kind, ms?, entry? }: what host.timer.cancel can take back
+  timerSeq = 0,
   -- The Tab pass-through (overlay_passthrough_tests.rs): the plug-in's own focus ring as
   -- host.element.focusStep walks it, and every host.ocr.recognize with a callback asked.
   ring = nil,       -- { { name, bounds? }, … }: the stops focusStep steps through
@@ -233,6 +240,22 @@ function T.snap(region)
   return s
 end
 
+-- An error value of the host's, as a scripted answer gives one: the host's own constructor, so it
+-- is the same read-only table a module gets (docs/api/errors.md).
+function T.E(code, message, detail) return T.host.errors.new(code, message, detail) end
+
+-- Whether `e` is an error value with `code`, and with `message` when one is given: the two a
+-- scenario compares, the code a module compares and the sentence the log shows.
+function T.is(e, code, message)
+  return type(e) == "table" and rawget(e, "code") == code and (message == nil or rawget(e, "message") == message)
+end
+
+-- `e` for an assertion's message: "<code>: <message>" for an error value, tostring otherwise.
+function T.what(e)
+  if type(e) == "table" and rawget(e, "code") ~= nil then return rawget(e, "code") .. ": " .. tostring(e) end
+  return tostring(e)
+end
+
 -- REAPER's titled, shown top-level windows and another application's: what host.window.list
 -- finds, filtered by pid, unless a scenario sets S.listed.
 T.LISTED = { T.MAIN, T.FX, T.OTHER }
@@ -254,17 +277,46 @@ T.host = strict("host", {
   end }),
   timer = strict("host.timer", {
     -- The menu tick every 150 ms, one per VM; any other interval is a pollMatch poll (joinPoll),
-    -- one per interval, run by T.poll. Each runs as an event of the module (`T.call`).
+    -- one per interval, run by T.poll. Each runs as an event of the module (`T.call`). Both kinds
+    -- answer a token, which `cancel` takes back as the host's does (docs/api/timer.md): true for a
+    -- timer still pending, false for anything else.
     every = function(ms, fn)
+      S.timerSeq += 1
       if ms == 150 then
         assert(S.every == nil, "one menu timer per VM")
         S.every = fn
+        S.timers[S.timerSeq] = { kind = "tick" }
       else
         assert(S.polls[ms] == nil, "one poll timer per interval")
         S.polls[ms] = fn
+        S.timers[S.timerSeq] = { kind = "poll", ms = ms }
       end
+      return S.timerSeq
     end,
-    after = function(ms, fn) S.after[#S.after + 1] = { at = S.now + ms, fn = fn } end,
+    after = function(ms, fn)
+      local a = { at = S.now + ms, fn = fn }
+      S.after[#S.after + 1] = a
+      S.timerSeq += 1
+      S.timers[S.timerSeq] = { kind = "after", entry = a }
+      return S.timerSeq
+    end,
+    cancel = function(token)
+      local t = token ~= nil and S.timers[token] or nil
+      if not t then return false end
+      S.timers[token] = nil
+      if t.kind == "tick" then
+        S.every = nil
+        return true
+      end
+      if t.kind == "poll" then
+        S.polls[t.ms] = nil
+        return true
+      end
+      local i = table.find(S.after, t.entry)
+      if not i then return false end
+      table.remove(S.after, i)
+      return true
+    end,
   }),
   keys = strict("host.keys", {
     nativeMenuOpen = function() S.nativeAsks += 1; return S.native end,
@@ -273,26 +325,38 @@ T.host = strict("host", {
     normalize = function(spec) return spec end,
     describe = function(spec) return spec end,
     check = function() return { reasons = {} } end,
-    capture = function(spec, fn)
-      -- S.captureRaises: the message a capture raises with (a Mac without the Accessibility grant),
-      -- for every spec, or for the specs a table names.
+    capture = function(spec, fn, opts)
+      -- S.captureRaises: the message of a capture the host cannot make (a Mac without the
+      -- Accessibility grant), for every spec, or for the specs a table names: answered `nil, err`
+      -- with `denied`, nothing registered, as the host answers it.
       local raises = S.captureRaises
       if type(raises) == "table" then raises = raises[spec] end
-      if raises then error(raises, 0) end
+      if raises then return nil, T.E("denied", raises) end
+      -- The host's options: `menu` is "through" or "taken" (keys.md), and the others are not
+      -- scripted here.
+      if opts ~= nil then
+        assert(type(opts) == "table", "host.keys.capture's options are a table")
+        for k in pairs(opts) do assert(k == "menu" or k == "taps" or k == "within", "no option " .. tostring(k)) end
+        assert(opts.menu == nil or opts.menu == "through" or opts.menu == "taken", "menu: " .. tostring(opts.menu))
+      end
       local id = nextId()
       S.captured[spec] = fn
       S.holding[spec] = id
       S.tokens[id] = spec
+      S.menuTaken[spec] = (opts ~= nil and opts.menu == "taken") or nil
       return id
     end,
     release = function(id)
       local spec = S.tokens[id]
-      if spec and S.holding[spec] == id then S.holding[spec] = nil end
+      if spec and S.holding[spec] == id then
+        S.holding[spec] = nil
+        S.menuTaken[spec] = nil
+      end
       S.tokens[id] = nil
     end,
     releaseAll = function()
       S.releasedAll = (S.releasedAll or 0) + 1
-      S.holding, S.tokens = {}, {}
+      S.holding, S.tokens, S.menuTaken = {}, {}, {}
     end,
     -- The window the hook scopes captured keys to (the one in front at the call), or false.
     scope = function(on) S.scopedTo = on and S.front and S.front.id or false end,
@@ -300,7 +364,7 @@ T.host = strict("host", {
   element = strict("host.element", {
     type = { Menu = 50009, MenuItem = 50011, Button = 50000, Pane = 50033, Window = 50032 },
     -- S.find (or what S.find(id) says): true, false, or "late" — the plug-in did not answer, which
-    -- the host answers `nil` and why. With a callback (the runtime's menu tests ask so) the answer
+    -- the host answers `nil` and its error value, `timeout`. With a callback (the runtime's menu tests ask so) the answer
     -- is handed to it inside the call, which the runtime takes as it takes one on a later turn —
     -- unless S.findLater is set: then it is kept in S.findsOut until T.answerFinds() hands it over,
     -- as an event of the module, on a later turn, as the host does.
@@ -311,7 +375,7 @@ T.host = strict("host", {
       local v = S.find
       if type(v) == "function" then v = v(id) end
       local why = nil
-      if v == "late" then v, why = nil, "the program did not answer within 1000 ms" end
+      if v == "late" then v, why = nil, T.E("timeout", "the program did not answer within 1000 ms") end
       if cb == nil then return v, why end
       if S.findLater then
         S.findsOut[#S.findsOut + 1] = { cb = cb, v = v, why = why }
@@ -410,7 +474,9 @@ T.host = strict("host", {
     -- the request is accepted, and the window becomes the foreground window when its own thread
     -- gets to it, with its foreground event after — so by default nothing has changed when the
     -- call returns, and T.land() plays the change and its event. S.focusAtOnce makes it inside
-    -- the call, with no event: the less likely case. Declined, nothing changes.
+    -- the call, with no event: the less likely case. Declined, nothing changes, and the host's
+    -- error value comes beside the `false` where the scenario gives one (S.focusErr): the host's
+    -- own answer; a bare `false` is the runtime's fallback for an answer with none.
     focus = function(id)
       S.focusCalls[#S.focusCalls + 1] = id
       if S.focusRaises then error(S.focusRaises, 0) end
@@ -418,6 +484,7 @@ T.host = strict("host", {
         if S.focusAtOnce then S.focusLands(id) else S.landing = id end
       end
       S.epoch += 1
+      if not S.focusAnswer and S.focusErr ~= nil then return false, S.focusErr end
       return S.focusAnswer
     end,
     -- A list of its own on every call, as the host hands one: the runtime adds the focus chain to it.
@@ -460,7 +527,7 @@ T.host = strict("host", {
           "host.screen.pixels: points[" .. i .. "] is not { x, y } in whole numbers")
       end
       if #points == 0 then return {} end
-      if S.pixel == nil then return nil, "screen capture failed" end
+      if S.pixel == nil then return nil, T.E("failed", "screen capture failed") end
       local out = {}
       for i in ipairs(points) do out[i] = S.pixel end
       return out
@@ -800,25 +867,28 @@ end
 -- A key typed in the window in front, as the hook decides it (docs/api/keys.md): while the module's
 -- flag counts there — its last menuOpen true, a capture held, its scope that window or every window
 -- — an unmodified Return or Escape goes through to the application and is recorded for
--- passedThrough, captured or not, and so is any other key it captures; otherwise a capture of it,
+-- passedThrough, captured or not, and so is any other key it captures but one captured with
+-- `menu = "taken"`, which its capture takes all the same; otherwise a capture of it,
 -- scoped there or everywhere, takes it, and its callback runs through the mailbox as a captured
 -- key's does (`T.call("key", …)`); otherwise it reaches the application unrecorded. A disabled
--- module's captures are out of the hook. `mods` as a capture's callback gets them (default none).
+-- module's captures are out of the hook. `mods` as a capture's callback gets them (default none), and
+-- `press` after them, the host's count of the key's quick repeats (none unless given).
 -- What became of the key: "passed", "taken" or "application".
-function T.typed(key, mods)
+function T.typed(key, mods, press)
   mods = mods or { shift = false, ctrl = false, alt = false, win = false }
   local plain = not (mods.shift or mods.ctrl or mods.alt or mods.win)
   local front = S.front and S.front.id
   local inScope = not S.scopedTo or S.scopedTo == front
   local captured = S.holding[key] ~= nil and plain and not S.disabled
   local flag = S.menuOpen[#S.menuOpen] == true and next(S.holding) ~= nil and inScope and not S.disabled
-  if flag and (captured or (plain and (key == "Return" or key == "Escape"))) then
+  local taken = captured and S.menuTaken[key] == true
+  if flag and not taken and (captured or (plain and (key == "Return" or key == "Escape"))) then
     if #S.passed < 32 then S.passed[#S.passed + 1] = { vk = 0, mask = 0, key = key } end
     return "passed"
   end
   if captured and inScope then
     S.epoch += 1
-    T.call("key", S.captured[key], mods)
+    T.call("key", S.captured[key], mods, press)
     return "taken"
   end
   return "application"
@@ -1171,6 +1241,23 @@ pub(crate) fn harness(lua: &Lua) -> Table {
     let host: Table = t.get("host").unwrap();
     let ocr: Table = host.raw_get("ocr").unwrap();
     ocr.raw_set("recognize", waits.get::<Function>("recognize").unwrap()).unwrap();
+    // host.errors, the host's own, and the one include the runtime makes.
+    crate::errors_lua::install(lua, &host).expect("host.errors installs");
+    let errors: Table = lua
+        .load(RUNTIME_ERRORS)
+        .set_name("overlay-runtime/src/errors.luau")
+        .eval()
+        .expect("the runtime's reasons load");
+    let include = lua
+        .create_function(move |_, rel: String| {
+            if rel == "src/errors.luau" {
+                Ok(errors.clone())
+            } else {
+                Err(mlua::Error::external(format!("the scripted host includes src/errors.luau only, not '{rel}'")))
+            }
+        })
+        .unwrap();
+    host.raw_set("include", include).unwrap();
     t
 }
 
@@ -3487,7 +3574,7 @@ fn a_landmark_search_that_could_not_look_keeps_the_last_verdict() {
         answer({ x = 300, y = 60, w = 40, h = 12 })
         assert(o.active, "found: " .. T.dump())
         assert(T.count("found at 300,60") == 1, T.dump())
-        local why = "too many image searches waiting for this module (64); the oldest was ended"
+        local why = T.E("too_many", "too many image searches waiting for this module (64); the oldest was ended")
         answer(nil, why)
         assert(o.active, "ended is not lost")
         T.event()
@@ -3499,8 +3586,8 @@ fn a_landmark_search_that_could_not_look_keeps_the_last_verdict() {
         T.event()
         answer({ x = 300, y = 60, w = 40, h = 12 })
         T.event()
-        answer(nil, "the screen capture failed")
-        assert(T.count("could not look") == 2, T.dump())
+        answer(nil, T.E("failed", "screen capture failed"))
+        assert(T.count("could not look") == 2 and T.count("could not look (screen capture failed)") == 1, T.dump())
         -- Made, and missed in the sticky box: widened; missed in the whole plug-in: lost.
         T.event()
         answer(nil)

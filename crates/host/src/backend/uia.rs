@@ -12,11 +12,14 @@
 //! [`UIA_TIMEOUT_MS`], it runs with higher rights, it went away — is noted for the question in
 //! progress ([`noted`]), and a question that found nothing after such a call is answered "not
 //! known" with the reason ([`settle`]), never "no". A walk stops at the first such call: a program
-//! that did not answer one question is not asked the next one of the same walk.
+//! that did not answer one question is not asked the next one of the same walk. So does a question
+//! that could not be put at all — the automation object not made, a condition it could not build
+//! ([`reached`], [`local`]): it is "not known" too, `element::NO_INTERFACE`, as a press is told.
 
 use std::cell::{Cell, RefCell};
 
 use super::{DumpNode, ElementAnswer, ElementAsk, ElementFailure, ElementOutcome};
+use crate::errors::{common, element, HostError};
 use windows::core::{Interface, BSTR, VARIANT};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
@@ -38,15 +41,15 @@ thread_local! {
     // Whether this thread's automation object leaves the keyboard focus where it is when it acts
     // (`automation`): an action is made only when it does.
     static ACTS_IN_PLACE: Cell<bool> = const { Cell::new(false) };
-    // The first call of the question in progress that the program did not answer — the words a
-    // module is told, and whether it was the timeout. Cleared by `run` before each question and
-    // taken after it (`settle`).
-    static FAILED: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
+    // The first failure of the question in progress — a call the program did not answer, or one of
+    // the automation object's own (`reached`, `local`) — what a module is told, and whether it was
+    // the timeout. Cleared by `run` before each question and taken after it (`settle`).
+    static FAILED: RefCell<Option<(HostError, bool)>> = const { RefCell::new(None) };
     // The first bound a walk of the question in progress stopped at before the end of the tree —
-    // its node budget or its time — in the words a module is told. Cleared by `run` before each
-    // question and taken after it (`settle`): a search it cut short that found nothing is not
-    // known, never "not there".
-    static CUT: RefCell<Option<String>> = const { RefCell::new(None) };
+    // its node budget or its time — as a module is told it. Cleared by `run` before each question
+    // and taken after it (`settle`): a search it cut short that found nothing is not known, never
+    // "not there".
+    static CUT: RefCell<Option<HostError>> = const { RefCell::new(None) };
 }
 
 /// How long a single cross-process UIA call may take before it is given up on.
@@ -126,7 +129,7 @@ impl Budget {
         true
     }
 
-    fn cut(&mut self, why: String) {
+    fn cut(&mut self, why: HostError) {
         self.stopped = true;
         note_cut(why);
     }
@@ -134,18 +137,18 @@ impl Budget {
 
 /// What a module is told of a search that stopped at its node budget of `of` before the end of the
 /// tree.
-fn cut_by_nodes(of: i32) -> String {
-    format!("the tree holds more than the {of} elements a search reads")
+fn cut_by_nodes(of: i32) -> HostError {
+    HostError::with(&element::TOO_MANY_NODES, format!("the tree holds more than the {of} elements a search reads"))
 }
 
 /// What a module is told of a search that stopped at [`WALK_DEADLINE`] before the end of the tree.
-fn cut_by_time() -> String {
-    format!("the search took longer than {} s", WALK_DEADLINE.as_secs())
+fn cut_by_time() -> HostError {
+    HostError::with(&element::TOO_SLOW, format!("the search took longer than {} s", WALK_DEADLINE.as_secs()))
 }
 
 /// A walk of the question in progress stopped at a bound before the end of the tree: noted, the
 /// first one only ([`CUT`]).
-fn note_cut(why: String) {
+fn note_cut(why: HostError) {
     CUT.with(|c| {
         let mut c = c.borrow_mut();
         if c.is_none() {
@@ -257,16 +260,44 @@ fn noted<T>(r: windows::core::Result<T>) -> Option<T> {
         Err(e) => {
             let code = e.code().0 as u32;
             if e.code().is_err() && unanswered(code) {
-                FAILED.with(|f| {
-                    let mut f = f.borrow_mut();
-                    if f.is_none() {
-                        *f = Some((failure(code as i32), code == TIMEOUT));
-                    }
-                });
+                note_failed(failure(code as i32), code == TIMEOUT);
             }
             None
         }
     }
+}
+
+/// The thread's automation object as [`automation`] made it, or `None` — noted for the question in
+/// progress, since without it nothing can be asked, which is not "nothing there"
+/// ([`element::NO_INTERFACE`]).
+fn reached(made: &Option<IUIAutomation>) -> Option<&IUIAutomation> {
+    if made.is_none() {
+        note_failed(HostError::of(&element::NO_INTERFACE), false);
+    }
+    made.as_ref()
+}
+
+/// `r`'s value, or `None` — a call of the automation object's own, which asks no program: a
+/// condition, a walker. One that failed is noted for the question in progress as
+/// [`element::NO_INTERFACE`]: the question could not be put as asked.
+fn local<T>(r: windows::core::Result<T>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(_) => {
+            note_failed(HostError::of(&element::NO_INTERFACE), false);
+            None
+        }
+    }
+}
+
+/// A failure of the question in progress, and whether it was the timeout: the first one only.
+fn note_failed(why: HostError, timeout: bool) {
+    FAILED.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.is_none() {
+            *f = Some((why, timeout));
+        }
+    });
 }
 
 /// Whether a call of the question in progress went unanswered: a walk stops there, and a list of
@@ -282,12 +313,8 @@ fn stopped() -> bool {
 /// it found and says why it is not all. A program that did not answer is said before a bound: it
 /// is what stopped the walk. Only that makes the questions behind this one go unasked
 /// (`unanswered`, element.rs); a tree too large or too slow to walk answered every call.
-fn settle(answer: ElementAnswer, failed: Option<(String, bool)>, cut: Option<String>) -> ElementOutcome {
-    match (answer, failed.or(cut.map(|why| (why, false)))) {
-        (ElementAnswer::Nodes(nodes, _), Some((why, _))) => Ok(ElementAnswer::Nodes(nodes, Some(why))),
-        (a, Some((why, unanswered))) if a.is_nothing() => Err(ElementFailure { why, unanswered }),
-        (a, _) => Ok(a),
-    }
+fn settle(answer: ElementAnswer, failed: Option<(HostError, bool)>, cut: Option<HostError>) -> ElementOutcome {
+    answer.settled(failed.or(cut.map(|why| (why, false))))
 }
 
 /// One question, on the accessibility thread: the [`super::ElementRunner`]'s `run`. A window that is
@@ -335,7 +362,7 @@ pub fn run(ask: &ElementAsk) -> ElementOutcome {
 fn find_element(hwnd: isize, name: &str, control_type: i32) -> Option<IUIAutomationElement> {
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
 
         let element = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
 
@@ -343,15 +370,13 @@ fn find_element(hwnd: isize, name: &str, control_type: i32) -> Option<IUIAutomat
         // a name is given; an empty name means "any element of this type" (e.g.
         // detecting an open Menu). VARIANTs free their data on drop.
         let v_ctype: VARIANT = control_type.into();
-        let cond_ctype = automation
-            .CreatePropertyCondition(UIA_ControlTypePropertyId, &v_ctype)
-            .ok()?;
+        let cond_ctype = local(automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &v_ctype))?;
         let cond = if name.is_empty() {
             cond_ctype
         } else {
             let v_name: VARIANT = BSTR::from(name).into();
-            let cond_name = automation.CreatePropertyCondition(UIA_NamePropertyId, &v_name).ok()?;
-            automation.CreateAndCondition(&cond_name, &cond_ctype).ok()?
+            let cond_name = local(automation.CreatePropertyCondition(UIA_NamePropertyId, &v_name))?;
+            local(automation.CreateAndCondition(&cond_name, &cond_ctype))?
         };
 
         // FindFirst is on the element; TreeScope_Subtree includes the element
@@ -380,7 +405,7 @@ fn element_find_any(hwnd: isize, names: &[String], types: &[i32]) -> Option<usiz
     }
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let element = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
 
         // OR over the control types, ANDed with the name when one is given. One
@@ -391,10 +416,10 @@ fn element_find_any(hwnd: isize, names: &[String], types: &[i32]) -> Option<usiz
         let mut cond_type: Option<IUIAutomationCondition> = None;
         for t in types {
             let v: VARIANT = (*t).into();
-            let c = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &v).ok()?;
+            let c = local(automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &v))?;
             cond_type = Some(match cond_type {
                 None => c,
-                Some(prev) => automation.CreateOrCondition(&prev, &c).ok()?,
+                Some(prev) => local(automation.CreateOrCondition(&prev, &c))?,
             });
         }
         let cond_type = cond_type?;
@@ -404,12 +429,10 @@ fn element_find_any(hwnd: isize, names: &[String], types: &[i32]) -> Option<usiz
                 cond_type.clone()
             } else {
                 let v: VARIANT = BSTR::from(name.as_str()).into();
-                let cond_name =
-                    automation.CreatePropertyCondition(UIA_NamePropertyId, &v).ok()?;
-                match automation.CreateAndCondition(&cond_name, &cond_type) {
-                    Ok(c) => c,
-                    Err(_) => continue,
-                }
+                let cond_name = local(automation.CreatePropertyCondition(UIA_NamePropertyId, &v))?;
+                // A name that cannot be asked ends the search, as one the program did not answer
+                // for does: the names after it are not asked, and none found is not known.
+                local(automation.CreateAndCondition(&cond_name, &cond_type))?
             };
             if noted(element.FindFirst(TreeScope_Subtree, &cond)).is_some() {
                 return Some(i + 1);
@@ -451,23 +474,19 @@ fn element_locate_via(
 ) -> Option<(i32, i32)> {
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let root = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
 
         // Build a Name(+Type) condition; an empty name means "any of this type".
         let make_cond = |nm: &str, ct: i32| -> Option<IUIAutomationCondition> {
             let v_ct: VARIANT = ct.into();
-            let cond_ct = automation
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &v_ct)
-                .ok()?;
+            let cond_ct = local(automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &v_ct))?;
             if nm.is_empty() {
                 Some(cond_ct)
             } else {
                 let v_nm: VARIANT = BSTR::from(nm).into();
-                let cond_nm = automation
-                    .CreatePropertyCondition(UIA_NamePropertyId, &v_nm)
-                    .ok()?;
-                automation.CreateAndCondition(&cond_nm, &cond_ct).ok()
+                let cond_nm = local(automation.CreatePropertyCondition(UIA_NamePropertyId, &v_nm))?;
+                local(automation.CreateAndCondition(&cond_nm, &cond_ct))
             }
         };
 
@@ -487,20 +506,20 @@ fn element_locate_via(
 
 /// What `host.element.press` is told for an accessibility call that failed with `code` — and every
 /// other call here that the program did not answer ([`noted`]).
-pub(super) fn failure(code: i32) -> String {
+pub(super) fn failure(code: i32) -> HostError {
     match code as u32 {
-        0x8007_0005 => "the program runs with higher rights".to_string(),
+        0x8007_0005 => HostError::of(&element::DENIED),
         // UIA_E_TIMEOUT: the program did not answer within the bound `automation` sets.
-        TIMEOUT => format!("the program did not answer within {UIA_TIMEOUT_MS} ms"),
+        TIMEOUT => HostError::with(&element::TIMEOUT, format!("the program did not answer within {UIA_TIMEOUT_MS} ms")),
         // UIA_E_ELEMENTNOTAVAILABLE.
-        0x8004_0201 => "the element is gone".to_string(),
+        0x8004_0201 => HostError::of(&element::ELEMENT_GONE),
         // UIA_E_ELEMENTNOTENABLED.
-        0x8004_0200 => "the element is not enabled".to_string(),
+        0x8004_0200 => HostError::of(&element::NOT_ENABLED),
         // UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED.
-        0x8013_1509 | 0x8004_0204 => "the element cannot be pressed".to_string(),
+        0x8013_1509 | 0x8004_0204 => HostError::of(&element::CANNOT_PRESS),
         // RPC_E_DISCONNECTED, RPC_S_SERVER_UNAVAILABLE, RPC_S_CALL_FAILED: its process went.
-        0x8001_0108 | 0x8007_06BA | 0x8007_06BE => "the program is gone".to_string(),
-        other => format!("the program did not take the action (0x{other:08x})"),
+        0x8001_0108 | 0x8007_06BA | 0x8007_06BE => HostError::of(&element::PROGRAM_GONE),
+        other => HostError::with(&element::NOT_TAKEN, format!("the program did not take the action (0x{other:08x})")),
     }
 }
 
@@ -517,15 +536,15 @@ pub(super) fn failure(code: i32) -> String {
 fn element_press(hwnd: isize, name: &str, control_type: i32) -> ElementOutcome {
     // SAFETY: a local question about a handle, which a stale one answers no to.
     if hwnd == 0 || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd as _) } == 0 {
-        return Err(ElementFailure { why: "the window is gone".into(), unanswered: false });
+        return Err(ElementFailure { why: HostError::of(&common::WINDOW_GONE), unanswered: false });
     }
     let pressed = AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
         let Some(automation) = borrow.as_ref() else {
-            return Err(("this system's accessibility interface could not be reached".to_string(), false));
+            return Err((HostError::of(&element::NO_INTERFACE), false));
         };
         if !ACTS_IN_PLACE.with(|c| c.get()) {
-            return Err(("this system cannot press an element without moving the keyboard focus to it".to_string(), false));
+            return Err((HostError::of(&element::MOVES_FOCUS), false));
         }
         let fail = |e: windows::core::Error| (failure(e.code().0), e.code().0 as u32 == TIMEOUT);
         let root = automation.ElementFromHandle(HWND(hwnd as *mut _)).map_err(fail)?;
@@ -541,7 +560,7 @@ fn element_press(hwnd: isize, name: &str, control_type: i32) -> ElementOutcome {
         let el = match root.FindFirst(TreeScope_Subtree, &cond) {
             Ok(el) => el,
             Err(e) if e.code().is_err() && e.code().0 as u32 != 0x8000_4003 => return Err(fail(e)),
-            Err(_) => return Err(("no such element".to_string(), false)),
+            Err(_) => return Err((HostError::of(&element::NO_ELEMENT), false)),
         };
         // Invoke (10000), else Toggle (10015), else LegacyIAccessible's default action (10018) — the
         // last only when the element names one.
@@ -561,7 +580,7 @@ fn element_press(hwnd: isize, name: &str, control_type: i32) -> ElementOutcome {
                 return p.DoDefaultAction().map(|()| "its default action").map_err(fail);
             }
         }
-        Err(("the element cannot be pressed".to_string(), false))
+        Err((HostError::of(&element::CANNOT_PRESS), false))
     });
     let what = if name.is_empty() { format!("the first element of type {control_type}") } else { format!("'{name}' (type {control_type})") };
     match &pressed {
@@ -594,10 +613,7 @@ fn element_dump(hwnd: isize) -> Vec<DumpNode> {
     let mut out: Vec<DumpNode> = Vec::new();
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = match borrow.as_ref() {
-            Some(a) => a,
-            None => return,
-        };
+        let Some(automation) = reached(&borrow) else { return };
         let root = match noted(automation.ElementFromHandle(HWND(hwnd as *mut _))) {
             Some(e) => e,
             None => return,
@@ -605,10 +621,7 @@ fn element_dump(hwnd: isize) -> Vec<DumpNode> {
         // FindAll(Subtree, TrueCondition) — a flat list of all descendants, and
         // unlike the raw TreeWalker it crosses UIA fragment boundaries (e.g. into a
         // Kontakt rendered inside Komplete Kontrol). No depth; capped to stay bounded.
-        let cond = match automation.CreateTrueCondition() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
+        let Some(cond) = local(automation.CreateTrueCondition()) else { return };
         let arr = match noted(root.FindAll(TreeScope_Subtree, &cond)) {
             Some(a) => a,
             None => return,
@@ -616,7 +629,7 @@ fn element_dump(hwnd: isize) -> Vec<DumpNode> {
         let all = arr.Length().unwrap_or(0);
         if all > DUMP_CAP {
             // The rest of the tree is not listed: the dump says so (`settle`).
-            note_cut(format!("the tree holds {all} elements, more than the {DUMP_CAP} a dump lists"));
+            note_cut(HostError::with(&element::DUMP_CUT, format!("the tree holds {all} elements, more than the {DUMP_CAP} a dump lists")));
         }
         for i in 0..all.min(DUMP_CAP) {
             if stopped() {
@@ -653,9 +666,9 @@ fn element_class_nav_point(
 ) -> Option<(i32, i32)> {
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let root = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
-        let walker = automation.RawViewWalker().ok()?;
+        let walker = local(automation.RawViewWalker())?;
         let mut el = find_by_class(&walker, &root, class_substr, ctype, 0)?;
         // WalkTree `n` (nth child): first child, then n-1 next siblings.
         if child >= 1 {
@@ -766,10 +779,7 @@ fn element_raw_dump(hwnd: isize) -> Vec<DumpNode> {
     let mut out: Vec<DumpNode> = Vec::new();
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = match borrow.as_ref() {
-            Some(a) => a,
-            None => return,
-        };
+        let Some(automation) = reached(&borrow) else { return };
         let root = match noted(automation.ElementFromHandle(HWND(hwnd as *mut _))) {
             Some(e) => e,
             None => return,
@@ -823,10 +833,7 @@ fn element_raw_dump(hwnd: isize) -> Vec<DumpNode> {
 
         // The way it was done before, kept as the answer for whatever the cache cannot do.
         // Slow, and correct on every provider this project has ever met.
-        let walker = match automation.RawViewWalker() {
-            Ok(w) => w,
-            Err(_) => return,
-        };
+        let Some(walker) = local(automation.RawViewWalker()) else { return };
         let mut budget = Budget::new(4000);
         raw_walk(&walker, &root, 0, &mut budget, &mut |el, depth| {
             let name = noted(el.CurrentName()).map(|b| b.to_string()).unwrap_or_default();
@@ -906,9 +913,9 @@ fn element_plugin_locate(
 ) -> Option<(i32, i32)> {
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let root = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
-        let walker = automation.RawViewWalker().ok()?;
+        let walker = local(automation.RawViewWalker())?;
 
         for container in &containers_of(&walker, &root, container_name) {
             let mut hit: Option<(i32, i32)> = None;
@@ -918,11 +925,8 @@ fn element_plugin_locate(
                 if t != control_type {
                     return true;
                 }
-                if !name.is_empty() {
-                    let n = noted(el.CurrentName()).map(|b| b.to_string()).unwrap_or_default();
-                    if n != name {
-                        return true;
-                    }
+                if !named(name, || noted(el.CurrentName()).map(|b| b.to_string()).unwrap_or_default()) {
+                    return true;
                 }
                 if let Some(r) = noted(el.CurrentBoundingRectangle()) {
                     if r.right > r.left && r.bottom > r.top {
@@ -941,6 +945,14 @@ fn element_plugin_locate(
         }
         None
     })
+}
+
+/// Whether an element's Name is the one asked for, read only when it has to be: an empty `wanted`
+/// takes any element of the type, as everywhere else in host.element. `pluginLocate`'s walk and
+/// `stateProbe`'s both ask it; `stateProbe`'s compared the Name exactly until 2026-10-24, so an
+/// empty name took only an element without one.
+fn named(wanted: &str, name: impl FnOnce() -> String) -> bool {
+    wanted.is_empty() || name() == wanted
 }
 
 /// What a named element says about its own STATE, as a diagnostic string.
@@ -962,9 +974,9 @@ fn element_state_probe(
 ) -> Option<(i32, i32)> {
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let root = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
-        let walker = automation.RawViewWalker().ok()?;
+        let walker = local(automation.RawViewWalker())?;
 
         for container in &containers_of(&walker, &root, container_name) {
             let mut found: Option<(i32, i32)> = None;
@@ -974,8 +986,7 @@ fn element_state_probe(
                 if t != control_type {
                     return true;
                 }
-                let n = noted(el.CurrentName()).map(|b| b.to_string()).unwrap_or_default();
-                if n != name {
+                if !named(name, || noted(el.CurrentName()).map(|b| b.to_string()).unwrap_or_default()) {
                     return true;
                 }
                 // Toggle first (UIA_TogglePatternId = 10015); -1 when the pattern is absent,
@@ -1057,7 +1068,7 @@ unsafe fn find_by_class(
 fn element_focus_step(hwnd: isize, direction: i32) -> Option<super::FocusStep> {
     AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let root = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
 
         // Scope to the window's content area — its first child in the control view, i.e.
@@ -1076,7 +1087,7 @@ fn element_focus_step(hwnd: isize, direction: i32) -> Option<super::FocusStep> {
         // The scope's VISIBLE, keyboard-focusable descendants in control-view order — the
         // same set NVDA would Tab through. TrueCondition + Rust-side filter avoids a bool
         // VARIANT and matches element_dump's proven path.
-        let cond = automation.CreateTrueCondition().ok()?;
+        let cond = local(automation.CreateTrueCondition())?;
         let arr = noted(scope.FindAll(TreeScope_Descendants, &cond))?;
         let len = arr.Length().unwrap_or(0);
         let mut items: Vec<IUIAutomationElement> = Vec::new();
@@ -1172,7 +1183,7 @@ fn element_focus_step(hwnd: isize, direction: i32) -> Option<super::FocusStep> {
 fn element_focus_put(hwnd: isize) -> bool {
     let took = AUTOMATION.with(|cell| unsafe {
         let borrow = automation(cell);
-        let automation = borrow.as_ref()?;
+        let automation = reached(&borrow)?;
         let el = noted(automation.ElementFromHandle(HWND(hwnd as *mut _)))?;
         noted(el.SetFocus())
     });
@@ -1196,17 +1207,57 @@ fn element_focus_put(hwnd: isize) -> bool {
 mod tests {
     use super::*;
 
-    /// An action that failed is said in the words a module is told: rights, time, the element, the
-    /// program; anything else with its code.
+    /// An empty name takes any element of the type, its Name not even read; any other is compared
+    /// exactly. `stateProbe`'s walk and `pluginLocate`'s both ask so: until 2026-10-24 `stateProbe`
+    /// compared the Name exactly, and an empty one took only an element without a name.
+    #[test]
+    fn an_empty_name_takes_any_element_of_the_type_in_every_walk() {
+        let read = std::cell::Cell::new(0);
+        let r = &read;
+        let name = move |n: &'static str| {
+            move || {
+                r.set(r.get() + 1);
+                n.to_string()
+            }
+        };
+        assert!(named("", name("Keyboard")));
+        assert!(named("", name("")));
+        assert_eq!(read.get(), 0, "an empty name reads no Name");
+        assert!(named("Keyboard", name("Keyboard")));
+        assert!(!named("Keyboard", name("keyboard")), "compared exactly");
+        assert!(!named("Keyboard", name("")));
+        const SRC: &str = include_str!("uia.rs");
+        for f in ["fn element_state_probe(", "fn element_plugin_locate("] {
+            let body = &SRC[SRC.find(f).unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.contains("if !named(name, || noted(el.CurrentName())"), "{f}");
+            assert!(!body.contains("n != name"), "{f} compares the name itself");
+        }
+    }
+
+    /// An action that failed is said in the words a module is told, under its code: rights, time,
+    /// the element, the program; anything else with its number.
     #[test]
     fn a_failed_press_says_why_in_words() {
-        assert_eq!(failure(0x8007_0005_u32 as i32), "the program runs with higher rights");
-        assert_eq!(failure(0x8013_1505_u32 as i32), "the program did not answer within 1000 ms");
-        assert_eq!(failure(0x8004_0201_u32 as i32), "the element is gone");
-        assert_eq!(failure(0x8004_0200_u32 as i32), "the element is not enabled");
-        assert_eq!(failure(0x8013_1509_u32 as i32), "the element cannot be pressed");
-        assert_eq!(failure(0x8007_06BA_u32 as i32), "the program is gone");
-        assert_eq!(failure(0x8000_4005_u32 as i32), "the program did not take the action (0x80004005)");
+        use crate::errors::Code;
+        for (code, reason, said) in [
+            (0x8007_0005_u32, &element::DENIED, "the program runs with higher rights"),
+            (0x8013_1505, &element::TIMEOUT, "the program did not answer within 1000 ms"),
+            (0x8004_0201, &element::ELEMENT_GONE, "the element is gone"),
+            (0x8004_0200, &element::NOT_ENABLED, "the element is not enabled"),
+            (0x8013_1509, &element::CANNOT_PRESS, "the element cannot be pressed"),
+            (0x8004_0204, &element::CANNOT_PRESS, "the element cannot be pressed"),
+            (0x8007_06BA, &element::PROGRAM_GONE, "the program is gone"),
+            (0x8000_4005, &element::NOT_TAKEN, "the program did not take the action (0x80004005)"),
+        ] {
+            let e = failure(code as i32);
+            assert_eq!((e.reason(), e.message()), (reason, said), "{code:08x}");
+        }
+        let codes: Vec<Code> = [0x8007_0005_u32, 0x8013_1505, 0x8004_0201, 0x8004_0200, 0x8013_1509, 0x8007_06BA, 0x8000_4005]
+            .iter()
+            .map(|c| failure(*c as i32).code())
+            .collect();
+        assert_eq!(codes, [Code::Denied, Code::Timeout, Code::Gone, Code::Refused, Code::Refused, Code::Gone, Code::Failed]);
     }
 
     /// The focus stays where it is: the automation object of every thread is made with UIA's
@@ -1246,15 +1297,64 @@ mod tests {
         let denied: windows::core::Result<u32> = Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0005_u32 as i32)));
         assert_eq!(noted(denied), None);
         assert!(stopped());
-        assert_eq!(FAILED.with(|f| f.borrow_mut().take()), Some(("the program did not answer within 1000 ms".to_string(), true)));
+        assert_eq!(FAILED.with(|f| f.borrow_mut().take()), Some((HostError::of(&element::TIMEOUT), true)));
         assert_eq!(noted::<u32>(Ok(7)), Some(7));
+    }
+
+    /// A question that cannot be put — no automation object, or a condition it cannot build — is
+    /// not known, `failed`, as a press is told: every question goes through `reached` and builds its
+    /// conditions and walkers through `local`, and only a press keeps its own words for the object.
+    #[test]
+    fn a_question_that_cannot_be_put_is_not_known() {
+        FAILED.with(|f| *f.borrow_mut() = None);
+        assert!(reached(&None).is_none());
+        assert!(stopped(), "a walk stops there");
+        assert_eq!(FAILED.with(|f| f.borrow_mut().take()), Some((HostError::of(&element::NO_INTERFACE), false)));
+        let refused: windows::core::Result<u32> = Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_000E_u32 as i32)));
+        assert_eq!(local(refused), None);
+        assert_eq!(FAILED.with(|f| f.borrow_mut().take()), Some((HostError::of(&element::NO_INTERFACE), false)), "not the timeout: nothing behind it goes unasked");
+        assert_eq!(local::<u32>(Ok(3)), Some(3));
+        assert!(!stopped());
+        assert_eq!(
+            settle(ElementAnswer::Found(false), Some((HostError::of(&element::NO_INTERFACE), false)), None),
+            Err(ElementFailure { why: HostError::of(&element::NO_INTERFACE), unanswered: false })
+        );
+        const SRC: &str = include_str!("uia.rs");
+        let code = &SRC[..SRC.find("\n#[cfg(test)]\nmod tests {").unwrap()];
+        // The press alone takes the object as it is, to say why in its own way.
+        assert_eq!(code.matches("borrow.as_ref()").count(), 1);
+        let press = &code[code.find("fn element_press(").unwrap()..code.find("/// An element's on-screen rectangle").unwrap()];
+        assert!(press.contains("let Some(automation) = borrow.as_ref() else {\n            return Err((HostError::of(&element::NO_INTERFACE), false));"));
+        assert_eq!(code.matches("reached(&borrow)").count(), 10, "every function that asks, but the press");
+        // No condition, walker or element the object makes is dropped as nothing found; the cache
+        // request alone falls back, to the walk.
+        let press_at = code.find("fn element_press(").unwrap()..code.find("/// An element's on-screen rectangle").unwrap();
+        for made in ["CreatePropertyCondition", "CreateAndCondition", "CreateOrCondition", "CreateTrueCondition", "RawViewWalker()"] {
+            for (at, _) in code.match_indices(made) {
+                let line = code[..at].rsplit('\n').next().unwrap().to_string() + &code[at..at + code[at..].find('\n').unwrap()];
+                assert!(!line.contains(".ok()"), "{line}");
+                // Made through `local` — the press aside, which says why in its own words — so a
+                // condition not made is noted, and never skipped past (`Err(_) => continue`).
+                if !press_at.contains(&at) && !line.trim_start().starts_with("//") {
+                    assert!(code[..at].ends_with("local(automation."), "{line}");
+                }
+            }
+        }
+        // findAny: a name whose condition cannot be built ends the search, as an unanswered one
+        // does — the names after it are not asked.
+        let any = crate::ocr_wiring_tests::body(code, "fn element_find_any(");
+        assert!(any.contains(
+            "let cond_name = local(automation.CreatePropertyCondition(UIA_NamePropertyId, &v))?;\n                // A name that cannot be asked ends the search"
+        ));
+        assert!(any.contains("local(automation.CreateAndCondition(&cond_name, &cond_type))?\n            };"));
+        assert!(!any.contains("continue"), "no name is skipped past");
     }
 
     /// What was found stands whatever else went unanswered; nothing found after a call that went
     /// unanswered is not known, never no; a dump keeps what it found and says why it is not all.
     #[test]
     fn nothing_found_after_an_unanswered_call_is_not_known() {
-        let late = || Some(("the program did not answer within 1000 ms".to_string(), true));
+        let late = || Some((HostError::of(&element::TIMEOUT), true));
         assert_eq!(settle(ElementAnswer::Found(true), late(), None), Ok(ElementAnswer::Found(true)));
         assert_eq!(settle(ElementAnswer::Index(Some(2)), late(), None), Ok(ElementAnswer::Index(Some(2))));
         assert_eq!(settle(ElementAnswer::Point(Some((5, 6))), late(), None), Ok(ElementAnswer::Point(Some((5, 6)))));
@@ -1269,19 +1369,19 @@ mod tests {
             assert_eq!(settle(nothing.clone(), None, None), Ok(nothing.clone()), "an answer when every call was answered");
             assert_eq!(
                 settle(nothing.clone(), late(), None),
-                Err(ElementFailure { why: "the program did not answer within 1000 ms".into(), unanswered: true }),
+                Err(ElementFailure { why: HostError::of(&element::TIMEOUT), unanswered: true }),
                 "{nothing:?}"
             );
         }
-        let denied = Some(("the program runs with higher rights".to_string(), false));
+        let denied = Some((HostError::of(&element::DENIED), false));
         assert_eq!(
             settle(ElementAnswer::Found(false), denied.clone(), None),
-            Err(ElementFailure { why: "the program runs with higher rights".into(), unanswered: false })
+            Err(ElementFailure { why: HostError::of(&element::DENIED), unanswered: false })
         );
         let node = DumpNode { depth: 0, name: "FILE".into(), class: String::new(), ctype: 50000, x: 1, y: 2, w: 3, h: 4 };
         assert_eq!(
             settle(ElementAnswer::Nodes(vec![node.clone()], None), late(), None),
-            Ok(ElementAnswer::Nodes(vec![node.clone()], Some("the program did not answer within 1000 ms".into())))
+            Ok(ElementAnswer::Nodes(vec![node.clone()], Some(HostError::of(&element::TIMEOUT))))
         );
         assert_eq!(settle(ElementAnswer::Nodes(vec![node.clone()], None), None, None), Ok(ElementAnswer::Nodes(vec![node], None)));
     }
@@ -1294,29 +1394,32 @@ mod tests {
     #[test]
     fn a_walk_cut_short_by_its_bound_is_not_known() {
         let cut = || Some(cut_by_nodes(4000));
-        assert_eq!(cut().unwrap(), "the tree holds more than the 4000 elements a search reads");
-        assert_eq!(cut_by_time(), "the search took longer than 5 s");
+        assert_eq!(cut().unwrap(), HostError::of(&element::TOO_MANY_NODES));
+        assert_eq!(cut().unwrap().message(), "the tree holds more than the 4000 elements a search reads");
+        assert_eq!(cut_by_time(), HostError::of(&element::TOO_SLOW));
+        assert_eq!(cut_by_time().message(), "the search took longer than 5 s");
         assert_eq!(
             settle(ElementAnswer::Point(None), None, cut()),
-            Err(ElementFailure { why: "the tree holds more than the 4000 elements a search reads".into(), unanswered: false })
+            Err(ElementFailure { why: HostError::of(&element::TOO_MANY_NODES), unanswered: false })
         );
         assert_eq!(settle(ElementAnswer::State(Some((1, 16))), None, cut()), Ok(ElementAnswer::State(Some((1, 16)))));
         assert_eq!(
             settle(ElementAnswer::Nodes(Vec::new(), None), None, Some(cut_by_time())),
-            Ok(ElementAnswer::Nodes(Vec::new(), Some("the search took longer than 5 s".into())))
+            Ok(ElementAnswer::Nodes(Vec::new(), Some(HostError::of(&element::TOO_SLOW))))
         );
-        let late = Some(("the program did not answer within 1000 ms".to_string(), true));
+        let late = Some((HostError::of(&element::TIMEOUT), true));
         assert_eq!(
             settle(ElementAnswer::Point(None), late, cut()),
-            Err(ElementFailure { why: "the program did not answer within 1000 ms".into(), unanswered: true })
+            Err(ElementFailure { why: HostError::of(&element::TIMEOUT), unanswered: true })
         );
-        // The budget: the last node is spent without a word; asked for one more, it says so, once.
+        // The budget — the walks' 4000, whose words the message is — the last node is spent without
+        // a word; asked for one more, it says so, once.
         CUT.with(|c| *c.borrow_mut() = None);
-        let mut b = Budget::new(2);
-        assert!(b.spend() && b.spend());
+        let mut b = Budget::new(4000);
+        assert!((0..4000).all(|_| b.spend()));
         assert!(CUT.with(|c| c.borrow().is_none()) && !b.stopped, "a tree of exactly the budget is all walked");
         assert!(!b.spend() && b.stopped);
         assert!(!b.spend());
-        assert_eq!(CUT.with(|c| c.borrow_mut().take()), Some("the tree holds more than the 2 elements a search reads".to_string()));
+        assert_eq!(CUT.with(|c| c.borrow_mut().take()), Some(HostError::of(&element::TOO_MANY_NODES)));
     }
 }

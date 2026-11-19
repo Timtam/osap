@@ -25,30 +25,72 @@
 //! (trycua/cua's cua-driver, and the one Lakr233/bgclick-rev-skill takes apart); `page-check`
 //! checks it on every Mac runner, by the place a page says it was clicked at.
 
-use crate::backend::{FRAME, OUTSIDE};
+use crate::errors::input::{FRAME, OUTSIDE};
+use crate::errors::Reason;
 
-/// This application may not post events: Accessibility is not granted (the system's
-/// `PostEvent` privilege, `CGPreflightPostEventAccess`). Without it the window server drops every
-/// posted event without a word, so the click is refused rather than answered `true`.
-pub const NO_POST_ACCESS: &str =
-    "this application may not post events: Accessibility is not granted to it (System Settings > Privacy & Security > Accessibility)";
+// The Mac's own refusals of a posted click are Reasons of errors.rs (`errors::input`):
+//
+// - `NO_POST_ACCESS`: this application may not post events — Accessibility is not granted (the
+//   system's `PostEvent` privilege, `CGPreflightPostEventAccess`). Without it the window server
+//   drops every posted event without a word, so the click is refused rather than answered `true`.
+// - `NO_WINDOW_LOCATION`: the macOS running has no `CGEventSetWindowLocation`, so a posted click
+//   would carry no place in the window, and land where AppKit makes one of the screen's.
+// - `NOT_PAIRED`: the window could not be paired with the window server's window (`ax::window_id`),
+//   so there is no number to post to — or, for something inside a window, the window it lies in is
+//   not known.
+// - `NOT_ON_SCREEN`: the window's number is not in the window server's list of windows on screen:
+//   minimised, hidden, or on another Space.
+// - `NOT_ANSWERING`: the window's program did not answer an accessibility question a moment ago
+//   (`ax::is_busy`), or the one this click asked: its window's place could not be read.
 
-/// The macOS running has no `CGEventSetWindowLocation`: a posted click would carry no place in the
-/// window, and land where AppKit makes one of the screen's.
-pub const NO_WINDOW_LOCATION: &str =
-    "this macOS cannot give a posted click its place in the window (CGEventSetWindowLocation is missing)";
+/// Whether this process may post events, by the two checks there are: the post-event check
+/// (`CGPreflightPostEventAccess`) and Accessibility (`AXIsProcessTrusted`), which is what grants it.
+/// They can disagree: in the second Mac test (macOS 26.6, 2026-10-24) the post-event check went on
+/// answering "denied" in a process that had got Accessibility during its run, while its clicks were
+/// taken. So a disagreement is no refusal — a click's own effect decides — and only both saying no
+/// is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostAccess {
+    Granted,
+    /// Accessibility granted, the post-event check still "denied".
+    Disagree,
+    Denied,
+}
 
-/// The window could not be paired with the window server's window (`ax::window_id`), so there is
-/// no number to post to — or, for something inside a window, the window it lies in is not known.
-pub const NOT_PAIRED: &str = "the window has no number in the window server's list";
+impl PostAccess {
+    pub fn of(preflight: bool, trusted: bool) -> PostAccess {
+        match (preflight, trusted) {
+            (true, _) => PostAccess::Granted,
+            (false, true) => PostAccess::Disagree,
+            (false, false) => PostAccess::Denied,
+        }
+    }
 
-/// The window's number is not in the window server's list of windows on screen: minimised,
-/// hidden, or on another Space.
-pub const NOT_ON_SCREEN: &str = "the window is not on screen";
+    /// Whether a posted click is refused (`NO_POST_ACCESS`): only where neither check allows it.
+    pub fn refuses(self) -> bool {
+        self == PostAccess::Denied
+    }
 
-/// The window's program did not answer an accessibility question a moment ago (`ax::is_busy`), or
-/// the one this click asked: its window's place could not be read.
-pub const NOT_ANSWERING: &str = "the window's program did not answer";
+    /// The log line, said when the state changes. Never "restart": Accessibility reaches the running
+    /// process (`perm.rs`, ACCESSIBILITY_NOTE), and while it is granted nothing a restart would mend
+    /// is known.
+    pub fn line(self) -> &'static str {
+        match self {
+            PostAccess::Granted => "input: post-event access granted",
+            PostAccess::Disagree => {
+                "input: the post-event check reads DENIED while Accessibility is granted — the two \
+                 checks disagree, so the events are posted all the same, and whether a click did \
+                 anything is the click's own effect to show"
+            }
+            PostAccess::Denied => {
+                "input: post-event access DENIED — Accessibility is not granted, so every synthesised \
+                 click and keystroke from here on is discarded by the window server without a word. \
+                 Grant this application Accessibility under System Settings > Privacy & Security; it \
+                 takes effect in the running application."
+            }
+        }
+    }
+}
 
 /// What the event-source user data field (`kCGEventSourceUserData`) carries on every event of a
 /// posted click: the host's own, as `keys::PASS_ON_MARK` marks a key passed on. The key tap sees no
@@ -78,12 +120,12 @@ impl Frame {
 /// control's own rectangle for something inside a window — and, for a window, in `content` too,
 /// its client area; `None` where `frame` is a control's, whose rectangle is content already.
 /// `Err` with the refusal: [`OUTSIDE`], or [`FRAME`] on the title bar or a border.
-pub fn place(x: i32, y: i32, frame: Frame, content: Option<Frame>) -> Result<(), &'static str> {
+pub fn place(x: i32, y: i32, frame: Frame, content: Option<Frame>) -> Result<(), &'static Reason> {
     if !frame.holds(x, y) {
-        return Err(OUTSIDE);
+        return Err(&OUTSIDE);
     }
     match content {
-        Some(c) if !c.holds(x, y) => Err(FRAME),
+        Some(c) if !c.holds(x, y) => Err(&FRAME),
         _ => Ok(()),
     }
 }
@@ -114,6 +156,21 @@ pub fn line(window: isize, number: u32, pid: i32, exe: &str, at: (f64, f64), scr
 mod tests {
     use super::*;
 
+    /// The second Mac test's finding 20: the post-event check "denied" with Accessibility granted is
+    /// no refusal and says no restart; only both saying no refuses, and nothing says restart.
+    #[test]
+    fn the_post_event_check_alone_refuses_nothing_and_no_line_says_restart() {
+        assert_eq!(PostAccess::of(true, false), PostAccess::Granted);
+        assert_eq!(PostAccess::of(false, true), PostAccess::Disagree);
+        assert_eq!(PostAccess::of(false, false), PostAccess::Denied);
+        assert!(!PostAccess::Disagree.refuses() && !PostAccess::Granted.refuses() && PostAccess::Denied.refuses());
+        for a in [PostAccess::Granted, PostAccess::Disagree, PostAccess::Denied] {
+            assert!(!a.line().contains("restart"), "{a:?}: {}", a.line());
+            assert!(a.line().starts_with("input: "));
+        }
+        assert!(PostAccess::Disagree.line().contains("disagree"));
+    }
+
     const WINDOW: Frame = Frame { x: 100.0, y: 50.0, w: 400.0, h: 300.0 };
     /// The window above with a title bar of 28 points.
     const CONTENT: Frame = Frame { x: 100.0, y: 78.0, w: 400.0, h: 272.0 };
@@ -122,11 +179,11 @@ mod tests {
     fn a_point_in_the_content_is_clicked_and_one_on_the_title_bar_or_outside_is_not() {
         assert_eq!(place(300, 200, WINDOW, Some(CONTENT)), Ok(()));
         // The title bar: in the window, not in its content.
-        assert_eq!(place(300, 60, WINDOW, Some(CONTENT)), Err(FRAME));
+        assert_eq!(place(300, 60, WINDOW, Some(CONTENT)), Err(&FRAME));
         // Beside the window, and on its right and bottom edges, which are outside it.
-        assert_eq!(place(99, 200, WINDOW, Some(CONTENT)), Err(OUTSIDE));
-        assert_eq!(place(500, 200, WINDOW, Some(CONTENT)), Err(OUTSIDE));
-        assert_eq!(place(300, 350, WINDOW, Some(CONTENT)), Err(OUTSIDE));
+        assert_eq!(place(99, 200, WINDOW, Some(CONTENT)), Err(&OUTSIDE));
+        assert_eq!(place(500, 200, WINDOW, Some(CONTENT)), Err(&OUTSIDE));
+        assert_eq!(place(300, 350, WINDOW, Some(CONTENT)), Err(&OUTSIDE));
         // The top-left corner is in, as on Windows' rectangles.
         assert_eq!(place(100, 78, WINDOW, Some(CONTENT)), Ok(()));
     }
@@ -135,7 +192,7 @@ mod tests {
     fn a_control_has_no_frame_of_its_own() {
         let control = Frame { x: 120.0, y: 90.0, w: 40.0, h: 20.0 };
         assert_eq!(place(130, 95, control, None), Ok(()));
-        assert_eq!(place(170, 95, control, None), Err(OUTSIDE));
+        assert_eq!(place(170, 95, control, None), Err(&OUTSIDE));
     }
 
     #[test]
@@ -161,11 +218,15 @@ mod tests {
 
     #[test]
     fn the_macs_own_refusals_are_said_as_every_other_reason_is() {
+        use crate::errors::input::{NOT_ANSWERING, NOT_ON_SCREEN, NOT_PAIRED, NO_POST_ACCESS, NO_WINDOW_LOCATION};
+        use crate::errors::Code;
         // A module is told these as it is told Windows': a lower-case clause, no full stop.
-        for why in [NO_POST_ACCESS, NO_WINDOW_LOCATION, NOT_PAIRED, NOT_ON_SCREEN, NOT_ANSWERING] {
-            assert!(why.starts_with(|c: char| c.is_ascii_lowercase()) && !why.ends_with('.'), "{why}");
+        for why in [&NO_POST_ACCESS, &NO_WINDOW_LOCATION, &NOT_PAIRED, &NOT_ON_SCREEN, &NOT_ANSWERING] {
+            assert!(why.message.starts_with(|c: char| c.is_ascii_lowercase()) && !why.message.ends_with('.'), "{}", why.message);
         }
-        assert!(NO_POST_ACCESS.contains("Accessibility"), "the permission is named, as the start block names it");
+        assert!(NO_POST_ACCESS.message.contains("Accessibility"), "the permission is named, as the start block names it");
+        let codes = [NO_POST_ACCESS.code, NO_WINDOW_LOCATION.code, NOT_PAIRED.code, NOT_ON_SCREEN.code, NOT_ANSWERING.code];
+        assert_eq!(codes, [Code::Denied, Code::NotSupported, Code::Hidden, Code::Hidden, Code::Timeout]);
     }
 
     #[test]

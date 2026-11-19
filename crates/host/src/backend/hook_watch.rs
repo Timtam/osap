@@ -843,9 +843,19 @@ pub(crate) fn late_key_said(is_down: bool, late: u32) -> bool {
 /// there were (`more`). The hook cannot tell what held them: a hook ahead of ours in the chain is
 /// called first and keeps every hook after it waiting, and a machine too busy to run our hook's
 /// thread does the same.
+///
+/// The key is named by its vk only where it types no character (`crate::backend::types_no_character`,
+/// the rule of the Mac tap's trace): any other is "a character key", so that a letter typed into any
+/// program during a stall — a password's — never reaches the log. Asked of the key alone: the hook
+/// keeps a late key before it judges its modifiers, and Ctrl+Alt is AltGr, which types.
 pub(crate) fn late_key_line(late: u32, vk: u32, front: &str, more: u32) -> String {
+    let key = if crate::backend::types_no_character(vk) {
+        format!("vk {vk:#04x}")
+    } else {
+        "a character key, not named".to_string()
+    };
     let mut text = format!(
-        "a key reached our keyboard hook {late} ms after it was pressed (vk {vk:#04x}, {front} in \
+        "a key reached our keyboard hook {late} ms after it was pressed ({key}, {front} in \
          front): it was held that long before our hook was called — by a hook ahead of ours in \
          the chain, or by a machine too busy to run our hook's thread"
     );
@@ -2253,7 +2263,8 @@ mod tests {
     }
 
     /// A key-down that reached the hook 250 ms or more after it was pressed is said, with the
-    /// window in front and how many more there were; a key-up, or one less late, is not.
+    /// window in front and how many more there were; a key-up, or one less late, is not. A key that
+    /// types a character is never named by its vk, one that types none is.
     #[test]
     fn a_key_down_that_reached_the_hook_late_is_said_once_with_how_many_more() {
         assert!(late_key_said(true, 250));
@@ -2269,6 +2280,19 @@ mod tests {
              ahead of ours in the chain, or by a machine too busy to run our hook's thread"
         );
         let l = late_key_line(300, 0x41, "'Modules'", 3);
+        assert!(
+            l.starts_with(
+                "a key reached our keyboard hook 300 ms after it was pressed (a character key, not named, \
+                 'Modules' in front)"
+            ) && !l.contains("0x41"),
+            "a letter is never named: {l}"
+        );
+        for vk in [0x20, 0x31, 0x4C, 0xBA, 0xDE, 0x60, 0x6B] {
+            assert!(!late_key_line(300, vk, "'A'", 0).contains(&format!("{vk:#04x}")), "{vk:#04x} named");
+        }
+        for vk in [0x08, 0x0D, 0x1B, 0x25, 0x2E, 0x70, 0x11, 0xA0] {
+            assert!(late_key_line(300, vk, "'A'", 0).contains(&format!("(vk {vk:#04x}, ")), "{vk:#04x} not named");
+        }
         assert!(
             l.ends_with(
                 "; 3 more key-down(s) came 250 ms or more late since the line before (this one \

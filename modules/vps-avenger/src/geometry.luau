@@ -60,16 +60,17 @@ G.NAME_REGION = { 34, 7, 214, 22 }
 G.NAME = { 123, 14 }
 
 -- ── MENU's items ─────────────────────────────────────────────────────────────
--- From the project, all at x 257: Load at y 32, Save as at 55, Initialize at 68 (its MENU table).
--- Save is "at about 43" there, and the project never clicks it — it leaves Save out because
--- Avenger's overwrite warning was out of its reach — so Save is the least certain number in this
--- file. 43.5 rather than the 43 the project wrote: Load and Save as are 23 apart, two rows of the
--- 11.5 the project measured in the zoom list, and Save is the row between them — half a point,
--- which is two pixels at 200 % on a display scaled to 150 %. The menu item shot of the first Save
--- settles it. Load and Save as open the system's file dialog, Save and Initialize a warning box
--- inside Avenger (dialog.luau).
+-- From the project, all at x 257: Load at y 32, Save as at 55, Initialize at 68 (its MENU table,
+-- header_map.py's MENU_ITEMS). Its Save, "at about 43", it leaves out on purpose — Avenger's
+-- overwrite warning was out of VoiceOver's reach — and so does this module since 0.16 (main.luau,
+-- the maintainer's decision of 2026-10-31). Load and Save as open the DAW's file dialog and are
+-- clicked at these points as the project clicks them (main.luau, "Load preset and Save preset as");
+-- Initialize opens a warning box inside Avenger (dialog.luau), and is chosen in the popup seen. The
+-- developer's Mac test of 2026-10-31 photographed MENU's popup at 80 %: its rows 19 pixels apart,
+-- Load's from y 43 to 61 below Avenger's corner and Save as's from 81 to 99, Initialize's text from
+-- 107 to 116 under a separator at 100, the popup from x 382 to 474 — and these points land at
+-- (411, 51), (411, 88) and (411, 109), on each item.
 G.LOAD = { 257, 32 }
-G.SAVE = { 257, 43.5 }
 G.SAVE_AS = { 257, 55 }
 G.INITIALIZE = { 257, 68 }
 
@@ -86,31 +87,40 @@ G.ZOOM_LIST_PITCH = 11.5
 -- "Warning / This will initialize all settings / Are you sure?" with YES and NO, drawn INSIDE
 -- Avenger's own window (the project's words, and it clicks the buttons as ordinary points of the
 -- plug-in): YES at (386, 310), NO at (487, 310) — centred on Avenger, whose middle at 50 % is
--- x 436. Save's overwrite warning is the same kind of box by the project's account, with no
--- figures of its own there, so this module clicks the two words where it READS them
--- (dialog.luau), and the table's pair is only compared with that in the log and the picture.
+-- x 436. This module clicks the two words where it READS them (dialog.luau), and the table's pair
+-- is only compared with that in the log and the picture.
 G.YES = { 386, 310 }
 G.NO = { 487, 310 }
 -- Where the box is looked for: generous round the pair, and over the rows of text above them.
 G.DIALOG_BAND = { 280, 200, 600, 336 }
 
 -- ── The plug-in's size ───────────────────────────────────────────────────────
--- Avenger is about 871 points wide at 50 %: the tester's floating REAPER window was 1394 wide at
--- 80 % and Logic's 1398 with a two-point border each side (2026-09-27), which is 871.25 at 50 %,
--- and the project's fit of several screenshots has a slope of 17.43 per percent, 871.5 at 50 %.
--- Used for one thing only: how wide and tall a band the header is read in (header.luau). It is
--- never a factor, because Avenger's width inside a DAW carries an offset nobody has measured, and
--- the project's width formula reads 80 % as 75 %.
+-- Avenger is about 871 points wide at 50 %: the tester's floating REAPER window on a Mac was 1394
+-- wide at 80 % and Logic's 1398 with a two-point border each side (2026-09-27), and Avenger's own
+-- child window on Windows 1394 at 80 % too (the first Windows session, 2026-10-30, the display at
+-- 100 %), which is 871.25 at 50 %; the project's fit of several screenshots has a slope of 17.43
+-- per percent, 871.5 at 50 %. Used for one thing only: how wide and tall a band the header is read
+-- in (header.luau). It is never a factor, because Avenger's width inside a DAW carries an offset
+-- nobody has measured, and the project's width formula reads 80 % as 75 %.
 G.WIDTH_AT_50 = 871
+-- The width those measurements give at 50 %, 1394 / 1.6. On Avenger's own window (Windows) the
+-- factor the window's width gives — its width over this — is LOGGED beside the factor read off the
+-- header, and never used (header.luau; the maintainer's decision of 2026-10-30): the child's width
+-- holds no DAW frame there, so a session at a second zoom says whether it follows the zoom — at 75
+-- % it would be 1307 wide, give or take one. Not on a DAW's panel, whose width is the DAW's
+-- window's and holds whatever it draws beside the plug-in.
+G.WIDTH_AT_50_MEASURED = 871.25
 -- And about 561 points tall at 50 %: 897 at 80 % in the same log of the tester's, which is 560.6 —
 -- worked out from where Logic's header ends and its footer begins, not measured on its own. Used
 -- beside the width for the header's band only (header.luau), for a DAW that keeps its window
--- narrower than the plug-in.
+-- narrower than the plug-in. The Windows child was 894 tall at 80 % (2026-10-30), 558.75 at 50 %;
+-- left at 561 for now, since it moves the band wherever the height decides it (TODO.md).
 G.HEIGHT_AT_50 = 561
 
 -- ── Avenger's corner ─────────────────────────────────────────────────────────
 -- Where the tables start, relative to the DAW's plug-in panel: 2 points left of the panel's
--- corner and 2 below it. ONE constant, and unverified.
+-- corner and 2 below it. ONE constant, and unverified. On Avenger's own window (Windows), 2 pixels
+-- left of the child's corner and 2 above it: G.OWN_WINDOW_DIFF, below.
 --
 -- The evidence is a difference that is the same in the two hosts the project has figures for:
 --   * Logic: the project's tables start at the window's frame + (0, 90); daw-hosts' panel starts
@@ -136,18 +146,44 @@ G.HEIGHT_AT_50 = 561
 --
 -- Added in the overlay's FRAME, which the scale does not touch: a point is placed at the panel's
 -- corner + (-2, 2) + factor × (x, y). Only on a DAW's panel (class "host-panel",
--- docs/api/overlay.md, attachEmbedded on macOS): on Windows the origin is Avenger's own child
--- window, whose corner is Avenger's corner and was never compared with anything. Every
--- identification logs how far MENU and UNDO were read from where this puts them (header.luau) —
--- and on Windows also from where they would be with the difference added — at every zoom it is
--- read at: the same offset at two zooms is (b), one that grows with the zoom is (a). TODO.md, "The
--- origin difference".
+-- docs/api/overlay.md, attachEmbedded on macOS); on Avenger's own window, below. Every
+-- identification logs how far MENU and UNDO were read from where this puts them, and from where
+-- they would be with no difference added (header.luau), at every zoom it is read at: the same
+-- offset at two zooms is (b), one that grows with the zoom is (a). TODO.md, "The origin
+-- difference".
 G.ORIGIN_DIFF = { -2, 2 }
 
+-- On Avenger's OWN window — the child whose class begins with "KalliGuiWin" (src/main.luau's
+-- `control`), a property of the window, which only Windows shows — Avenger is drawn 2 pixels left
+-- of the child's corner and 2 above it: (-2, -2), and ONE constant again, measured at one zoom
+-- only. The third Windows session (2026-11-01, Avenger at 80 % on a display at 100 %) gave four
+-- measures that agree within about a pixel:
+--   * the strip's first dot, its middle 393.5 from the child's corner against the 395.6 the table
+--     puts it at (T.DOT_MIDDLE 247.25 × 1.6, tables/strip.luau) — the developer's Mac read it at
+--     395.5 from his frame — and its rows 2 higher than the Mac's from his;
+--   * the macro knobs' centre of brightness on Init Preset, by the same reader: (-1.6, -1.2) from
+--     the Mac's;
+--   * the oscillator's pointer on Init Preset: 258° against the Mac's 267°, a middle about 2 off at
+--     a pointer about 12 long — which read its Level 90 % and its macros 10 % where the Mac reads
+--     100 % and 0 % (read/knob.luau rounds both a step up);
+--   * MENU's and UNDO's words, from other recognisers: 3 to 3.5 left and 1 to 2.5 up.
+-- The avenger_control developer's own Windows origin, the FX window's corner + (215, 102), agrees in
+-- y; its x is either -3 or +5 off, by which of his two left edges is taken. With (0, 0) the grid's
+-- bottom scrollbar click landed on the very end of its track and moved nothing (the session's Open
+-- of Vocal Trance), where the second session's, pulled 2.4 px up and left by a factor wrong by
+-- 0.7 %, had landed on the Mac's pixel. Whether it is the same at every zoom is not known; a
+-- constant 2 leaves less error than 0 either way — 0.5 px at 100 % and 0.75 at 50 % if it grows
+-- with the zoom, against 2.5 and 1.25. TODO.md, "The third Windows session (2026-11-01)".
+G.OWN_WINDOW_DIFF = { -2, -2 }
+
 -- The frame: `O:frame`'s function, and what every read of this module that is made before the
--- overlay is active (header.luau, dialog.luau) places its regions with.
+-- overlay is active (header.luau, dialog.luau) places its regions with. Any other origin, which
+-- this module is never bound to, adds nothing.
 function G.frameOf(origin)
   if origin and origin.class == "host-panel" then return G.ORIGIN_DIFF[1], G.ORIGIN_DIFF[2] end
+  if origin and string.find(tostring(origin.class or ""), "^KalliGuiWin") then
+    return G.OWN_WINDOW_DIFF[1], G.OWN_WINDOW_DIFF[2]
+  end
   return 0, 0
 end
 

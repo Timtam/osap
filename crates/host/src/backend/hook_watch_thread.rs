@@ -84,7 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TokenUIAccess,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -112,9 +112,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     InternalGetWindowText, IsWindowVisible, KillTimer, PostMessageW, PostThreadMessageW,
     RegisterClassW, RegisterWindowMessageW, SetTimer, DEVICE_NOTIFY_CALLBACK, EVENT_OBJECT_FOCUS,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GA_ROOTOWNER,
-    HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_INPUT, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::hook_watch::{self, Change, HookAt, Move, Outcome, Place, Reason, Verdict, Witness};
@@ -1230,7 +1230,8 @@ unsafe extern "system" fn watch_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     }
 }
 
-/// The hidden top-level window's procedure: the broadcasts a message-only window does not get.
+/// The hidden top-level window's procedure: the broadcasts a message-only window does not get, and
+/// the session's end, which Windows sends to every top-level window and to no message-only one.
 /// Everything goes on to `DefWindowProcW` as well, which answers each as any window would.
 unsafe extern "system" fn broadcast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let caught = std::panic::catch_unwind(|| {
@@ -1240,6 +1241,13 @@ unsafe extern "system" fn broadcast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM
             WM_DPICHANGED => system(Some(SystemEvent::Scale)),
             WM_SETTINGCHANGE => system(system_events::from_setting(wparam as u32)),
             m if taskbar != 0 && m == taskbar => system(Some(SystemEvent::TaskbarCreated)),
+            // Only told to the log, here and at once: after `WM_ENDSESSION` the process can be
+            // ended at any moment, before the event loop takes anything. Answered by
+            // `DefWindowProcW` below, which objects to nothing.
+            WM_QUERYENDSESSION | WM_ENDSESSION => crate::logging::line(
+                "system",
+                &system_events::end_session_line(msg == WM_QUERYENDSESSION, wparam, lparam),
+            ),
             _ => {}
         }
     });
@@ -1694,7 +1702,9 @@ unsafe fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
     Some(buf[..len].to_vec())
 }
 
-fn level_of_pid(pid: u32) -> Option<u32> {
+/// The integrity level of process `pid` ([`process_level`]), `None` when it could not be read.
+/// Also a click's check of the window it is made into (click_win.rs, `higher_rights`).
+pub(super) fn level_of_pid(pid: u32) -> Option<u32> {
     // SAFETY: the handle is checked and closed. PROCESS_QUERY_LIMITED_INFORMATION is granted
     // for an elevated process of the same user as well; for a protected or a system process it
     // may not be, and then the level is unknown and the key is not counted.
@@ -1711,7 +1721,7 @@ fn level_of_pid(pid: u32) -> Option<u32> {
 
 /// The RID of a process's mandatory integrity label: 0x1000 low, 0x2000 medium, 0x2010 medium
 /// with UIAccess, 0x3000 high, 0x4000 system.
-unsafe fn process_level(process: HANDLE) -> Option<u32> {
+pub(super) unsafe fn process_level(process: HANDLE) -> Option<u32> {
     let mut token: HANDLE = std::ptr::null_mut();
     if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
         return None;
@@ -1740,6 +1750,26 @@ unsafe fn process_level(process: HANDLE) -> Option<u32> {
         return None;
     }
     Some(*GetSidSubAuthority(sid, count as u32 - 1))
+}
+
+/// Whether a process's token holds UIAccess, with which its input reaches a process of higher
+/// rights (`TokenUIAccess`). `false` when it could not be read.
+pub(super) unsafe fn process_ui_access(process: HANDLE) -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+        return false;
+    }
+    let mut ui_access = 0u32;
+    let mut got = 0u32;
+    let ok = GetTokenInformation(
+        token,
+        TokenUIAccess,
+        (&mut ui_access as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+        &mut got,
+    );
+    CloseHandle(token);
+    ok != 0 && ui_access != 0
 }
 
 #[cfg(test)]
