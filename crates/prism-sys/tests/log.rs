@@ -1,9 +1,11 @@
-//! That prism's own warnings and errors reach us.
+//! That prism's own warnings and errors reach us, and that prism's environment variable does not
+//! send them elsewhere.
 //!
 //! One test in a file of its own: the handler is set once per process, and so is what prism
-//! makes of its environment variable.
+//! makes of its variable.
 #![cfg(windows)]
 
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -29,11 +31,31 @@ fn heard(n: usize) -> Vec<(Level, String, String)> {
     }
 }
 
+/// What prism's own variable does: every level, to the console. It is read by the first
+/// `prism_init` of the process, after which our handler has to be in place again.
+const VARIABLE: &str = "PRISM_LOG";
+
+/// In a process that was started with the variable set, which is where it matters.
+///
+/// Setting it here would not do: prism asks the C runtime, whose copy of the environment is made
+/// when the process starts, and Rust's `set_var` tells the operating system alone. So this starts
+/// itself again, and the second process is the test.
 #[test]
 fn a_provoked_error_arrives_and_a_panic_in_the_handler_ends_nothing() {
-    // What prism's own variable would do: every level, to the console. It is read by the first
-    // `prism_init` of the process, after which our handler has to be in place again.
-    std::env::set_var("PRISM_LOG", "trace");
+    if std::env::var_os(VARIABLE).is_none_or(|v| v != "trace") {
+        let again = Command::new(std::env::current_exe().expect("this executable"))
+            .args(["--exact", "a_provoked_error_arrives_and_a_panic_in_the_handler_ends_nothing", "--nocapture"])
+            .env(VARIABLE, "trace")
+            .output()
+            .expect("this executable started again");
+        let (out, err) = (String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
+        assert!(again.status.success(), "with {VARIABLE} set: {}\n{out}\n{err}", again.status);
+        assert!(out.contains("1 passed"), "the second process ran no test:\n{out}");
+        // The console is where a screen reader would read it.
+        assert!(!err.contains("Could not speak an utterance"), "prism wrote to the console:\n{err}");
+        return;
+    }
+
     listen(hear);
     let ctx = Context::open().expect("prism did not initialise");
 

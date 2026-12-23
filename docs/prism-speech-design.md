@@ -61,9 +61,27 @@ are speaking, and **neither opens without an audio output**, where 0.18.2 did. W
   (`pace.rs`), for the plain voice and for a chosen engine. Until then the plain voice keeps the
   newest announcement, for five minutes at most, and a chosen engine's lines go the ordinary way.
   The list of engines is filled after the first attempt, whichever way it went.
+- An engine that refuses a line is closed, and the plain voice is opened afresh for that very line,
+  once. By its source, OneCore has a way to go on refusing: when its audio graph has failed, an
+  interrupting line first stops the dead graph's node, and if that throws, the line is turned down
+  before the code that would build a new graph is reached, and so is every interrupting line after
+  it. Whether stopping such a node throws was not seen; a fresh engine is the answer either way.
+- While a screen reader speaks, nothing older than a second is said. The first opening takes
+  seconds, and a screen reader that started together with the application has often found its voice
+  by the time ours opens.
+- The list of engines is looked up on a third thread with a library of its own. The look asks every
+  screen reader and NVDA's answer has no time limit, and a hung NVDA is just when the plain voice
+  has to speak.
 - The queue keeps everything from the last interrupting line on, by the same function as the screen
   reader's worker (`queue.rs`). It used to keep the newest line alone, which could say a value
   without its name.
+- A line that comes back from a worker that could not say it keeps its place: it is said before a
+  later plain line and not at all after a later interrupting one (`queue::not_overtaken`, and
+  `Fallback::say`, which goes on taking lines for a chosen engine until the older ones are back). A
+  worker hands such a line back first and stops counting it afterwards, since quitting waits until
+  nothing is counted.
+- A screen reader that has not answered within 300 ms gives up everything it was handed, not the one
+  line it hangs on: the others wait in the channel of a thread that is inside the call.
 - Quitting waits for the engine to have finished, not only for it to have taken the line, within
   the 15 seconds there always were.
 

@@ -6232,9 +6232,9 @@ impl Manager {
         let speech = &self.shared.speech;
         wait_while(Duration::from_secs(15), Duration::from_millis(50), || {
             speech.pump();
-            // A worker that gives lines back stops counting them afterwards. So when nothing is
-            // counted any more, whatever came back is there to be said, and is looked for once
-            // more before this ends.
+            // Every worker that gives lines back stops counting them only afterwards. So when
+            // nothing is counted any more, whatever came back is there to be said, and is looked
+            // for once more before this ends.
             speech.is_speaking() || {
                 speech.pump();
                 speech.is_speaking()
@@ -13617,9 +13617,9 @@ mod option_and_speech_wiring_tests {
         let asked = pump.find("let stand_by = on && self.prism.borrow().via_screen_reader();").expect("the question");
         let told = pump.find("self.fallback.stand_by(stand_by);").expect("the plain voice told");
         assert!(retried < asked && asked < told);
-        // What a chosen engine gives back is said, and not by the engine that gave it back.
-        assert!(pump.contains("fallback::Fallback::returned"));
-        assert!(pump.contains("for text in returned {\n                self.say(&text, false);"));
+        // What either kind of worker gives back is said on every pass. How, and in which order, is
+        // tested where it is written (`speech::order_tests`).
+        assert!(pump.contains("self.say_refused();") && pump.contains("self.say_returned();"));
         // Quitting waits for either kind of voice.
         let speaking = body(SPEECH, "pub fn is_speaking(&self) -> bool");
         assert!(speaking.contains("self.fallback.busy()"));

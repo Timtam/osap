@@ -31,7 +31,7 @@ mod prism;
 /// What prism itself reports, in our log.
 #[cfg(windows)]
 pub(crate) mod prism_log;
-/// Which queued lines an interrupting one has overtaken. Pure; see the file.
+/// Which lines, waiting or come back, are still worth saying. Pure; see the file.
 #[cfg(windows)]
 mod queue;
 /// When the VoiceOver path is tried again after a refusal, and which refusals park it for the
@@ -120,6 +120,10 @@ pub struct Speech {
     /// fixed for the lifetime of the instance and never retried.
     #[cfg(windows)]
     prism: RefCell<prism::Prism>,
+    /// When the ordinary way was last given a line that interrupts. What was handed over before it
+    /// and comes back unsaid is not said any more (`queue::not_overtaken`).
+    #[cfg(windows)]
+    interrupted: Cell<Option<std::time::Instant>>,
     #[cfg(target_os = "macos")]
     vo: voiceover::VoiceOver,
     /// The switch as it was last seen, so ticking it again re-arms a path that had failed.
@@ -171,6 +175,8 @@ impl Speech {
             stand_by: Cell::new(false),
             #[cfg(windows)]
             prism: RefCell::new(prism::Prism::new()),
+            #[cfg(windows)]
+            interrupted: Cell::new(None),
             #[cfg(target_os = "macos")]
             vo: voiceover::VoiceOver::new(),
             #[cfg(target_os = "macos")]
@@ -214,6 +220,11 @@ impl Speech {
                 let taken = self.voices.borrow().get(&id).map(|v| v.say(text, interrupt));
                 if taken == Some(fallback::Taken::Queued) {
                     return;
+                }
+                // What it gave back is older than this line, so it is said first; and not at all
+                // if this line interrupts, which `say` notes and the next pass acts on.
+                if !interrupt {
+                    self.say_returned();
                 }
             }
             // macOS needs no worker per voice, because the voice is a property of the
@@ -339,6 +350,9 @@ impl Speech {
         }
         #[cfg(windows)]
         {
+            if interrupt {
+                self.interrupted.set(Some(std::time::Instant::now()));
+            }
             let on = crate::appcfg::screen_reader_speech();
             // Ticking the setting again asks for another try. Unlike VoiceOver's re-arm this
             // cannot simply raise a flag: the backend is dead and prism's binding to it is
@@ -356,6 +370,9 @@ impl Speech {
             if on && self.prism.borrow().say(text, interrupt) {
                 return;
             }
+            // A line it refused since the last pass is older than this one: said after it, a
+            // control's name would follow its value.
+            self.say_refused();
             self.say_plainly(text, interrupt);
             return;
         }
@@ -383,6 +400,31 @@ impl Speech {
                 &format!("nothing could say this yet, since no voice is open: {text}"),
             ),
             Taken::Refused => crate::logging::line("speech", &format!("nothing could say: {text}")),
+        }
+    }
+
+    /// Says plainly what the screen reader's worker has given back since this was last asked, unless
+    /// a line that interrupts has gone out since.
+    ///
+    /// Not `interrupt`: these are lines said late, and cutting off what the voice is in the middle
+    /// of would lose a second line to recover a first.
+    #[cfg(windows)]
+    fn say_refused(&self) {
+        // Collected first: `refused` borrows mutably, since it forgets the channels of replaced
+        // workers once they are done.
+        let refused = self.prism.borrow_mut().refused();
+        for text in queue::not_overtaken(refused, self.interrupted.get()) {
+            self.say_plainly(&text, false);
+        }
+    }
+
+    /// Says the ordinary way what the chosen engines took and then could not say, by the same
+    /// rules.
+    #[cfg(windows)]
+    fn say_returned(&self) {
+        let returned = self.voices.borrow().values().flat_map(fallback::Fallback::returned).collect();
+        for text in queue::not_overtaken(returned, self.interrupted.get()) {
+            self.say(&text, false);
         }
     }
 
@@ -638,20 +680,8 @@ impl Speech {
             } else {
                 self.last_switch.set(on);
             }
-            // Two statements rather than one loop: `refused` borrows mutably (it forgets the
-            // channels of replaced workers once they are done), as does `retry_if_due`, and a
-            // `for` loop holds its borrow for the whole body.
-            let refused = self.prism.borrow_mut().refused();
-            for text in refused {
-                self.say_plainly(&text, false);
-            }
-            // What a chosen engine took while it was opening and then could not say, the ordinary
-            // way. Not `interrupt` either, for the reason the refused lines are not.
-            let returned: Vec<String> =
-                self.voices.borrow().values().flat_map(fallback::Fallback::returned).collect();
-            for text in returned {
-                self.say(&text, false);
-            }
+            self.say_refused();
+            self.say_returned();
             // Only while the setting is on: switched off, the screen-reader path is not
             // wanted, and starting a worker every few seconds to look for one would be work
             // done against the user's explicit answer.
@@ -916,6 +946,132 @@ mod engine_list {
 
         assert_eq!(speech.use_engine(ME, None), Ok(()), "could not go back to the ordinary path");
         assert_eq!(speech.chosen_engine(ME), None);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod order_tests {
+    //! What comes back from a voice that could not say it, among the lines said since. The engines
+    //! only write down what they are given, and the screen reader's path is out of service with
+    //! nobody looking for one, so nothing here opens or says anything.
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::sync::mpsc::Sender;
+    use std::time::Instant;
+
+    use super::fallback::fakes::{lines, until, Engines, LONG};
+    use super::queue::Unsaid;
+    use super::{prism, Speech};
+
+    const MODULE: usize = 7;
+
+    /// A speech layer in which `MODULE` has chosen the voice over `chosen`, the plain voice is over
+    /// `plain`, and what is put into the sender comes back from the screen reader. The chosen one
+    /// stays at its first opening until it is let go.
+    fn speech(plain: &Engines, chosen: &Engines) -> (Speech, Sender<Unsaid>) {
+        let (path, refused) = prism::Prism::out_of_service();
+        (speech_over(path, plain, chosen), refused)
+    }
+
+    fn speech_over(path: prism::Prism, plain: &Engines, chosen: &Engines) -> Speech {
+        chosen.with(|s| s.hold = true);
+        Speech {
+            fallback: plain.voice(false, LONG),
+            stand_by: Cell::new(false),
+            prism: RefCell::new(path),
+            interrupted: Cell::new(None),
+            last_switch: Cell::new(crate::appcfg::screen_reader_speech()),
+            chosen: RefCell::new(HashMap::from([(MODULE, "fake".to_string())])),
+            voices: RefCell::new(HashMap::from([("fake".to_string(), chosen.voice(true, LONG))])),
+        }
+    }
+
+    /// The chosen engine takes a control's name while it opens, and fails.
+    fn a_name_that_comes_back(chosen: &Engines, speech: &Speech) {
+        speech.say_for(MODULE, "Cutoff", true);
+        chosen.with(|s| s.hold = false);
+        until("the name is given back", || !speech.voices.borrow()["fake"].busy());
+    }
+
+    /// The user is on the next control when the engine gives up, and the old one is not named after
+    /// it: they would take it for the control they are on.
+    #[test]
+    fn a_line_that_comes_back_is_not_said_after_one_that_interrupted() {
+        let (plain, chosen) = (Engines::new(true), Engines::new(false));
+        let (speech, _refused) = speech(&plain, &chosen);
+        a_name_that_comes_back(&chosen, &speech);
+        speech.say_for(MODULE, "Resonance", true);
+        speech.pump();
+        speech.say_for(MODULE, "12 %", false);
+        until("both are said", || !speech.is_speaking());
+        assert_eq!(plain.said(), lines(&[("Resonance", true), ("12 %", false)]));
+    }
+
+    /// The same with another module's control, which goes the ordinary way from the start.
+    #[test]
+    fn a_line_that_comes_back_is_not_said_after_another_modules_either() {
+        let (plain, chosen) = (Engines::new(true), Engines::new(false));
+        let (speech, _refused) = speech(&plain, &chosen);
+        a_name_that_comes_back(&chosen, &speech);
+        speech.say_for(MODULE + 1, "Volume", true);
+        speech.pump();
+        until("it is said", || !speech.is_speaking());
+        assert_eq!(plain.said(), lines(&[("Volume", true)]));
+    }
+
+    /// The value that follows does not overtake the name.
+    #[test]
+    fn a_name_that_comes_back_is_said_before_the_value_that_followed_it() {
+        let (plain, chosen) = (Engines::new(true), Engines::new(false));
+        let (speech, _refused) = speech(&plain, &chosen);
+        a_name_that_comes_back(&chosen, &speech);
+        speech.say_for(MODULE, "440 Hz", false);
+        until("both are said", || !speech.is_speaking());
+        assert_eq!(plain.said(), lines(&[("Cutoff", false), ("440 Hz", false)]));
+    }
+
+    /// The screen reader hangs, and the user goes on to the next control before anybody has noticed.
+    /// All of it waits behind the call that hangs. What is said is the control they are on, whole:
+    /// not the one they left, and above all not nothing.
+    #[test]
+    fn a_screen_reader_that_hangs_costs_no_line_that_still_matters() {
+        assert!(crate::appcfg::screen_reader_speech(), "another test has switched the screen reader off");
+        let (plain, chosen) = (Engines::new(true), Engines::new(true));
+        let (path, _hangs) = prism::Prism::wedged();
+        let speech = speech_over(path, &plain, &chosen);
+        for (text, interrupt) in [("Cutoff", true), ("440 Hz", false), ("Resonance", true), ("12 %", false)] {
+            speech.say(text, interrupt);
+        }
+        // Not `pump`, which would then look for a real screen reader.
+        until("the deadline has passed", || {
+            speech.say_refused();
+            plain.said().len() == 2
+        });
+        assert_eq!(plain.said(), lines(&[("Resonance", false), ("12 %", false)]));
+    }
+
+    /// Both again for the screen reader's own path, whose refusals come back the same way.
+    #[test]
+    fn a_line_the_screen_reader_refused_keeps_its_place() {
+        let (plain, chosen) = (Engines::new(true), Engines::new(true));
+        let (speech, refused) = speech(&plain, &chosen);
+        let name = |text: &str| refused.send(Unsaid { text: text.into(), at: Instant::now() }).unwrap();
+        name("Cutoff");
+        speech.say("440 Hz", false);
+        name("Resonance");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        speech.say("Volume", true);
+        name("Pan");
+        speech.pump();
+        until("everything is said", || !speech.is_speaking());
+        let said: Vec<_> = plain.said().into_iter().map(|l| l.0).collect();
+        // Whether "Volume" was taken from the queue before "440 Hz" was said is the plain voice's
+        // affair; that "Resonance" is not said, and "Pan" is said last, is not.
+        assert!(!said.contains(&"Resonance".to_string()), "{said:?}");
+        assert_eq!(said[said.len() - 2..], ["Volume", "Pan"], "{said:?}");
+        if let Some(value) = said.iter().position(|t| t == "440 Hz") {
+            assert!(said[..value].contains(&"Cutoff".to_string()), "the value came before its name: {said:?}");
+        }
     }
 }
 

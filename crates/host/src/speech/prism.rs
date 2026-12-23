@@ -14,12 +14,16 @@
 //! screen reader cannot be cancelled — so it must at least be wedged somewhere that is not the
 //! keyboard.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use prism_sys::{feature, Context, SCREEN_READERS};
+
+use super::queue::{drop_overtaken, Unsaid, STALE};
 
 /// How long a line may go unanswered before the screen-reader path is given up on.
 ///
@@ -73,14 +77,6 @@ impl Drop for Unpark {
 fn may_start_worker(parked: usize) -> bool {
     parked < MAX_PARKED
 }
-
-/// A line handed over longer ago than this is not worth saying any more.
-///
-/// It matters when a wedged screen reader finally unblocks: everything queued behind it is
-/// handed back at once, and speaking a control's name from two minutes ago is worse than
-/// saying nothing — the user moved on long since, and a screen reader that describes the past
-/// cannot be trusted about the present.
-const STALE_MS: u64 = 1_000;
 
 // The numbers and `next_look` live in `pace.rs`, shared with the VoiceOver path on macOS, so a
 // restarted screen reader comes back on the same terms on either platform.
@@ -275,8 +271,8 @@ struct Utterance {
     at: Instant,
 }
 
-/// The oldest line that has been handed over and not yet answered.
-type Outstanding = Arc<Mutex<Option<(Instant, String)>>>;
+/// When the oldest line that has not been answered yet was handed over.
+type Outstanding = Arc<Mutex<Option<Instant>>>;
 
 /// Why a worker is being started.
 #[derive(Clone, Copy, PartialEq)]
@@ -333,7 +329,7 @@ enum Why {
 /// The screen reader, spoken to on a thread of its own.
 pub struct Prism {
     to_worker: Sender<Utterance>,
-    refused_rx: Receiver<String>,
+    refused_rx: Receiver<Unsaid>,
     /// False once the screen-reader path has been given up on. Everything after goes straight
     /// to the fallback without paying for another call.
     healthy: Arc<AtomicBool>,
@@ -344,6 +340,13 @@ pub struct Prism {
     /// perfectly healthy screen reader on its first wait.
     pending: Arc<AtomicUsize>,
     outstanding: Outstanding,
+    /// The lines handed over, of which the last [`Prism::pending`] are not answered yet. Kept here
+    /// as well as in the channel, because a worker inside a call that never returns keeps all that
+    /// waits behind it, and the value of the control whose name it hangs on is usually among that.
+    handed: RefCell<VecDeque<Unsaid>>,
+    /// Set when the event loop has taken back what this worker held, so that it does not hand the
+    /// same lines back when its call returns after all.
+    taken_back: Arc<AtomicBool>,
     /// Whether what opened was a screen reader rather than a plain speech engine.
     ///
     /// The difference matters only to the application's own announcements: those are
@@ -363,7 +366,7 @@ pub struct Prism {
     /// come back. Dropping its channel with the worker lost those lines in the moment between
     /// the refusal and the replacement. Kept until the worker has gone (its end is dropped), and
     /// drained with this one's; a worker that stays wedged keeps its channel, one per wedge.
-    leftovers: Vec<Receiver<String>>,
+    leftovers: Vec<Receiver<Unsaid>>,
     /// Set when the event loop gave up on this worker inside a call (`stalled`), counted in
     /// [`PARKED`]; the worker clears it, and uncounts itself, when the call comes back.
     parked: Arc<AtomicBool>,
@@ -376,9 +379,9 @@ impl Prism {
         Self::spawn(Start::First, Vec::new())
     }
 
-    fn spawn(start: Start, leftovers: Vec<Receiver<String>>) -> Self {
+    fn spawn(start: Start, leftovers: Vec<Receiver<Unsaid>>) -> Self {
         let (to_worker, rx) = channel::<Utterance>();
-        let (refused_tx, refused_rx) = channel::<String>();
+        let (refused_tx, refused_rx) = channel::<Unsaid>();
         // A retry starts UNHEALTHY and is promoted only once it has a screen reader in hand.
         // Starting it healthy would open a window — short, but real — in which lines were
         // handed to a worker that was about to find nothing and give up, and every one of
@@ -389,11 +392,13 @@ impl Prism {
         let reader = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
         let parked = Arc::new(AtomicBool::new(false));
+        let taken_back = Arc::new(AtomicBool::new(false));
         let (h, p, o, r, s, k) =
             (healthy.clone(), pending.clone(), outstanding.clone(), reader.clone(), stopped.clone(), parked.clone());
+        let t = taken_back.clone();
         std::thread::Builder::new()
             .name("prism-speech".into())
-            .spawn(move || run(start, rx, refused_tx, h, p, o, r, s, k))
+            .spawn(move || run(start, rx, refused_tx, h, p, o, r, s, k, t))
             .ok();
         Self {
             to_worker,
@@ -401,6 +406,8 @@ impl Prism {
             healthy,
             pending,
             outstanding,
+            handed: RefCell::default(),
+            taken_back,
             reader,
             retrying: false,
             stopped,
@@ -436,7 +443,7 @@ impl Prism {
     fn replace_with_searcher(&mut self, why: Why) {
         let mut leftovers = std::mem::take(&mut self.leftovers);
         // A placeholder takes the old channel's place for the moment the struct is rebuilt.
-        let (_, placeholder) = channel::<String>();
+        let (_, placeholder) = channel::<Unsaid>();
         leftovers.push(std::mem::replace(&mut self.refused_rx, placeholder));
         *self = Self::spawn(Start::Retry(why), leftovers);
         self.retrying = true;
@@ -495,23 +502,32 @@ impl Prism {
 
     /// Hands `text` to the screen reader. `false` means it cannot be, and the caller has to
     /// say it another way — now, not later.
+    ///
+    /// By the time this answers `false` after a refusal, the refused line is there to be collected
+    /// ([`Prism::refused`], [`hand_back`]), so that it can be said before this one.
     pub fn say(&self, text: &str, interrupt: bool) -> bool {
-        if !self.healthy.load(Ordering::Relaxed) {
+        if !self.healthy.load(Ordering::Acquire) {
             return false;
         }
         let at = Instant::now();
-        self.pending.fetch_add(1, Ordering::Relaxed);
+        let unanswered = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut handed = self.handed.borrow_mut();
+            handed.push_back(Unsaid { text: text.to_string(), at });
+            keep_last(&mut handed, unanswered);
+        }
         // Stamped HERE, before the worker has seen it, so the deadline covers everything after
         // the hand-over: a wedged `speak`, but also a backend that hangs while opening and a
         // worker that has not reached its loop yet. Only when nothing is outstanding, so what
         // is watched stays the OLDEST unanswered line.
         if let Ok(mut slot) = self.outstanding.lock() {
             if slot.is_none() {
-                *slot = Some((at, text.to_string()));
+                *slot = Some(at);
             }
         }
         if self.to_worker.send(Utterance { text: text.to_string(), interrupt, at }).is_err() {
             self.forget_one();
+            self.handed.borrow_mut().pop_back();
             self.healthy.store(false, Ordering::Relaxed);
             return false;
         }
@@ -524,8 +540,11 @@ impl Prism {
     /// abandoned worker still holds is not going to be spoken by it, and the fallback's own
     /// `is_speaking` covers what happens instead. Without this, one stall would make every
     /// later shutdown sit out its full fifteen-second wait.
+    ///
+    /// A line that is refused is there to be collected before this says no ([`hand_back`]), so
+    /// whoever waits for the last line and then collects once more has it.
     pub fn pending(&self) -> bool {
-        self.healthy.load(Ordering::Relaxed) && self.pending.load(Ordering::Relaxed) > 0
+        self.healthy.load(Ordering::Acquire) && self.pending.load(Ordering::Acquire) > 0
     }
 
     /// Everything the screen reader turned down, to be said another way.
@@ -533,7 +552,7 @@ impl Prism {
     /// Also where the stall deadline is enforced, because this runs on the event loop while
     /// the worker may be stuck inside a call that cannot be cancelled. Every event loop calls
     /// it — the GUI timer tick, and the headless one through `HostEvents::on_tick`.
-    pub fn refused(&mut self) -> Vec<String> {
+    pub fn refused(&mut self) -> Vec<Unsaid> {
         let mut out = Vec::new();
         // Replaced workers first: what they hand back was said to them earlier.
         self.leftovers.retain(|rx| loop {
@@ -547,24 +566,33 @@ impl Prism {
         while let Ok(t) = self.refused_rx.try_recv() {
             out.push(t);
         }
-        if let Some(text) = self.stalled() {
-            out.push(text);
-        }
+        out.extend(self.stalled());
         out
     }
 
-    /// The text of a line that has gone unanswered too long, once.
-    fn stalled(&self) -> Option<String> {
+    /// Once a line has gone unanswered too long, that line and every one behind it, once.
+    ///
+    /// Every one, because nobody else will say them: they wait in a channel whose reader is inside
+    /// the call. Which of them are still worth hearing is for the caller to say, who knows what
+    /// has interrupted.
+    fn stalled(&self) -> VecDeque<Unsaid> {
+        let nothing = VecDeque::new();
         if !self.healthy.load(Ordering::Relaxed) {
-            return None;
+            return nothing;
         }
-        let mut slot = self.outstanding.lock().ok()?;
-        let (since, _) = slot.as_ref()?;
-        if since.elapsed() < Duration::from_millis(STALL_MS) {
-            return None;
+        // Held to the end, so that a call returning at this moment is seen either as answered or as
+        // given up on: the worker takes this lock between the two (`run`).
+        let Ok(mut slot) = self.outstanding.lock() else {
+            return nothing;
+        };
+        if !slot.is_some_and(|since| since.elapsed() >= Duration::from_millis(STALL_MS)) {
+            return nothing;
         }
-        let (_, text) = slot.take()?;
-        self.healthy.store(false, Ordering::Relaxed);
+        *slot = None;
+        let mut held = self.handed.take();
+        keep_last(&mut held, self.pending.load(Ordering::Acquire));
+        self.taken_back.store(true, Ordering::Relaxed);
+        self.healthy.store(false, Ordering::Release);
         let parked = if self.parked.swap(true, Ordering::AcqRel) {
             PARKED.load(Ordering::Acquire)
         } else {
@@ -581,7 +609,7 @@ impl Prism {
                  started until one returns). {SCHEDULE}"
             ),
         );
-        Some(text)
+        held
     }
 
     /// Undoes one `pending` increment, clearing the watch when nothing is left.
@@ -606,19 +634,69 @@ impl Prism {
         crate::logging::line("speech", "trying the screen reader again, because its setting was ticked");
         self.replace_with_searcher(Why::Ticked);
     }
+
+    /// A path out of service, with no thread behind it and nobody sent to look, so that a test of
+    /// what the loop does next opens no screen reader. What is put into the sender comes back as
+    /// refused lines do.
+    #[cfg(test)]
+    pub(super) fn out_of_service() -> (Self, Sender<Unsaid>) {
+        let (path, refused, _) = Self::without_a_worker(false);
+        (path, refused)
+    }
+
+    /// A path whose worker hangs in its first call for as long as the second value is kept. Nothing
+    /// may call `retry_if_due` on it, which would look for a real screen reader.
+    #[cfg(test)]
+    pub(super) fn wedged() -> (Self, impl Sized) {
+        let (path, refused, lines) = Self::without_a_worker(true);
+        // The stall counts a parked worker, and there is no thread here to uncount it.
+        let unpark = Unpark(path.parked.clone());
+        (path, (refused, lines, unpark))
+    }
+
+    #[cfg(test)]
+    fn without_a_worker(healthy: bool) -> (Self, Sender<Unsaid>, Receiver<Utterance>) {
+        let (to_worker, lines) = channel();
+        let (refused_tx, refused_rx) = channel();
+        let path = Self {
+            to_worker,
+            refused_rx,
+            healthy: Arc::new(AtomicBool::new(healthy)),
+            pending: Arc::default(),
+            outstanding: Arc::default(),
+            handed: RefCell::default(),
+            taken_back: Arc::default(),
+            reader: Arc::default(),
+            // A searcher is out, as far as `retry_if_due` knows, so it sends none.
+            retrying: true,
+            stopped: Arc::default(),
+            leftovers: Vec::new(),
+            parked: Arc::default(),
+            said_parked_cap: false,
+        };
+        (path, refused_tx, lines)
+    }
+}
+
+/// Forgets the lines in front that have been answered, `unanswered` being how many have not. A
+/// worker answers in the order it was given.
+fn keep_last(lines: &mut VecDeque<Unsaid>, unanswered: usize) {
+    let answered = lines.len().saturating_sub(unanswered);
+    lines.drain(..answered);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
     start: Start,
     rx: Receiver<Utterance>,
-    refused: Sender<String>,
+    refused: Sender<Unsaid>,
     healthy: Arc<AtomicBool>,
     pending: Arc<AtomicUsize>,
     outstanding: Outstanding,
     reader: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
     parked: Arc<AtomicBool>,
+    taken_back: Arc<AtomicBool>,
 ) {
     // However this thread ends — a stall given up on while it opened the backend rather than
     // inside a line, a panic — it is no longer parked once it has ended.
@@ -702,15 +780,20 @@ fn run(
             }
         }
 
-        let overtaken = super::queue::drop_overtaken(&mut batch, |u| u.interrupt);
+        let overtaken = drop_overtaken(&mut batch, |u| u.interrupt);
         pending.fetch_sub(overtaken, Ordering::Relaxed);
 
         for u in batch {
             // Given up on while this thread was blocked, or earlier in this very batch. From
             // here the worker is a drain rather than a voice: it answers for what it holds so
-            // the counter cannot leak, and hands back whatever is still worth hearing.
-            if !healthy.load(Ordering::Relaxed) {
-                answer(&u, &refused, &pending, &outstanding);
+            // the counter cannot leak, and hands back whatever is still worth hearing. After a
+            // stall that is nothing: the event loop took all of it back and has said it.
+            if !healthy.load(Ordering::Acquire) {
+                if taken_back.load(Ordering::Relaxed) {
+                    pending.fetch_sub(1, Ordering::Release);
+                } else {
+                    answer(&u, &refused, &pending, &outstanding);
+                }
                 continue;
             }
             let Some(b) = backend.as_ref() else {
@@ -729,7 +812,6 @@ fn run(
             if parked.swap(false, Ordering::AcqRel) {
                 PARKED.fetch_sub(1, Ordering::AcqRel);
             }
-            pending.fetch_sub(1, Ordering::Relaxed);
             // Cleared after EVERY line, not only when the queue empties. Left in place, a
             // line that was merely slow — say 400 ms — would still be the thing the deadline
             // is looking at in the moment between finishing it and picking up the next one,
@@ -740,6 +822,7 @@ fn run(
             // it said has already been spoken another way, so nothing is reported from here
             // and nothing goes down the refusal channel twice.
             if !healthy.load(Ordering::Relaxed) {
+                pending.fetch_sub(1, Ordering::Release);
                 if !abandoned {
                     abandoned = true;
                     crate::logging::line(
@@ -751,6 +834,17 @@ fn run(
                     );
                 }
                 continue;
+            }
+
+            // Counted until this, which settles what becomes of it, and before a line is written
+            // to the log, so nothing here can hold up a line that has to be said another way.
+            match &outcome {
+                Err(why) if !why.is_our_fault() => {
+                    hand_back(Unsaid { text: u.text, at: u.at }, &refused, &healthy, &pending)
+                }
+                _ => {
+                    pending.fetch_sub(1, Ordering::Release);
+                }
             }
 
             if first_line {
@@ -777,9 +871,6 @@ fn run(
                     );
                     continue;
                 }
-                healthy.store(false, Ordering::Relaxed);
-                // Handed back BEFORE the line is written, so nothing here can hold it up.
-                let _ = refused.send(u.text);
                 // What happened, and nothing it cannot know. An error is not evidence that the
                 // reader was closed: JAWS answers INTERNAL for a `SayString` — or, when braille
                 // goes too, a `BrailleString` — that returned false, while it goes on running.
@@ -822,7 +913,7 @@ fn wait_for_screen_reader(
     ctx: &Context,
     why: Why,
     rx: &Receiver<Utterance>,
-    refused: &Sender<String>,
+    refused: &Sender<Unsaid>,
     pending: &AtomicUsize,
     outstanding: &Outstanding,
     stopped: &AtomicBool,
@@ -876,7 +967,7 @@ fn wait_for_screen_reader(
 /// and a lost line is the failure that matters.
 fn nobody_listening(
     rx: &Receiver<Utterance>,
-    refused: &Sender<String>,
+    refused: &Sender<Unsaid>,
     pending: &AtomicUsize,
     outstanding: &Outstanding,
 ) -> bool {
@@ -945,7 +1036,7 @@ fn say(b: &prism_sys::Backend, text: &str, interrupt: bool, braille_too: bool) -
 /// Records which line the deadline is now watching.
 fn watch(outstanding: &Outstanding, u: &Utterance) {
     if let Ok(mut slot) = outstanding.lock() {
-        *slot = Some((u.at, u.text.clone()));
+        *slot = Some(u.at);
     }
 }
 
@@ -956,19 +1047,31 @@ fn clear(outstanding: &Outstanding) {
     }
 }
 
+/// Gives back the line the screen reader refused, and with it the path.
+///
+/// **In this order.** Whoever sees the path out of service, or the line no longer counted, has to
+/// find the line there: `Speech` says it before the next one, and an application that is quitting
+/// stops waiting when nothing is counted. The other way round, the line is for a moment neither
+/// counted nor anywhere to be found, and a process that ends in that moment never says it.
+fn hand_back(line: Unsaid, refused: &Sender<Unsaid>, healthy: &AtomicBool, pending: &AtomicUsize) {
+    let _ = refused.send(line);
+    healthy.store(false, Ordering::Release);
+    pending.fetch_sub(1, Ordering::Release);
+}
+
 /// Accounts for a line this thread will not say, and hands it back if it is still worth
-/// hearing.
+/// hearing. The count last, for the reason [`hand_back`] gives.
 fn answer(
     u: &Utterance,
-    refused: &Sender<String>,
+    refused: &Sender<Unsaid>,
     pending: &AtomicUsize,
     outstanding: &Outstanding,
 ) {
-    pending.fetch_sub(1, Ordering::Relaxed);
-    clear(outstanding);
-    if u.at.elapsed() < Duration::from_millis(STALE_MS) {
-        let _ = refused.send(u.text.clone());
+    if u.at.elapsed() < STALE {
+        let _ = refused.send(Unsaid { text: u.text.clone(), at: u.at });
     }
+    clear(outstanding);
+    pending.fetch_sub(1, Ordering::Release);
 }
 
 /// Answers for everything, for as long as anybody keeps handing lines over.
@@ -978,7 +1081,7 @@ fn answer(
 /// and `is_speaking` would then answer yes for the rest of the session.
 fn refuse_forever(
     rx: &Receiver<Utterance>,
-    refused: &Sender<String>,
+    refused: &Sender<Unsaid>,
     pending: &AtomicUsize,
     outstanding: &Outstanding,
 ) {
@@ -1230,6 +1333,77 @@ mod tests {
             "the screen reader was there the whole time and was not picked up within five \
              seconds"
         );
+    }
+
+    /// Quitting waits until no line is counted any more and then collects what came back. So a line
+    /// that is given back has to be there by the time it stops being counted, whichever way it
+    /// comes: from the call that refused it, or from the drain behind one.
+    ///
+    /// Two threads and many rounds, because the wrong order shows only to somebody who looks in
+    /// between.
+    #[test]
+    fn a_line_that_comes_back_is_there_before_it_stops_being_counted() {
+        const ROUNDS: usize = 20_000;
+        let wait_until = |reached: &dyn Fn() -> bool| {
+            let mut looks = 0u32;
+            while !reached() {
+                looks += 1;
+                if looks.is_multiple_of(1024) {
+                    std::thread::yield_now();
+                }
+                std::hint::spin_loop();
+            }
+        };
+        for drained in [false, true] {
+            let (refused, came_back) = channel();
+            let (healthy, pending) = (AtomicBool::new(true), AtomicUsize::new(0));
+            let outstanding: Outstanding = Arc::default();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        wait_until(&|| pending.load(Ordering::Acquire) > 0);
+                        let (text, at) = ("the last sentence".to_string(), Instant::now());
+                        if drained {
+                            answer(&Utterance { text, interrupt: false, at }, &refused, &pending, &outstanding);
+                        } else {
+                            hand_back(Unsaid { text, at }, &refused, &healthy, &pending);
+                        }
+                    }
+                });
+                let mut lost = 0;
+                for _ in 0..ROUNDS {
+                    pending.store(1, Ordering::Release);
+                    wait_until(&|| pending.load(Ordering::Acquire) == 0);
+                    if came_back.try_recv().is_err() {
+                        lost += 1;
+                        // It comes all the same, and must not be taken for the next round's.
+                        let _ = came_back.recv();
+                    }
+                }
+                assert_eq!(lost, 0, "lines that were neither counted nor there, of {ROUNDS} (drained: {drained})");
+            });
+        }
+    }
+
+    /// A screen reader hangs on a control's name. The value waits behind it in a channel that nobody
+    /// reads any more, so both come back, once, and what was answered before does not.
+    #[test]
+    fn a_stall_gives_back_every_line_that_waits_behind_it() {
+        let (mut path, _hangs) = Prism::wedged();
+        assert!(path.say("answered long ago", true));
+        path.pending.fetch_sub(1, Ordering::Release);
+        clear(&path.outstanding);
+        for (text, interrupt) in [("Cutoff", true), ("440 Hz", false)] {
+            assert!(path.say(text, interrupt));
+        }
+        assert_eq!(path.refused().len(), 0, "given up on before the deadline");
+        std::thread::sleep(Duration::from_millis(STALL_MS));
+        let back: Vec<String> = path.refused().into_iter().map(|l| l.text).collect();
+        assert_eq!(back, ["Cutoff", "440 Hz"]);
+        assert_eq!(path.refused().len(), 0);
+        // What the worker reads when its call returns after all.
+        assert!(path.taken_back.load(Ordering::Relaxed) && !path.healthy.load(Ordering::Relaxed));
+        assert!(!path.say("later", true) && !path.pending());
     }
 
     /// At most MAX_PARKED workers are left inside calls that never came back: the next one is

@@ -4418,6 +4418,14 @@ design and the reasoning are in [docs/prism-speech-design.md](docs/prism-speech-
   - The plain voice (`crates/host/src/speech/fallback.rs`): an opening that fails is tried again,
       a chosen engine's lines go the ordinary way meanwhile, the queue keeps a name with its
       value, quitting waits until it has finished, and it is closed while a screen reader speaks.
+  - From the review of 2026-12-23: a line that waited for the slow first opening is not said over
+      a screen reader that has taken over since; a line the plain voice refuses is said by one opened
+      afresh, OneCore or SAPI, instead of being lost with every one after it; a line that comes back
+      from the screen reader or a chosen engine keeps its place among the newer ones, and is there
+      before it stops being counted, so quitting cannot lose it; when a screen reader hangs, the
+      lines waiting behind the one it hangs on come back with it, where a control's value used to be
+      lost behind its name; and the list of engines is read on a thread of its own, so a hung NVDA
+      cannot hold up the voice that speaks in its place.
 - [ ] **Live, Windows with NVDA: prism 1.0.0-rc1.** Nobody has heard a line through it yet.
   - Lines and braille as before; quit NVDA and start it again: the plain voice speaks at once
       (the log: `a voice opened: OneCore (… ms)`, well under a second), then `back to NVDA`, and

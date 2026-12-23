@@ -1,5 +1,34 @@
-//! Which lines of a speech queue are still worth saying: one rule for the screen reader's worker
-//! (`prism.rs`) and the plain voice's (`fallback.rs`), pure and tested here.
+//! Which lines of a speech queue are still worth saying: the rules that the screen reader's worker
+//! (`prism.rs`), the plain voice's (`fallback.rs`) and the loop that hands lines from the one to
+//! the other (`mod.rs`) share, pure and tested here.
+
+use std::time::{Duration, Instant};
+
+/// A line handed over longer ago than this is not worth saying once a screen reader says, or has
+/// said, what came after it.
+///
+/// It matters when a wedged screen reader finally unblocks, which hands back everything queued
+/// behind it at once, and when a voice that took seconds to open finds the screen reader speaking
+/// by then. A control's name from two minutes ago is worse than nothing: the user moved on long
+/// since, and a voice that describes the past cannot be trusted about the present.
+pub(super) const STALE: Duration = Duration::from_secs(1);
+
+/// A line that a worker took and could not say, on its way to being said another way.
+pub(super) struct Unsaid {
+    pub text: String,
+    /// When it was handed to that worker.
+    pub at: Instant,
+}
+
+/// What is still to be said of the lines that came back, `interrupted` being when the last
+/// interrupting line went out.
+///
+/// The rule of [`drop_overtaken`], for lines that left the queue and come back to one that has
+/// moved on: an interrupting line makes stale what was handed over before it. Said after it, the
+/// old control would pass for the current one.
+pub(super) fn not_overtaken(unsaid: Vec<Unsaid>, interrupted: Option<Instant>) -> Vec<String> {
+    unsaid.into_iter().filter(|l| interrupted.is_none_or(|newest| l.at >= newest)).map(|l| l.text).collect()
+}
 
 /// Drops the lines an interrupting one has overtaken, and says how many those were.
 ///
@@ -49,5 +78,22 @@ mod tests {
     fn plain_lines_alone_all_wait_their_turn() {
         assert_eq!(left(&["one", "two", "three"]), (vec!["one", "two", "three"], 0));
         assert_eq!(left(&[]), (vec![], 0));
+    }
+
+    /// A line comes back after the user has moved on: it is dropped, and so is not taken for the
+    /// control they are on now. One handed over with the last interrupting line, or after it, is
+    /// said.
+    #[test]
+    fn a_line_that_comes_back_is_said_unless_a_newer_one_interrupted() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let back = || {
+            [("Cutoff", 0), ("Resonance", 50), ("12 %", 51)]
+                .map(|(text, at)| Unsaid { text: text.into(), at: t + ms(at) })
+                .into()
+        };
+        assert_eq!(not_overtaken(back(), None), ["Cutoff", "Resonance", "12 %"]);
+        assert_eq!(not_overtaken(back(), Some(t + ms(50))), ["Resonance", "12 %"]);
+        assert_eq!(not_overtaken(back(), Some(t + ms(60))), [""; 0]);
     }
 }

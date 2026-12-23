@@ -24,7 +24,12 @@
 //! so it is closed when a screen reader speaks and opened again when it is needed.
 //!
 //! **An opening that fails is tried again** ([`Failing`]), since what stops it is usually passing:
-//! no audio device yet at a login, a headset just unplugged.
+//! no audio device yet at a login, a headset just unplugged. So is an engine that refuses a line,
+//! since an engine needs its audio device as well, and one that has lost it may refuse every line
+//! until it is opened afresh.
+//!
+//! **What can speak is looked at on a third thread** ([`Worker::look`]). The question goes to every
+//! screen reader, and one that hangs may never answer it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -33,7 +38,8 @@ use std::time::{Duration, Instant};
 
 use prism_sys::{Context, SCREEN_READERS, SYNTHESISERS};
 
-use super::{pace, queue};
+use super::pace;
+use super::queue::{drop_overtaken, Unsaid, STALE};
 
 /// How often an engine that is speaking is asked whether it still is. Quitting waits for the
 /// answer (`Speech::is_speaking`), looking just as often.
@@ -66,13 +72,11 @@ struct Line {
 
 /// What this worker is being asked for.
 ///
-/// It answers questions as well as speaking: whoever asks prism something needs a library on a
-/// thread that stays, and this worker has one. The screen reader's worker has one too, but that
-/// one can be wedged inside a screen reader, and this one speaks through an engine of its own
-/// process.
+/// The question what can speak comes this way too, although the answer is found elsewhere, so that
+/// the first look follows the first opening, which loads the same engines and takes seconds.
 enum Job {
     Say(Line),
-    /// Look at what can speak and leave the answer in the shared slot.
+    /// Have what can speak looked at, and the answer left in the shared slot.
     Refresh,
     /// Whether a screen reader says the lines for now, so that this voice is only held ready.
     StandBy(bool),
@@ -83,8 +87,9 @@ enum Job {
 pub enum Taken {
     /// It is said, or waits its turn.
     Queued,
-    /// No voice is open and the last opening failed. The line is said if one opens within
-    /// [`KEEP_FOR`] and nothing newer has come by then. Only the plain voice answers this.
+    /// No voice is open, because the last opening failed or the voice it gave refused a line. The
+    /// line is said if one opens within [`KEEP_FOR`] and nothing newer has come by then. Only the
+    /// plain voice answers this.
     Kept,
     /// It is not said here, so the caller has to say it another way.
     Refused,
@@ -98,11 +103,14 @@ struct State {
     /// Whether the engine is saying something, as of the last time it was asked. An engine takes a
     /// line and returns at once, so a line it has is not a line that was heard.
     speaking: AtomicBool,
-    /// Whether the last attempt to open a voice failed. False while the first one is under way.
+    /// Whether no voice is open and the next opening waits for its time ([`Failing`]). False while
+    /// the first one is under way.
     failing: AtomicBool,
     /// What could speak, as of the last time the worker looked. Empty before the first look, which
     /// follows the first attempt to open a voice, however that one ends.
     known: Mutex<Vec<super::Engine>>,
+    /// Whether a look is under way.
+    looking: AtomicBool,
 }
 
 /// A speech engine on a thread of its own.
@@ -111,7 +119,7 @@ pub struct Fallback {
     state: Arc<State>,
     /// What a chosen engine gives back to be said the ordinary way; `None` for the plain voice,
     /// which is the ordinary way's own end.
-    returned: Option<Receiver<String>>,
+    returned: Option<Receiver<Unsaid>>,
 }
 
 impl Fallback {
@@ -167,9 +175,9 @@ impl Fallback {
     ///
     /// The caller gets an answer at once — a clone of a small vector — because it is the
     /// event loop, which every callback, captured key and hotkey waits for, and a fresh look takes
-    /// tens of milliseconds and waits behind an opening engine. For "which screen readers are
-    /// running" a moment-old answer is the right kind: it changes when somebody starts or quits
-    /// one, not between two lines of Luau.
+    /// tens of milliseconds, or never ends at a screen reader that hangs, and waits behind an
+    /// opening engine. For "which screen readers are running" a moment-old answer is the right
+    /// kind: it changes when somebody starts or quits one, not between two lines of Luau.
     pub fn engines(&self) -> Vec<super::Engine> {
         let snapshot = self.state.known.lock().map(|k| k.clone()).unwrap_or_default();
         let _ = self.to_worker.send(Job::Refresh);
@@ -177,12 +185,18 @@ impl Fallback {
     }
 
     /// Hands `text` over, and says what becomes of it.
+    ///
+    /// A chosen engine that is failing still takes a line while it has one it has not dealt with:
+    /// refused, the new one would go the ordinary way in front of the older one that is just being
+    /// given back. So when this answers [`Taken::Refused`], every line from before is there to be
+    /// collected ([`Fallback::returned`]) and said first.
     pub fn say(&self, text: &str, interrupt: bool) -> Taken {
         let failing = self.state.failing.load(Ordering::Acquire);
-        if failing && self.returned.is_some() {
+        let chosen = self.returned.is_some();
+        if failing && chosen && self.state.pending.load(Ordering::Acquire) == 0 {
             return Taken::Refused;
         }
-        let counted = !failing;
+        let counted = !failing || chosen;
         if counted {
             self.state.pending.fetch_add(1, Ordering::AcqRel);
         }
@@ -193,16 +207,16 @@ impl Fallback {
             }
             return Taken::Refused;
         }
-        if failing {
-            Taken::Kept
-        } else {
+        if counted {
             Taken::Queued
+        } else {
+            Taken::Kept
         }
     }
 
     /// The lines a chosen engine took and then could not say, to be said the ordinary way. Always
     /// empty for the plain voice.
-    pub fn returned(&self) -> Vec<String> {
+    pub fn returned(&self) -> Vec<Unsaid> {
         self.returned.iter().flat_map(|rx| rx.try_iter()).collect()
     }
 
@@ -221,7 +235,7 @@ impl Fallback {
         self.state.pending.load(Ordering::Acquire) > 0 || self.state.speaking.load(Ordering::Acquire)
     }
 
-    /// Whether the last attempt to open a voice failed.
+    /// Whether no voice is open and the next opening waits for its time.
     #[cfg(test)]
     pub fn is_failing(&self) -> bool {
         self.state.failing.load(Ordering::Acquire)
@@ -234,9 +248,13 @@ trait Voices {
     type Voice: Voice;
     /// Opens the first engine that will open, or says for each why it would not.
     fn open(&mut self) -> Result<Self::Voice, String>;
-    /// Everything that could speak, and whether it could right now.
-    fn look(&mut self) -> Vec<super::Engine>;
+    /// How to find out everything that could speak, and whether it could right now, on a thread that
+    /// has nothing else to do.
+    fn look(&self) -> Look;
 }
+
+/// One look at what can speak ([`Voices::look`]).
+type Look = Box<dyn FnOnce() -> Vec<super::Engine> + Send>;
 
 /// One open engine. It keeps an audio output running until it is dropped.
 trait Voice {
@@ -258,7 +276,7 @@ impl Voice for prism_sys::Backend {
 }
 
 /// Prism's engines. The library is opened with the first attempt and kept, whether or not an
-/// engine opens: it holds no audio output, and the questions need it.
+/// engine opens: it holds no audio output, and opening it again for every try would gain nothing.
 struct PrismVoices {
     ctx: Option<Context>,
     candidates: Vec<String>,
@@ -286,18 +304,22 @@ impl Voices for PrismVoices {
         Err(whys.join("; "))
     }
 
-    /// Without a library every engine of this build is listed as one that cannot speak, which is
-    /// then the truth.
-    fn look(&mut self) -> Vec<super::Engine> {
-        prism_sys::BACKENDS
-            .iter()
-            .map(|name| super::Engine {
-                id: id_for(name),
-                name: (*name).to_string(),
-                screen_reader: SCREEN_READERS.contains(name),
-                available: self.ctx.as_ref().is_some_and(|ctx| ctx.is_available(name)),
-            })
-            .collect()
+    /// With a library of its own, since one belongs to the thread that opened it; that costs 1 ms
+    /// once this worker has opened the first. Without one every engine of this build is listed as
+    /// one that cannot speak, which is then the truth.
+    fn look(&self) -> Look {
+        Box::new(|| {
+            let ctx = Context::open();
+            prism_sys::BACKENDS
+                .iter()
+                .map(|name| super::Engine {
+                    id: id_for(name),
+                    name: (*name).to_string(),
+                    screen_reader: SCREEN_READERS.contains(name),
+                    available: ctx.as_ref().is_ok_and(|ctx| ctx.is_available(name)),
+                })
+                .collect()
+        })
     }
 }
 
@@ -306,6 +328,8 @@ impl Voices for PrismVoices {
 struct Times {
     poll: Duration,
     rest_after: Duration,
+    /// How old a line may be and still be said while a screen reader speaks.
+    stale: Duration,
     /// How long after an attempt that failed the next one is made: from how long none has
     /// succeeded, and whether a line is waiting for one.
     next_try: fn(Duration, bool) -> Duration,
@@ -315,7 +339,7 @@ impl Times {
     /// The schedule of the screen reader's search, for the same reasons: every 3 s while it is
     /// likely to help, which is five minutes when a line is waiting and one when none is, and
     /// every 10 or 30 s after that for as long as the application runs.
-    const REAL: Times = Times { poll: POLL, rest_after: REST_AFTER, next_try: pace::next_look };
+    const REAL: Times = Times { poll: POLL, rest_after: REST_AFTER, stale: STALE, next_try: pace::next_look };
 }
 
 /// The schedule with no line waiting, as the log says it.
@@ -338,7 +362,7 @@ impl Failing {
     }
 }
 
-/// The newest announcement handed over while no voice would open: its first line, and what was
+/// The newest announcement handed over while no voice could say it: its first line, and what was
 /// said right after it.
 ///
 /// Only the newest, because a voice that opens after half a minute must say where the user is and
@@ -358,15 +382,14 @@ impl Kept {
         self.lines.push(line);
     }
 
-    fn forget_the_old(&mut self, now: Instant) {
-        if self.lines.last().is_some_and(|l| now.saturating_duration_since(l.at) >= KEEP_FOR) {
+    /// Forgets the announcement when its last line is `keep_for` old, and says whether it did.
+    /// Whole or not at all: the value of a control without its name would be worse than neither.
+    fn forget_the_old(&mut self, now: Instant, keep_for: Duration) -> bool {
+        let old = self.lines.last().is_some_and(|l| now.saturating_duration_since(l.at) >= keep_for);
+        if old {
             self.lines.clear();
         }
-    }
-
-    fn take(&mut self, now: Instant) -> Vec<Line> {
-        self.forget_the_old(now);
-        std::mem::take(&mut self.lines)
+        old
     }
 }
 
@@ -376,9 +399,10 @@ struct Worker<V: Voices> {
     state: Arc<State>,
     voices: V,
     /// Where a chosen engine puts what it cannot say; `None` for the plain voice.
-    give_back: Option<Sender<String>>,
+    give_back: Option<Sender<Unsaid>>,
     times: Times,
     voice: Option<V::Voice>,
+    /// Never set while a voice is open.
     failing: Option<Failing>,
     /// Set by an opening that succeeded after others had failed, until the lines from before it
     /// have been dealt with.
@@ -400,6 +424,7 @@ impl<V: Voices> Worker<V> {
         self.open();
         loop {
             self.read_what_is_there();
+            self.forget_the_old();
             if self.voice.is_none() && self.should_open(Instant::now()) {
                 self.open();
                 self.read_what_is_there();
@@ -437,23 +462,38 @@ impl<V: Voices> Worker<V> {
             // However many asked, one look answers them all, and behind the lines: speaking is
             // what this thread is for.
             Job::Refresh => self.look_due = true,
-            Job::StandBy(on) => {
-                self.stand_by = on;
-                // The screen reader says what is newer than the announcement kept, so a voice that
-                // opens now must not come after it with that, nor with a line read just before
-                // this, which would be kept next.
-                if on && self.failing.is_some() {
-                    self.kept.lines.clear();
-                    let counted = self.waiting.drain(..).filter(|l| l.counted).count();
-                    self.state.pending.fetch_sub(counted, Ordering::AcqRel);
-                }
-            }
+            Job::StandBy(on) => self.stand_by = on,
+        }
+    }
+
+    /// How old an announcement may be and still be said. While a screen reader speaks, it says
+    /// what is newer, and a line that has waited here since before must not come after that.
+    /// But one it has just turned down is still said, although the screen reader may have been
+    /// lost and found again by the time that line is read here.
+    fn keep_for(&self) -> Duration {
+        if self.stand_by {
+            self.times.stale
+        } else {
+            KEEP_FOR
+        }
+    }
+
+    /// The log is told, because the line was handed over and nobody will hear it.
+    fn forget_the_old(&mut self) {
+        if self.kept.forget_the_old(Instant::now(), self.keep_for()) {
+            crate::logging::line(
+                "speech",
+                if self.stand_by {
+                    "what waited for a voice is not said any more: a screen reader has spoken since"
+                } else {
+                    "what waited for a voice is not said any more: none has opened for five minutes"
+                },
+            );
         }
     }
 
     /// How long to wait for the next job before something here is due; `None` when nothing is.
-    fn patience(&mut self, now: Instant) -> Option<Duration> {
-        self.kept.forget_the_old(now);
+    fn patience(&self, now: Instant) -> Option<Duration> {
         if self.state.speaking.load(Ordering::Relaxed) {
             return Some(self.times.poll);
         }
@@ -501,50 +541,52 @@ impl<V: Voices> Worker<V> {
                 self.last_said = None;
                 self.state.failing.store(false, Ordering::Release);
             }
-            Err(why) => {
-                self.state.failing.store(true, Ordering::Release);
-                let now = Instant::now();
-                match &mut self.failing {
-                    // The later ones say nothing: the first line named the pace, and the one that
-                    // succeeds says how many there were.
-                    Some(f) => {
-                        f.last = now;
-                        f.tries += 1;
-                    }
-                    None => {
-                        self.failing = Some(Failing { since: now, last: now, tries: 1 });
-                        let line = if self.give_back.is_some() {
-                            format!(
-                                "a chosen voice would not open ({why}), so its lines go the \
-                                 ordinary way. {TRIED_AGAIN}"
-                            )
-                        } else {
-                            format!(
-                                "no voice would open ({why}). {TRIED_AGAIN} While a line waits to \
-                                 be said, it is every 3 s for five minutes and every 10 s after \
-                                 that. The newest announcement is kept, for five minutes at most, \
-                                 and said when one opens"
-                            )
-                        };
-                        crate::logging::line("speech", &line);
-                    }
+            Err(why) => match &mut self.failing {
+                // The later ones say nothing: the first line named the pace, and the one that
+                // succeeds says how many there were.
+                Some(f) => {
+                    f.last = Instant::now();
+                    f.tries += 1;
                 }
-            }
+                None if self.give_back.is_some() => {
+                    self.fails_from_now(1, &format!("a chosen voice would not open ({why})"))
+                }
+                None => self.fails_from_now(1, &format!("no voice would open ({why})")),
+            },
         }
+    }
+
+    /// No voice is open, and the next one is opened on the schedule. `what` happened begins the
+    /// log's line about it.
+    fn fails_from_now(&mut self, tries: u32, what: &str) {
+        let now = Instant::now();
+        self.failing = Some(Failing { since: now, last: now, tries });
+        self.state.failing.store(true, Ordering::Release);
+        let line = if self.give_back.is_some() {
+            format!("{what}, so its lines go the ordinary way. {TRIED_AGAIN}")
+        } else {
+            format!(
+                "{what}. {TRIED_AGAIN} While a line waits to be said, it is every 3 s for five \
+                 minutes and every 10 s after that. The newest announcement is kept, for five \
+                 minutes at most, and said when one opens"
+            )
+        };
+        crate::logging::line("speech", &line);
     }
 
     /// Says what is waiting, or sees to it that it is said some other way or later.
     fn deliver(&mut self) {
         let mut lines = std::mem::take(&mut self.waiting);
         let counted = lines.iter().filter(|l| l.counted).count();
-        queue::drop_overtaken(&mut lines, |l| l.interrupt);
+        drop_overtaken(&mut lines, |l| l.interrupt);
         let late = std::mem::take(&mut self.opened_late);
-        if late || self.voice.is_none() {
+        if late || self.stand_by || self.voice.is_none() {
             lines.drain(..).for_each(|line| self.kept.add(line));
             // The plain voice goes on keeping them until one opens; behind a chosen engine there
             // is another way to say them now.
-            if late || self.give_back.is_some() {
-                lines = self.kept.take(Instant::now());
+            if self.voice.is_some() || self.give_back.is_some() {
+                self.forget_the_old();
+                lines = std::mem::take(&mut self.kept.lines);
             }
         }
         for line in lines {
@@ -555,47 +597,61 @@ impl<V: Voices> Worker<V> {
         self.state.pending.fetch_sub(counted, Ordering::AcqRel);
     }
 
-    /// Gives one line to the engine, or gives it back when there is none.
+    /// Says one line, or gives it back, or keeps it.
     fn say(&mut self, line: Line) {
-        let Some(voice) = &self.voice else {
-            if let Some(back) = &self.give_back {
-                let _ = back.send(line.text);
+        if self.offer(&line) {
+            return;
+        }
+        let refused = self.failing.is_none();
+        if let Some(back) = &self.give_back {
+            let _ = back.send(Unsaid { text: line.text, at: line.at });
+            if refused {
+                // One strike for a chosen engine, which may be a screen reader: prism's binding to
+                // one that was closed is never made again, so every later line would fail as this
+                // one did. Opened afresh it works again once the screen reader does.
+                self.fails_from_now(0, "a chosen voice refused a line");
             }
             return;
+        }
+        // Behind the plain voice there is nothing, so it is opened afresh for this very line, which
+        // takes 0.13 s. What an engine fails at is its audio device, and a new one has a new hold on
+        // that; and opening tries both engines. Once only: an engine that opens and still refuses
+        // the line would do so for ever, so after that the schedule says when.
+        if refused {
+            self.open();
+            if self.offer(&line) {
+                return;
+            }
+            if self.failing.is_none() {
+                self.fails_from_now(0, "a voice opened afresh refused the line as well");
+            }
+        }
+        self.kept.add(line);
+    }
+
+    /// Gives `line` to the open engine. False when there is none, or when it refuses the line: that
+    /// one is closed.
+    fn offer(&mut self, line: &Line) -> bool {
+        let Some(voice) = &self.voice else {
+            return false;
         };
-        let why = match voice.speak(&line.text, line.interrupt) {
+        match voice.speak(&line.text, line.interrupt) {
             Ok(()) => {
                 self.last_said = Some(Instant::now());
                 self.state.speaking.store(true, Ordering::Release);
-                return;
+                true
             }
             // Something about the text, which another voice would not take either.
-            Err(why) if why.is_our_fault() => return,
-            Err(why) => why,
-        };
-        let name = voice.name();
-        let Some(back) = &self.give_back else {
-            // No strike for the plain voice: an engine is not going anywhere the way a screen
-            // reader does, there is nothing to turn to, and refusing one line is no reason to stop
-            // trying the next.
-            crate::logging::line("speech", &format!("{name} would not say a line ({why})"));
-            return;
-        };
-        // One strike for a chosen engine, which may be a screen reader: prism's binding to one that
-        // was closed is never made again, so every later line would fail as this one did. Opened
-        // afresh it works again once the screen reader does.
-        crate::logging::line(
-            "speech",
-            &format!(
-                "{name} would not say a line ({why}), so that line and the ones after it go the \
-                 ordinary way. {TRIED_AGAIN}"
-            ),
-        );
-        let _ = back.send(line.text);
-        self.voice = None;
-        let now = Instant::now();
-        self.failing = Some(Failing { since: now, last: now, tries: 0 });
-        self.state.failing.store(true, Ordering::Release);
+            Err(why) if why.is_our_fault() => true,
+            Err(why) => {
+                crate::logging::line(
+                    "speech",
+                    &format!("{} would not say a line ({why}), so it is closed and opened afresh", voice.name()),
+                );
+                self.voice = None;
+                false
+            }
+        }
     }
 
     /// Asks an engine that was given a line whether it is still at it. One that cannot say is
@@ -607,11 +663,26 @@ impl<V: Voices> Worker<V> {
         }
     }
 
-    /// Leaves what can speak where the caller will find it.
-    fn look(&mut self) {
-        let list = self.voices.look();
-        if let Ok(mut slot) = self.state.known.lock() {
-            *slot = list;
+    /// Has what can speak looked at, and left where the caller will find it.
+    ///
+    /// On a thread of its own, because the question goes to every screen reader and NVDA's answer
+    /// has no time limit. A screen reader that hangs is what this voice is for, and it must not be
+    /// caught in the same place. One look at a time: a look that hangs leaves the list as it was,
+    /// and one thread behind.
+    fn look(&self) {
+        if self.state.looking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (look, state) = (self.voices.look(), self.state.clone());
+        let started = std::thread::Builder::new().name("prism-look".into()).spawn(move || {
+            let list = look();
+            if let Ok(mut slot) = state.known.lock() {
+                *slot = list;
+            }
+            state.looking.store(false, Ordering::Release);
+        });
+        if started.is_err() {
+            self.state.looking.store(false, Ordering::Release);
         }
     }
 
@@ -652,63 +723,78 @@ fn id_for(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
 }
 
+/// Engines that only write down what they were given, for the tests here and those of the whole
+/// speech layer (`speech/mod.rs`). Nothing in them opens an engine or makes a sound.
 #[cfg(test)]
-mod tests {
-    //! The worker with engines that only write down what they were given. Nothing here opens an
-    //! engine or makes a sound.
+pub(super) mod fakes {
     use super::*;
 
-    const INTERNAL: prism_sys::Error = prism_sys::Error(9);
+    pub const LONG: Duration = Duration::from_secs(600);
+
+    /// Waits of milliseconds, and nothing that ends by itself.
+    pub(super) const QUICK: Times = Times {
+        poll: Duration::from_millis(1),
+        rest_after: LONG,
+        stale: LONG,
+        next_try: |_, _| Duration::from_millis(2),
+    };
+
+    pub const INTERNAL: prism_sys::Error = prism_sys::Error(9);
 
     /// What the engines do, and what was done with them.
-    struct Stage {
-        opens: bool,
+    pub struct Stage {
+        pub opens: bool,
         /// Keeps an opening from finishing.
-        hold: bool,
-        refuses: bool,
-        speaking: Result<bool, prism_sys::Error>,
-        tries: usize,
-        open_now: usize,
-        said: Vec<(String, bool)>,
+        pub hold: bool,
+        /// Keeps a look at what can speak from finishing, as a screen reader that hangs does.
+        pub hold_look: bool,
+        /// How many of the next lines are refused.
+        pub refusals: usize,
+        pub speaking: Result<bool, prism_sys::Error>,
+        pub tries: usize,
+        pub looks: usize,
+        pub open_now: usize,
+        pub said: Vec<(String, bool)>,
     }
 
     #[derive(Clone)]
-    struct Engines(Arc<Mutex<Stage>>);
+    pub struct Engines(Arc<Mutex<Stage>>);
 
     impl Engines {
-        fn new(opens: bool) -> Self {
+        pub fn new(opens: bool) -> Self {
             Engines(Arc::new(Mutex::new(Stage {
                 opens,
                 hold: false,
-                refuses: false,
+                hold_look: false,
+                refusals: 0,
                 speaking: Ok(false),
                 tries: 0,
+                looks: 0,
                 open_now: 0,
                 said: Vec::new(),
             })))
         }
 
-        fn with<R>(&self, f: impl FnOnce(&mut Stage) -> R) -> R {
+        pub fn with<R>(&self, f: impl FnOnce(&mut Stage) -> R) -> R {
             f(&mut self.0.lock().unwrap())
         }
 
-        fn said(&self) -> Vec<(String, bool)> {
+        pub fn said(&self) -> Vec<(String, bool)> {
             self.with(|s| s.said.clone())
         }
 
         /// The plain voice, or a chosen one, over these engines, with waits of milliseconds.
-        fn voice(&self, chosen: bool, rest_after: Duration) -> Fallback {
+        pub fn voice(&self, chosen: bool, rest_after: Duration) -> Fallback {
+            self.voice_with(chosen, Times { rest_after, ..QUICK })
+        }
+
+        pub(super) fn voice_with(&self, chosen: bool, times: Times) -> Fallback {
             let engines = self.clone();
-            let times = Times {
-                poll: Duration::from_millis(1),
-                rest_after,
-                next_try: |_, _| Duration::from_millis(2),
-            };
             Fallback::with(times, chosen, move || engines)
         }
     }
 
-    struct Open(Engines);
+    pub struct Open(Engines);
 
     impl Drop for Open {
         fn drop(&mut self) {
@@ -730,13 +816,18 @@ mod tests {
                 }
             })
         }
-        fn look(&mut self) -> Vec<super::super::Engine> {
-            vec![super::super::Engine {
-                id: "fake".into(),
-                name: "Fake".into(),
-                screen_reader: false,
-                available: true,
-            }]
+        fn look(&self) -> Look {
+            let engines = self.clone();
+            Box::new(move || {
+                engines.with(|s| s.looks += 1);
+                until("the look is let go", || engines.with(|s| !s.hold_look));
+                vec![super::super::Engine {
+                    id: "fake".into(),
+                    name: "Fake".into(),
+                    screen_reader: false,
+                    available: true,
+                }]
+            })
         }
     }
 
@@ -746,7 +837,8 @@ mod tests {
         }
         fn speak(&self, text: &str, interrupt: bool) -> Result<(), prism_sys::Error> {
             self.0.with(|s| {
-                if s.refuses {
+                if s.refusals > 0 {
+                    s.refusals -= 1;
                     return Err(INTERNAL);
                 }
                 s.said.push((text.to_string(), interrupt));
@@ -758,7 +850,7 @@ mod tests {
         }
     }
 
-    fn until(what: &str, mut reached: impl FnMut() -> bool) {
+    pub fn until(what: &str, mut reached: impl FnMut() -> bool) {
         let began = Instant::now();
         while !reached() {
             assert!(began.elapsed() < Duration::from_secs(20), "never: {what}");
@@ -766,11 +858,16 @@ mod tests {
         }
     }
 
-    fn lines(of: &[(&str, bool)]) -> Vec<(String, bool)> {
+    pub fn lines(of: &[(&str, bool)]) -> Vec<(String, bool)> {
         of.iter().map(|(t, i)| (t.to_string(), *i)).collect()
     }
+}
 
-    const LONG: Duration = Duration::from_secs(600);
+#[cfg(test)]
+mod tests {
+    //! The worker, with the engines above.
+    use super::fakes::*;
+    use super::*;
 
     /// While the engine opens, two controls come by, name and value each: the second is said, and
     /// whole, and nothing stays counted.
@@ -842,7 +939,7 @@ mod tests {
         assert_eq!(voice.say("12 %", false), Taken::Queued);
         engines.with(|s| s.hold = false);
         until("nobody waits any more", || !voice.busy());
-        assert_eq!(voice.returned(), ["Resonance", "12 %"]);
+        assert_eq!(came_back(&voice), ["Resonance", "12 %"]);
         assert_eq!(voice.say("Volume", true), Taken::Refused);
         assert_eq!(engines.said(), vec![]);
 
@@ -853,30 +950,97 @@ mod tests {
 
         // A line an open engine turns down goes the same way with all that wait behind it, and
         // the engine is opened afresh.
-        engines.with(|s| s.refuses = true);
+        engines.with(|s| s.refusals = 1);
         assert_eq!(voice.say("Width", true), Taken::Queued);
         until("it is settled", || !voice.busy());
-        assert_eq!(voice.returned(), ["Width"]);
-        engines.with(|s| s.refuses = false);
+        assert_eq!(came_back(&voice), ["Width"]);
         until("it is open again", || !voice.is_failing());
         assert_eq!(engines.with(|s| s.open_now), 1);
         assert_eq!(voice.say("Depth", true), Taken::Queued);
         until("it is said", || engines.said() == lines(&[("Pan", true), ("Depth", true)]));
     }
 
-    /// The plain voice has nothing behind it, so one line it refuses does not close it.
+    /// While the engine gives back what it had taken, a line that follows is still taken, behind
+    /// them. Refused, it would go the ordinary way at once, in front of the older ones.
     #[test]
-    fn the_plain_voice_is_not_given_up_for_a_line_it_refuses() {
+    fn a_chosen_engine_that_fails_keeps_the_order_of_its_lines() {
+        let engines = Engines::new(false);
+        engines.with(|s| s.hold = true);
+        let voice = engines.voice(true, LONG);
+        assert_eq!(voice.say("Resonance", true), Taken::Queued);
+        // The moment between the failure and the line's coming back, held still.
+        voice.state.failing.store(true, Ordering::Release);
+        assert_eq!(voice.say("12 %", false), Taken::Queued);
+        engines.with(|s| s.hold = false);
+        until("both are given back", || !voice.busy());
+        assert_eq!(voice.say("Volume", true), Taken::Refused);
+        assert_eq!(came_back(&voice), ["Resonance", "12 %"]);
+    }
+
+    /// The plain voice has nothing behind it, so a line it refuses is said by one opened afresh, at
+    /// once and before anything else: an engine whose audio device is gone would go on refusing.
+    #[test]
+    fn a_line_the_plain_voice_refuses_is_said_by_one_opened_afresh() {
         let engines = Engines::new(true);
-        let voice = engines.voice(false, LONG);
-        engines.with(|s| s.refuses = true);
+        let voice = engines.voice_with(false, Times { next_try: |_, _| LONG, ..QUICK });
+        until("it is open", || engines.with(|s| s.open_now) == 1);
+        engines.with(|s| s.refusals = 1);
         assert_eq!(voice.say("Width", true), Taken::Queued);
-        until("it is settled", || !voice.busy());
+        assert_eq!(voice.say("12 %", false), Taken::Queued);
+        until("both are said", || !voice.busy());
+        assert_eq!(engines.said(), lines(&[("Width", true), ("12 %", false)]));
+        assert_eq!(engines.with(|s| (s.tries, s.open_now)), (2, 1));
         assert!(!voice.is_failing());
-        engines.with(|s| s.refuses = false);
-        assert_eq!(voice.say("Depth", true), Taken::Queued);
-        until("it is said", || engines.said() == lines(&[("Depth", true)]));
-        assert_eq!(engines.with(|s| s.tries), 1);
+    }
+
+    /// A voice that opens and refuses the line again is not opened a third time for it until the
+    /// schedule says so. The line is kept until then, with its value, and nobody waits for it.
+    #[test]
+    fn a_plain_voice_that_goes_on_refusing_waits_for_the_schedule() {
+        let engines = Engines::new(true);
+        let voice = engines.voice_with(false, Times { next_try: |_, _| LONG, ..QUICK });
+        until("it is open", || engines.with(|s| s.open_now) == 1);
+        engines.with(|s| s.refusals = usize::MAX);
+        voice.say("Width", true);
+        voice.say("12 %", false);
+        until("nobody waits for it", || voice.is_failing() && !voice.busy());
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(engines.with(|s| (s.tries, s.open_now)), (2, 0));
+        assert_eq!(voice.say("30 %", false), Taken::Kept);
+
+        // On a schedule that does come round.
+        let voice = engines.voice(false, LONG);
+        voice.say("Width", true);
+        voice.say("12 %", false);
+        until("nobody waits for it", || voice.is_failing() && !voice.busy());
+        assert_eq!(engines.said(), vec![]);
+        engines.with(|s| s.refusals = 0);
+        until("both are said", || engines.said() == lines(&[("Width", true), ("12 %", false)]));
+    }
+
+    /// The question goes to every screen reader, and one that hangs may never answer. That must not
+    /// cost the voice that speaks in its place, and must not leave a thread behind for every time
+    /// somebody asks.
+    #[test]
+    fn a_look_that_hangs_holds_up_no_line() {
+        let engines = Engines::new(true);
+        engines.with(|s| s.hold_look = true);
+        let voice = engines.voice(false, LONG);
+        until("a screen reader is asked", || engines.with(|s| s.looks) == 1);
+        assert!(voice.engines().is_empty());
+        // Two, one after the other: the request above is looked after between them.
+        voice.say("Cutoff", true);
+        until("it is said", || engines.said().len() == 1);
+        voice.say("Resonance", true);
+        until("it is said", || engines.said() == lines(&[("Cutoff", true), ("Resonance", true)]));
+        assert_eq!(engines.with(|s| s.looks), 1, "another thread was sent after the one that hangs");
+
+        engines.with(|s| s.hold_look = false);
+        until("the list is there after all", || !voice.engines().is_empty());
+        until("the next question is asked again", || {
+            voice.engines();
+            engines.with(|s| s.looks) > 2
+        });
     }
 
     /// An engine returns from `speak` at once and speaks on: that is waited for, and an engine that
@@ -927,11 +1091,11 @@ mod tests {
     }
 
     /// With a screen reader speaking, a voice that would not open is left alone until it is
-    /// needed, and what was kept before the screen reader spoke is not said any more.
+    /// needed, and what was kept before the screen reader spoke is soon not said any more.
     #[test]
     fn nothing_is_tried_while_a_screen_reader_speaks_and_no_line_waits() {
         let engines = Engines::new(false);
-        let voice = engines.voice(false, LONG);
+        let voice = engines.voice_with(false, Times { stale: Duration::from_millis(500), ..QUICK });
         until("the first opening has failed", || voice.is_failing());
         assert_eq!(voice.say("Cutoff", true), Taken::Kept);
         voice.stand_by(true);
@@ -949,12 +1113,57 @@ mod tests {
         assert_eq!(engines.said(), lines(&[("Pan", false)]));
     }
 
+    /// The application and the screen reader start together, and the reader is the first to be
+    /// ready. What was handed over while no reader was there waits for an opening that takes
+    /// seconds, and the reader has long said what came after it: that line must not come now.
+    #[test]
+    fn a_line_older_than_the_screen_reader_is_not_said_after_it() {
+        let engines = Engines::new(true);
+        engines.with(|s| s.hold = true);
+        let voice = engines.voice_with(false, Times { stale: Duration::from_millis(5), ..QUICK });
+        voice.say("Cutoff", true);
+        voice.say("440 Hz", false);
+        voice.stand_by(true);
+        std::thread::sleep(Duration::from_millis(20));
+        engines.with(|s| s.hold = false);
+        until("nobody waits for it", || !voice.busy());
+        until("the voice is closed", || engines.with(|s| s.tries == 1 && s.open_now == 0));
+        assert_eq!(engines.said(), vec![]);
+    }
+
+    /// A line the screen reader has just refused is new, and the reader may be lost and found again
+    /// before this thread has read any of it. The line is said nevertheless, and whole.
+    #[test]
+    fn a_line_just_refused_is_said_although_the_screen_reader_is_back() {
+        for opens in [true, false] {
+            let engines = Engines::new(opens);
+            let voice = engines.voice(false, LONG);
+            voice.stand_by(true);
+            until("it is closed, or never was open", || engines.with(|s| s.tries > 0 && s.open_now == 0));
+            engines.with(|s| s.hold = true);
+            voice.say("Cutoff", false);
+            voice.say("440 Hz", false);
+            voice.stand_by(false);
+            voice.stand_by(true);
+            engines.with(|s| {
+                s.opens = true;
+                s.hold = false;
+            });
+            until("it is said", || engines.said() == lines(&[("Cutoff", false), ("440 Hz", false)]));
+        }
+    }
+
+    fn came_back(voice: &Fallback) -> Vec<String> {
+        voice.returned().into_iter().map(|l| l.text).collect()
+    }
+
     fn line(text: &str, interrupt: bool, at: Instant) -> Line {
         Line { text: text.into(), interrupt, at, counted: false }
     }
 
     fn kept(of: &mut Kept, now: Instant) -> Vec<String> {
-        of.take(now).into_iter().map(|l| l.text).collect()
+        of.forget_the_old(now, KEEP_FOR);
+        of.lines.drain(..).map(|l| l.text).collect()
     }
 
     /// One announcement: a line and what follows within a second without interrupting. Anything

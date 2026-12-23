@@ -376,7 +376,10 @@ mod tests {
 
     #[test]
     fn a_stored_value_is_loaded_and_can_be_changed() {
-        load(|k| Some(k == "trace"));
+        // The switches belong to the whole process, and so do the other tests: one that is off after
+        // this is off for all that follow. The screen reader's stays as it is by default, since the
+        // order of the lines is tested with it on (`speech::order_tests`).
+        load(|k| Some(k == "trace" || k == "screen_reader_speech"));
         assert!(trace());
         assert!(!ocr_debug());
         set("ocr_debug", true);
