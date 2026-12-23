@@ -2000,9 +2000,21 @@ mod tests {
         let (s, stop) = Service::spawn_with(worker(), Limits::POLICY, fake_now);
         let moving = Rect::new(7000, 0, 10, 10);
         let still = Rect::new(7100, 0, 10, 10);
+        // The capture thread is kept busy with another picture until both waits are there. Free, it
+        // may come between the two and take a round for the first one alone: the second one's first
+        // round is due when it is asked, whenever the last round was, so there would be two at 0 ms.
+        hold(5582);
+        s.submit_snap(snap(3, Rect::new(5582, 0, 10, 10), SnapKind::Plain, t0));
+        let bound = Instant::now() + Duration::from_secs(10);
+        while locked(&s.inner.state).lane.taking() == 0 {
+            assert!(Instant::now() < bound, "the capture thread never took the picture that keeps it busy");
+            std::thread::sleep(Duration::from_micros(200));
+        }
         s.submit_snap(snap(1, moving, wait(moving, 400, t0), t0));
         s.submit_snap(snap(2, still, wait(still, 300, t0), t0));
-        let mut done: Vec<SnapDone> = Vec::new();
+        release(5582);
+        let mut done = collect_snaps(&s, 1);
+        assert_eq!(done.pop().map(|d| d.id), Some(3), "the picture that kept the thread busy");
         for ms in 0..=500u64 {
             FAKE_MS.store(ms, Ordering::SeqCst);
             let now = fake_now();
