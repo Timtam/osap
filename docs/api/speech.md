@@ -65,7 +65,15 @@ None. It never answers an error value.
 
 ### Windows {#host-speech-output-windows}
 
-The line goes to the running screen reader if there is one (NVDA, JAWS, ZoomText, ZDSR, PC-Talker, Boy PC Reader or Sense Reader) and **Speak through the screen reader** is ticked in the Application settings tab, as it is by default; otherwise to OneCore, or SAPI where OneCore cannot open. Speech reaches them through prism, compiled into the application, so nothing has to be installed alongside it. What is spoken also reaches a **braille display**, unless **Also send what is said to a braille display** is unticked in the Application settings tab. An empty text, or one of spaces only, says nothing.
+The line goes to the running screen reader if there is one (NVDA, JAWS, ZoomText, ZDSR, PC-Talker, Boy PC Reader or Sense Reader) and **Speak through the screen reader** is ticked in the Application settings tab, as it is by default; otherwise to OneCore, or SAPI where OneCore cannot open. Speech reaches them through prism, compiled into the application, so nothing has to be installed alongside it. What is spoken also reaches a **braille display**, unless **Also send what is said to a braille display** is unticked in the Application settings tab; JAWS shows the first 238 characters (UTF-16 units) of a longer line there and speaks all of it. An empty text, or one of spaces only, says nothing.
+
+**The plain voice** is OneCore or SAPI, and what this section says of it goes for either. Each says its lines one after another: a line that interrupts drops what the voice is saying and what waits for it, and a line that does not waits its turn. It plays on the system's default output device, and goes over to another one that becomes the default at the next line.
+
+- **When it is open.** It is opened when the application starts, on a thread of its own, and stays open while no screen reader is speaking the lines. It is closed once a screen reader does, because an open voice keeps an audio output running even while it says nothing, and that can keep the computer from going to sleep. When the screen reader stops taking lines, the voice is opened again at once. Once a screen reader speaks them again, the voice is closed 60 seconds after its own last line, or at once when it has said none.
+- **What a line waits.** The first opening after the application started was measured at 4 to 5 seconds on one computer, 17 at worst, and every later one at 0.13. Lines handed over while it opens wait for it: of several, the last one that interrupts and all that came after it are said, in order.
+- **When none will open**, because the computer has no audio output, say: it is tried again every 3 seconds for a minute and every 30 seconds after that, and while a line is waiting every 3 seconds for five minutes and every 10 seconds after that. The newest line is kept for a voice that opens within five minutes, with the lines that followed it within a second without interrupting; everything older is dropped rather than read out late, and so is the kept line once a screen reader speaks again. The log says `no voice would open (…)` once, with each engine's error, writes `nothing could say this yet, since no voice is open:` with the text of every line kept, and says `a voice opened: …` when one does.
+- **When a line is lost in the voice itself**, because its audio device has gone, say, the log has the reason, as `[dep:prism]`: once in full, then as a count at most once a minute.
+- **At the end.** Quitting the application waits until the voice has finished what it was given, 15 seconds at most.
 
 **When the screen reader stops taking lines.** A line the screen reader refuses is said by the plain voice on the next pass of the loop, about 15 ms later, and so is a line it has not answered within 300 ms; a call that never returns is left waiting on a thread of its own. The log counts those threads (`… left this session, N of them still waiting`), and a call that comes back ends its thread; while **4** are still waiting, no new search is started — every line goes to the plain voice — until one of them comes back, so a screen reader that keeps hanging cannot leave threads behind without end. One refusal is enough: from then on every line goes to the plain voice until a screen reader has been opened afresh, and a reader that opens and then refuses again is looked for again in the same way. With braille on, NVDA, JAWS and ZDSR receive a line as two calls, speech and then braille, and so does PC-Talker while a braille display is connected to it; a failure of either call is a refusal — so when only the braille half failed, the screen reader has already spoken the line and the plain voice says it again.
 
@@ -76,7 +84,9 @@ The screen reader is then looked for on a thread of its own, at once and after t
 
 So a screen reader that answers again is used within about 3 seconds, or within about 10 seconds once it has refused for more than five minutes; one that was closed and started again is used within about 3 seconds when that happened within a minute of the search beginning, and within about 30 seconds later than that. The search itself never ends while nothing opens, but it never stays at the 3-second pace for longer than five minutes of one reader refusing, or the first minute otherwise. The same search runs when no screen reader opened when the application started, so one started afterwards — at a login where both start together, say — is used on the same schedule. It runs only while **Speak through the screen reader** is ticked: a search under way stops at its next look once the box is unticked, and ticking it again looks at once — on the next pass of the loop, about 15 ms later, whether or not anything is said.
 
-None of this runs on the main thread. A look is estimated at about 50 ms of the search's own thread: trying the screen readers in turn was measured at 24 ms on a machine with NVDA, and when none opens they are then asked whether they run, which is estimated at as much again. So the 3-second pace is estimated at about 1.6% of one core, the 10-second pace at about 0.5%, and the 30-second pace at about 0.2%. The search pays about 60 ms once, when it starts, to open prism; a reader that opens and refuses every line starts a new search, and pays that again, after each line.
+None of this runs on the main thread. A look was measured at 31 to 50 ms of the search's own thread, on a machine with NVDA, so the 3-second pace costs about 1.2% of one core, the 10-second pace about 0.4%, and the 30-second pace about 0.1%. A reader that opens and refuses every line starts a new search after each line, which costs another 1 ms to open prism.
+
+ZDSR, PC-Talker and Boy PC Reader are reached through a library that is installed with them, and whether it is there is looked up once, when the application starts. One of the three that is installed later is used from the application's next start on.
 
 The log says what happened: which reader refused a line and prism's error for it (`JAWS refused a line (prism error 9: Internal backend error, …)`); at start-up with none open, `no screen reader would open` — the start-up look cannot tell a reader that is not running from one that runs and refuses; what the search's first look found (`JAWS is running but would not open (…)`, `ZDSR would not open (…); some of its processes run, but they include its background services…`, or `no screen reader is running`); when that changes; when the pace drops, to 10 or to 30 seconds; the reader once it opens — `back to JAWS` after a refusal or a stall, `JAWS is open now` for a search that began at start-up, `speaking through JAWS` after the box was ticked; and that the search stopped when the setting was unticked.
 
@@ -131,9 +141,9 @@ for _, e in host.speech.engines() do
 end
 ```
 
-The answer is a snapshot from a moment ago and a fresh look is started behind it, so the call costs microseconds rather than the 35 ms a look takes — every callback, captured key and hotkey waits for the event loop, and a look while a speech engine is opening was measured at 2.7 seconds. For "which screen readers are running" a moment-old answer is the right kind: it changes when somebody starts or quits one, not between two lines of Luau.
+The answer is a snapshot from a moment ago and a fresh look is started behind it, so the call costs microseconds rather than the tens of milliseconds a look takes — every callback, captured key and hotkey waits for the event loop, and a look asked for while a speech engine is opening waits until it has opened. For "which screen readers are running" a moment-old answer is the right kind: it changes when somebody starts or quits one, not between two lines of Luau.
 
-**It can be empty just after start-up, and that is not the same as "nothing can speak here."** The first snapshot is taken behind the scenes rather than at launch, deliberately — a session that says nothing should not pay for opening a synthesiser — so a module that asks immediately may be told there is nothing (on a Mac, nothing but `voiceover`). Measured: on one macOS machine the list arrived after 282 ms, while on one Windows machine two consecutive runs took 500 ms and **5500 ms** before a plain voice could be chosen. A module that picks a voice should keep looking rather than ask once and believe the answer; `tools/speech-probe` is written that way and says how long it waited.
+**It can be empty just after start-up, and that is not the same as "nothing can speak here."** The first snapshot is taken behind the scenes, so that starting the application does not wait for it, and a module that asks immediately may be told there is nothing (on a Mac, nothing but `voiceover`). On Windows it follows the first opening of the plain voice, whether or not that succeeds. Measured: on one macOS machine the list arrived after 282 ms, while on Windows it takes as long as that opening, 4 to 5 seconds on one computer. A module that picks a voice should keep looking rather than ask once and believe the answer; `tools/speech-probe` is written that way and says how long it waited.
 
 ### Returns {#host-speech-engines-returns}
 
@@ -148,7 +158,7 @@ None. It never answers an error value. It never raises.
 
 ### Windows {#host-speech-engines-windows}
 
-Nine entries once the list has filled, always the same nine, because they are what the application was compiled to reach: `nvda`, `jaws`, `zoomtext`, `zdsr`, `pctalker`, `boypcreader`, `sensereader` — and `sapi` and `onecore`, which are Windows itself and therefore always available. Before it has filled there are none; see above.
+Nine entries once the list has filled, always the same nine, because they are what the application was compiled to reach: `nvda`, `jaws`, `zoomtext`, `zdsr`, `pctalker`, `boypcreader`, `sensereader` — and `sapi` and `onecore`, which are Windows itself and therefore always available: that says the engine is there, not that the computer has an audio output to hear it on. Before it has filled there are none; see above.
 
 ### macOS {#host-speech-engines-macos}
 
@@ -188,9 +198,9 @@ It refuses rather than accepting and quietly speaking somewhere else, because a 
 
 **The choice belongs to the module VM**, which is the unit this API can honestly promise. `host.speech` falls through to the VM owner rather than to the module that defined the code, so a `use` written inside a shared framework belongs to whichever module inherited it — and that is the module somebody installed and enabled, which makes it the right owner of the decision.
 
-Two things worth knowing before reaching for it. The first line after a choice may wait for the engine to open, measured at 2.0 s for SAPI and 3.5 s for OneCore; that happens on the new voice's own thread, so nothing else waits with it and the lines queue rather than being lost. And `interrupt` only ever applied to the engine being addressed — two engines are two queues, so a module speaking through its own voice will not cut off what the overlay is saying through the user's. That is the same everyday situation as another application talking over a screen reader, not a new one.
+Two things worth knowing before reaching for it. The first line after a choice may wait for the engine to open; how long is under Windows and macOS below. And `interrupt` only ever applied to the engine being addressed — two engines are two queues, so a module speaking through its own voice will not cut off what the overlay is saying through the user's. That is the same everyday situation as another application talking over a screen reader, not a new one.
 
-A chosen engine that later stops answering falls through to the ordinary path rather than to silence.
+A chosen engine that cannot take a line falls through to the ordinary path rather than to silence, and the choice stands: it is used again once it can.
 
 ### Returns {#host-speech-use-returns}
 
@@ -212,6 +222,13 @@ None of these is raised. Each comes as the second value.
 ### Windows {#host-speech-use-windows}
 
 Any id from `host.speech.engines()` that reports `available`. Before the list has filled, an id of the nine this build reaches is `not_ready` and any other is `not_found`.
+
+The first module to choose an engine has it opened, on a thread of its own, so nothing else waits with it; a second module that chooses the same one shares it. That takes about as long as the plain voice's openings: 0.13 s for `sapi` and `onecore` once a voice has been open since the application started, which is the usual case because the plain voice is opened at start, and 4 to 5 seconds otherwise, on the computer it was measured on; a screen reader takes some milliseconds. Lines handed over meanwhile wait, and follow the same rule as the plain voice's: of several, the last one that interrupts and all that came after it.
+
+- **An engine that will not open** gives the newest line back, with the lines that followed it within a second without interrupting, and the ordinary path says them, without interrupting. Until it opens, every line of the module goes the ordinary way at once. It is tried again every 3 seconds for a minute and every 30 seconds after that.
+- **An engine that refuses a line** hands that line to the ordinary path in the same way, and is closed and opened afresh on the same schedule, the first time 3 seconds later.
+- **A screen reader that hangs is not noticed here.** The 300 ms after which [`output`](#host-speech-output-windows) turns to the plain voice are watched on the ordinary path only: lines for a chosen screen reader that stopped answering wait until it answers. A module that only wants the user's screen reader needs no choice; the ordinary path is that.
+- **It stays open** until the application ends, also after `host.speech.use(nil)`, and keeps an audio output running for that time, which can keep the computer from going to sleep.
 
 ### macOS {#host-speech-use-macos}
 

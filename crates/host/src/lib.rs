@@ -1063,8 +1063,9 @@ impl Shared {
 
     /// The log's end-of-tick work, on both event loops: the captured-set line `refresh_captured`
     /// left, once per tick and only when it changed; and, once a second, the counts of module
-    /// errors that stopped repeating before their minute was up, and of system events that came
-    /// again and again (`system_events::Since::due`).
+    /// errors that stopped repeating before their minute was up, of system events that came
+    /// again and again (`system_events::Since::due`), and of what prism reported
+    /// (`speech::prism_log`).
     fn log_housekeeping(&self) {
         let pending = self.captured_line.borrow_mut().0.take();
         if let Some(line) = pending {
@@ -1090,6 +1091,8 @@ impl Shared {
         for line in system {
             logging::line("system", &line);
         }
+        #[cfg(windows)]
+        speech::prism_log::write_due_counts();
     }
 }
 
@@ -5575,10 +5578,10 @@ impl Manager {
         // as its first act, and the speech engines below can take seconds to open, so a module
         // asking for the languages in its `activate` finds them there.
         let (ocr, ocr_shutdown) = ocr::service::Service::spawn(backend.ocr_worker());
-        // Timed because it is not free and it is not obvious: building the fallback speech
-        // engine measured 3.1 seconds in a test, and this call is synchronous — that is
-        // start-up time the user waits through, for a voice that on a machine with a screen
-        // reader will very likely never say anything.
+        // Timed because this call is synchronous, so all of it is start-up time the user waits
+        // through. On Windows it only starts the threads that open prism and an engine, which
+        // takes seconds; anything but a few milliseconds here means that has come back onto this
+        // thread.
         let began = Instant::now();
         let speech = match speech::Speech::new() {
             Ok(s) => s,
@@ -6211,10 +6214,11 @@ impl Manager {
                 // is torn down, whichever Quit ended the loop. Speech runs on workers of its own,
                 // which the end of the process would cut off while one still holds a line; on a
                 // Mac an AppleScript call hands it to VoiceOver. Handed over is not said: a
-                // screen reader says it in a process of its own, but the system voice of a Mac
-                // queues it in this one and goes on, so the end of the process can still cut it
-                // short (TODO.md), and a notification is not waited for at all. With nothing
-                // waiting this returns at once; it waits 15 s at most.
+                // screen reader says it in a process of its own, and the plain voice of Windows,
+                // which speaks from this one, is waited for until it has finished. But the system
+                // voice of a Mac queues it in this process and goes on, so the end of the process
+                // can still cut it short (TODO.md), and a notification is not waited for at all.
+                // With nothing waiting this returns at once; it waits 15 s at most.
                 self.wait_for_speech();
             }
         } else {
@@ -6225,15 +6229,47 @@ impl Manager {
     }
 
     fn wait_for_speech(&self) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            self.shared.speech.pump();
-            let speaking = self.shared.speech.is_speaking();
-            if !speaking || Instant::now() > deadline {
-                break;
+        let speech = &self.shared.speech;
+        wait_while(Duration::from_secs(15), Duration::from_millis(50), || {
+            speech.pump();
+            // A worker that gives lines back stops counting them afterwards. So when nothing is
+            // counted any more, whatever came back is there to be said, and is looked for once
+            // more before this ends.
+            speech.is_speaking() || {
+                speech.pump();
+                speech.is_speaking()
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        });
+    }
+}
+
+/// Waits until `busy` says no, asking every `every`, and for `at_most` in all: a speech engine
+/// that never finishes, or a screen reader that never answers, cannot hold the application open
+/// for longer.
+fn wait_while(at_most: Duration, every: Duration, mut busy: impl FnMut() -> bool) {
+    let deadline = Instant::now() + at_most;
+    while busy() && Instant::now() < deadline {
+        std::thread::sleep(every);
+    }
+}
+
+#[cfg(test)]
+mod wait_while_tests {
+    use super::*;
+
+    #[test]
+    fn it_ends_when_nothing_is_busy_and_at_the_limit_at_the_latest() {
+        let ms = Duration::from_millis;
+        let mut left = 3;
+        wait_while(Duration::from_secs(600), ms(1), || {
+            left -= 1;
+            left > 0
+        });
+        assert_eq!(left, 0);
+
+        let began = Instant::now();
+        wait_while(ms(40), ms(1), || true);
+        assert!(began.elapsed() >= ms(40), "{:?}", began.elapsed());
     }
 }
 
@@ -8170,7 +8206,8 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     // host.speech.engines() -> { { id, name, screenReader, available }, … }
     //
     // What could speak on this machine, and what can right now. A module asks so that it can
-    // choose; nothing is chosen by asking. Costs about 35 ms — a question, not a hot path.
+    // choose; nothing is chosen by asking. The answer is the last look's, and asking starts the
+    // next one on the voice's thread, so it costs this thread nothing.
     let sh = shared.clone();
     speech.set(
         "engines",
@@ -8193,8 +8230,8 @@ fn install_host_api(lua: &Lua, shared: &Rc<Shared>, idx: usize) -> Result<Table>
     //
     // A module chooses what speaks for IT. Refused when the engine is not there, with why,
     // because accepting and quietly speaking somewhere else would be a promise not kept. Choosing
-    // costs the engine's opening time on its own thread — 2.0 s for SAPI, 3.5 s for OneCore —
-    // which the lines queue behind rather than being lost to.
+    // costs the engine's opening time on its own thread, which can be seconds, and the lines queue
+    // behind it rather than being lost to it.
     // Registered wherever `Speech` can honour them, which since 2026-09-04 is macOS as well.
     // These went cross-platform in `Speech` and were left behind here for one commit, which
     // made `engines()` list voices no module could select — a control claiming exactly what
@@ -13568,6 +13605,31 @@ mod option_and_speech_wiring_tests {
         // Ticking the setting is seen on every pass of the loop, not only when a line is said.
         let pump = body(SPEECH, "pub fn pump(&self)");
         assert!(pump.contains("self.prism.borrow_mut().rearm();"), "pump no longer re-arms on a tick of the setting");
+    }
+
+    /// The plain voice's rules are tested where they are written, with engines that make no sound
+    /// (`speech/fallback.rs`); these are the places outside it without which they would not run.
+    #[test]
+    fn the_plain_voice_hears_of_the_screen_reader_and_its_lines_come_back() {
+        let pump = body(SPEECH, "pub fn pump(&self)");
+        // After the screen reader's worker was replaced, so that a loss is seen in the same pass.
+        let retried = pump.find("self.prism.borrow_mut().retry_if_due();").expect("the search");
+        let asked = pump.find("let stand_by = on && self.prism.borrow().via_screen_reader();").expect("the question");
+        let told = pump.find("self.fallback.stand_by(stand_by);").expect("the plain voice told");
+        assert!(retried < asked && asked < told);
+        // What a chosen engine gives back is said, and not by the engine that gave it back.
+        assert!(pump.contains("fallback::Fallback::returned"));
+        assert!(pump.contains("for text in returned {\n                self.say(&text, false);"));
+        // Quitting waits for either kind of voice.
+        let speaking = body(SPEECH, "pub fn is_speaking(&self) -> bool");
+        assert!(speaking.contains("self.fallback.busy()"));
+        assert!(speaking.contains("self.voices.borrow().values().any(fallback::Fallback::busy)"));
+        // Prism's log is asked for before either worker opens a library, and its counts are written.
+        for (file, open) in [(PRISM, "Context::open()"), (include_str!("speech/fallback.rs"), "Context::open()")] {
+            let listened = file.find("prism_log::listen();").expect("prism's log is listened to");
+            assert!(listened < file.find(open).expect("a library is opened"));
+        }
+        assert!(body(include_str!("lib.rs"), "fn log_housekeeping(&self)").contains("speech::prism_log::write_due_counts();"));
     }
 }
 

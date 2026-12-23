@@ -3,11 +3,156 @@
 *Decision document, 2026-09-01. Basis: a real from-source build of `ethindp/prism` v0.18.2 on
 the development machine, a linked and executed test program, plus eight agents reading the
 source of prism, of `tts-rs` and of this repository. Belongs to
-[host-api-capability-catalog.md](host-api-capability-catalog.md).*
+[host-api-capability-catalog.md](host-api-capability-catalog.md). Since 2026-12-23 the build uses
+prism v1.0.0-rc1; the next section says what that changed, and passages further down that it made
+untrue say so where they stand.*
 
 Speech is the whole output of this application. Everything below is shaped by one rule: a
 failure that ends in silence is worse than a failure that says the wrong thing, because
 silence is indistinguishable from "nothing happened".
+
+## Prism 1.0.0-rc1 (2026-12-23)
+
+The submodule is at `4f5d359`, the tag v1.0.0-rc1. It is taken before the final 1.0 because that has
+no date and the work on our side is the same; v0.18.4, the last release before it, plays the plain
+voice on the *communications* device.
+
+### What is gone
+
+- **The delay-loaded DLLs and everything around them.** Prism loads the clients of ZDSR, PC-Talker
+  and Boy PC Reader at run time now. The `/delayload:` arguments, the import libraries, the copy of
+  both in `crates/app/build.rs` and `crates/host/build.rs`, and prism issue #109 went with them.
+- **The rule that OneCore may be asked about itself only once.** Closing a library no longer shuts
+  COM down under it. `crates/prism-sys/tests/probe_safety.rs` asks all nine backends from second
+  and third libraries, on one thread and on fresh ones.
+- **Opening and closing being unsafe.** 60 rounds of opening and closing OneCore beside a library
+  with NVDA in use, and 40 of SAPI alone, went through in one process each, with handles, memory
+  and threads as before; both processes ended normally. The worker threads stay all the same: a
+  backend belongs to one thread, and a first opening takes seconds.
+
+### What prism no longer does, and we do
+
+- **The COM apartment.** Up to 0.18.2 `prism_init` made the calling thread a single-threaded
+  apartment. JAWS is registered as `ThreadingModel=Apartment`, so in such a thread it is the
+  thread's own, and anywhere else COM puts it on one thread the whole process shares, where one
+  hung JAWS call would block every other question to JAWS, the search for a screen reader among
+  them. So `Context::open` enters the apartment itself (`crates/prism-sys/src/apartment.rs`), leaves
+  it with the last thing opened from that context, and takes one hold on COM for the life of the
+  process, so that COM cannot be unloaded between two libraries.
+- **Unwinding.** Prism throws and catches in its own code and says so nowhere: without `/EHsc` a
+  caught exception skips the destructors, and a lock it held stays held, which in the plain voice
+  is silence until a restart. `build.rs` passes the flag, and refuses a library compiled without it.
+- **Its log.** The speech engines take a line, answer success and say it on a thread of their own.
+  When that fails there, the reason is in prism's log and nowhere else, so its warnings and errors
+  go into ours, as `[dep:prism]`, each once in full and then as a count at most once a minute
+  (`crates/host/src/speech/prism_log.rs`). Every message this build can write was read: they name
+  operations, devices, voices and error codes, and never the text of a line.
+
+### How the plain voice behaves now
+
+OneCore and SAPI were rewritten in prism. `speak` returns at once and the line waits in the engine;
+a line that does not interrupt is said after the one before, where 0.18.2 cut that one off. Both
+play on the default output device and follow it when it changes, both answer truthfully whether they
+are speaking, and **neither opens without an audio output**, where 0.18.2 did. What that asked of
+`crates/host/src/speech/fallback.rs`:
+
+- An opening that fails is tried again on the schedule of the search for a screen reader
+  (`pace.rs`), for the plain voice and for a chosen engine. Until then the plain voice keeps the
+  newest announcement, for five minutes at most, and a chosen engine's lines go the ordinary way.
+  The list of engines is filled after the first attempt, whichever way it went.
+- The queue keeps everything from the last interrupting line on, by the same function as the screen
+  reader's worker (`queue.rs`). It used to keep the newest line alone, which could say a value
+  without its name.
+- Quitting waits for the engine to have finished, not only for it to have taken the line, within
+  the 15 seconds there always were.
+
+### When the plain voice is open
+
+An open engine plays silence for as long as it is open. Whether that keeps Windows from sleeping was
+to be measured first, and could not be answered directly on the machine at hand:
+
+| What | Measured |
+|---|---|
+| `SYSTEM_REQUIRED` in the system's execution state, asked with `CallNtPowerInformation` ten times a second: before anything of ours was open | in 200 of 200 looks |
+| the same with OneCore open and silent, 30 s | in 279 of 279 |
+| the same with SAPI open and silent, 15 s | in 150 of 150 |
+| the same after closing | in 50 of 50 and 30 of 30 |
+| our process's audio session while an engine is open and silent | active the whole time, for either engine |
+| the same after closing | gone within 250 ms |
+
+Other programs blur the first four rows completely: NVDA and two more had active audio streams of
+their own all along, and any one of them is enough to set the flag. `powercfg /requests`, which would
+name the programs, needs an administrator. What the last two rows show is that an open engine keeps
+an audio stream running, and a running stream is what Windows names ("An audio stream is currently
+in use") when it says why a computer does not go to sleep. That ours counts like any other is a
+conclusion and not a measurement. It is taken for true, because the price of being wrong is a computer
+that never sleeps again and never says why.
+
+Opening costs, on the same machine, in milliseconds or seconds as given:
+
+| Opening | OneCore | SAPI |
+|---|---|---|
+| the first in a process, on a thread such as ours | 4 to 5 s; 17 s twice, after a pause and under load | 4 to 5 s |
+| every later one in the same process, also after two idle minutes | 0.13 s, 0.5 at worst in 60 | 0.13 s, 0.2 at worst in 40 |
+| the first, on a multithreaded thread in a process without any single-threaded one | 0.21 to 0.39 s | 0.24 to 0.31 s |
+| the first, on a multithreaded thread beside a library with NVDA in use | 4 to 5 s | not measured |
+
+So the slow first opening is no property of the voice's own thread. It comes as soon as the process
+has a single-threaded apartment anywhere, which this application always has: its main thread is one.
+What takes the time there is, by the modules loaded meanwhile, the audio enhancement software of
+this machine's sound card (ASUS Sonic Suite). A computer without it was not measured.
+
+Hence the rule, which differs from both obvious ones. *Open for the whole session* would keep an
+audio stream running on the computer of everybody who uses a screen reader. *Open at the first need*
+would answer a screen reader that has just died with 4 to 17 seconds of silence. **So the voice is
+opened once at start, in the background, whatever speaks; it is closed as soon as a screen reader
+speaks the lines, and opened again, now in 0.13 s, as soon as that one stops taking them.** Once a
+screen reader is back, the voice is closed a minute after its last line, so that a screen reader that
+is restarted twice does not open and close it each time. With no screen reader it stays open: there
+it is the only voice, and a line must not wait. A chosen engine stays open for the session as well.
+
+The apartment also costs nothing where it was suspected to: asking JAWS whether it runs, before an
+engine is opened, no longer makes a difference in the application, since the apartment that makes the
+opening slow is there anyway.
+
+Other numbers, same machine, NVDA running, JAWS not installed: opening the library 100 to 120 ms the
+first time in a process and 1 ms after that. A look of the searcher, which tries to open all seven
+screen readers and then asks each whether it runs, 60 to 84 ms the first time in a process and 31 to
+50 after that, of which the opening is 1 to 3: the client libraries of ZDSR, PC-Talker and Boy PC
+Reader are looked for once in a process, and so is the answer that they are not there. So the
+searcher costs about 1.2 % of one core at 3 s, 0.4 % at 10 s and 0.1 % at 30 s, where 1.6 % was
+estimated before. Asking alone: NVDA about 1 ms, JAWS 4 to 6, SAPI 2.5, OneCore 4 to 5. All of it
+from `voice_cost`, `sweep_cost` and `availability_cost` in `crates/prism-sys`.
+
+### What remains
+
+- The 300 ms deadline, one strike, the search, and declining empty text: NVDA's calls still have no
+  timeout, its binding is still never made again, and `""` is still answered as invalid.
+- `output` is still speech and then braille, and an error in the second half costs the first.
+- SAPI drops lines without a word, in its log either, when rebuilding after a device change has
+  failed and the old device becomes the default again.
+- SAPI sets rate 0 for every line, so the rate the user set for SAPI in Windows no longer applies.
+- The audio stream runs for as long as an engine is open. Somebody who uses no screen reader has it
+  running for as long as the application does.
+- A DAW that wants the audio device for itself was not tried: it would have silenced the screen
+  reader of whoever works on the machine. While a screen reader speaks, our voice is closed and
+  cannot stand in the way; the screen reader's own can.
+
+### What only a live test can settle
+
+With NVDA: lines and braille; quitting it and starting it again; with it off, a name and then its
+value, fast Tab, the beginnings of words, since the engine trims silence, and the sentence at
+quitting; starting without an audio output and then plugging in a headset. With JAWS: whether it
+opens at all, whether the first line stays under 300 ms, braille below and above 238 characters,
+recovery after error 9, after a restart, and with NVDA started after JAWS hangs. Whether the
+computer goes to sleep with only a screen reader and this application running.
+
+### Prismer
+
+The official Rust bindings were looked at and not taken. Their release contains v0.18.4, their API
+is already replaced by an unreleased one, and their build of prism has no unwinding, which is the
+silence described above. Worth another look when crates.io has the new API on a tagged prism no older
+than ours, built with unwinding and optimisation.
 
 ## What is being replaced, and what is not
 
@@ -139,7 +284,8 @@ delay load dependencies: ZDSRAPI_x64.dll, byctrl-x64.dll, PCTKUSR.dll
 ```
 
 and in the ordinary import table, not at all — which is what lets the application start on a
-machine that has none of those screen readers.
+machine that has none of those screen readers. (Since 1.0.0-rc1 they appear in neither: prism loads
+them itself, when one of those screen readers is asked.)
 
 ### The trap that would have shipped as silence
 
@@ -179,6 +325,10 @@ message.
 ## Design
 
 ### One thread, and it is not optional
+
+*(Since 1.0.0-rc1 the apartment is ours to enter and leave, `crates/prism-sys/src/apartment.rs`, and
+every C function of prism catches what it throws. The two that decide it are unchanged: a backend is
+not thread-safe, and a call into a hung screen reader cannot be cancelled.)*
 
 `prism_init`, backend creation and every later call live on one dedicated thread, exactly as
 `voiceover.rs` does. Four separate problems collapse into that one decision.
@@ -237,6 +387,8 @@ is a deliberate, stated regression: `package.ps1` ships `SAAPI64.dll` today prec
 
 ### Keeping the four means the delay-load flags are not optional
 
+*(Until 1.0.0-rc1. None of this is needed any more.)*
+
 `zdsr`, `pc_talker` and `boy_pc_reader` reference vendor DLLs — `ZDSRAPI_x64.dll`,
 `PCTKUSR.dll`, `byctrl-x64.dll` — that ship with those screen readers and exist on nobody
 else's machine. Compiled in without `/DELAYLOAD`, the executable **does not start at all**:
@@ -285,6 +437,9 @@ enable it on the same crate, and cargo unified the features. A borrowed feature 
 dependency you do not know you have until the lender leaves.
 
 ### Opening a library repeatedly is the thing that breaks
+
+*(Until 1.0.0-rc1. The causes are gone, and the shape that came out of them is still the right one:
+whoever asks or speaks needs a library on a thread that stays.)*
 
 Everything unusual in the shape of the engine list comes from one property, found three
 separate times before it was recognised: **a prism library is safe to open once and keep, and
@@ -335,7 +490,7 @@ assert the invariant: any backend that opens must also claim `IS_SUPPORTED_AT_RU
 window — short, but real — in which lines were handed to a worker about to find nothing, and
 each of those would reach the user late, through the fallback, for no reason.
 
-**One searcher, not one per attempt.** Measured: a sweep of the seven screen-reader backends
+**One searcher, not one per attempt.** Measured with 0.18.2: a sweep of the seven screen-reader backends
 with only NVDA present costs 86 ms, of which **62 ms is `prism_init`** — the library, not the
 looking. The four readers nobody here can test are most of the rest, at 5–6.5 ms each, because
 each goes through the process list; JAWS and ZoomText answer in under 100 µs. So the searcher
@@ -432,7 +587,8 @@ returns early for empty or whitespace-only text, and `INVALID_UTF8` never demote
 **`is_speaking` is not implemented.** Measured on this machine: the NVDA backend's feature
 bits have the `IS_SPEAKING` bit clear and the call returns `Not implemented`. It is gated on
 the running NVDA exposing a newer RPC interface. So it is never called: `Speech::is_speaking()`
-is driven from our own pending counter, as `voiceover.rs` already does. A one-strike rule with
+is driven from our own pending counter, as `voiceover.rs` already does. (That is for a screen
+reader. The speech engines of 1.0.0-rc1 do answer it, and the plain voice asks them.) A one-strike rule with
 that call in the loop would demote a perfectly healthy NVDA on the first `wait_for_speech`
 iteration.
 
@@ -521,7 +677,8 @@ hear.
    has **no LICENSE file** while every crate declares `GPL-3.0-or-later`; MPL-2.0 §3.2
    requires telling recipients how to obtain the source, so the GPL-3 text goes to the root and
    prism's `LICENSES/` tree into the ZIP. Prism's own `NOTICE` is not a sufficient attribution
-   list — it omits highway (Apache-2.0) and NVGT (Zlib). Cargo sees prism-sys as having no
+   list — it omits highway (Apache-2.0) and NVGT (Zlib); in 1.0.0-rc1 it names them, without the
+   licence texts. Cargo sees prism-sys as having no
    dependencies, so nothing will ever tell us about a CVE in the seven vendored libraries;
    record their versions next to the pinned SHA.
 8. **Remove `tts` from the Windows build** (1 h), once the trial has held. Its own commit,
@@ -541,21 +698,22 @@ the dedicated thread and the 300 ms deadline; the parked thread is leaked on pur
 
 **The process aborts**, from a C++ exception crossing the FFI boundary or a null backend
 pointer. Mitigated by null checks and by compiling OneCore's throwing paths out of reach of
-the event loop — not fully eliminable, because prism does not guard its own boundary.
+the event loop — not fully eliminable, because prism does not guard its own boundary. (It does since
+0.18.4, for exceptions; the null checks stay ours.)
 
 **A whole-archive regression ships**: zero backends, exit 0, total silence, no diagnostic.
 Only the name-asserting smoke test can catch it, and today that test runs only where somebody
 runs it.
 
 **An upstream behavioural regression on a version bump.** Issue #49 is the precedent, in our
-backend and our failure mode. Also open: #68 (`prism_backend_output` rejecting valid UTF-8 by
+backend and our failure mode. The three open when this was written, #68 (`prism_backend_output` rejecting valid UTF-8 by
 byte-length parity — the braille call), #97 (SAPI silently dropping any string that starts
-with `<`), #96 (text corrupted on some CPUs by the vendored simdutf). The `<` bug is worth a
-guard in prism-sys regardless.
+with `<`) and #96 (text corrupted on some CPUs by the vendored simdutf), are fixed in
+1.0.0-rc1, whose own list is under *What remains* above.
 
 **The application does not launch**, because a delay-load flag was dropped when the backend
 list changed. Loud and immediate rather than silent, and caught by the smoke test that starts
-the executable.
+the executable. (Not possible any more since 1.0.0-rc1.)
 
 **Two CRTs in one process**, signalled only by an `LNK4098` buried in cargo output. Prism's
 default is a generator expression that makes a debug build `/MTd`. Removed entirely by passing

@@ -28,6 +28,12 @@ mod fallback;
 mod pace;
 #[cfg(windows)]
 mod prism;
+/// What prism itself reports, in our log.
+#[cfg(windows)]
+pub(crate) mod prism_log;
+/// Which queued lines an interrupting one has overtaken. Pure; see the file.
+#[cfg(windows)]
+mod queue;
 /// When the VoiceOver path is tried again after a refusal, and which refusals park it for the
 /// session. Pure, so its tests run where `cargo test` runs; see the file.
 #[cfg(any(target_os = "macos", test))]
@@ -105,6 +111,10 @@ pub struct Speech {
     /// is usually the moment that path has stopped answering.
     #[cfg(windows)]
     fallback: fallback::Fallback,
+    /// Whether the plain voice was last told that a screen reader speaks, so that it hears of
+    /// changes only.
+    #[cfg(windows)]
+    stand_by: Cell<bool>,
     /// The Windows screen reader. `RefCell` because re-arming after a failure replaces the
     /// whole worker: the backend it spoke through is dead, and prism's binding to it is
     /// fixed for the lifetime of the instance and never retried.
@@ -142,9 +152,10 @@ pub struct Speech {
     chosen: RefCell<HashMap<usize, String>>,
     /// One long-lived worker per chosen engine, shared by every VM that chose it.
     ///
-    /// Never torn down. Opening a library is the expensive and fragile part — 2.0 s for SAPI,
-    /// 3.5 s for OneCore, and repeatedly opening and closing one has crashed and hung here —
-    /// so once a voice exists it stays.
+    /// Never torn down: a module that chose a voice speaks through it for as long as it runs,
+    /// and the first line after a pause must not wait for the engine to open again. The price is
+    /// that the engine keeps an audio output running until the application ends (`fallback.rs`),
+    /// which is why the plain voice, chosen by nobody, does not do this.
     #[cfg(windows)]
     voices: RefCell<HashMap<String, fallback::Fallback>>,
 }
@@ -156,6 +167,8 @@ impl Speech {
             av: avspeech::AvSpeech::new(),
             #[cfg(windows)]
             fallback: fallback::Fallback::new(),
+            #[cfg(windows)]
+            stand_by: Cell::new(false),
             #[cfg(windows)]
             prism: RefCell::new(prism::Prism::new()),
             #[cfg(target_os = "macos")]
@@ -188,18 +201,18 @@ impl Speech {
 
     /// Says `text` for a particular module VM, honouring whatever engine it chose.
     ///
-    /// A choice that cannot speak — its engine gone, its worker never opened — falls through
+    /// A choice that cannot speak — its engine gone, or one that would not open — falls through
     /// to the ordinary path rather than to silence. The module hears its own voice when it
-    /// can and the user's when it cannot, which is the right way round.
+    /// can and the user's when it cannot, which is the right way round. On Windows an engine still
+    /// opening takes the line, and gives it back if the opening fails ([`Speech::pump`]).
     #[cfg(any(windows, target_os = "macos"))]
     pub fn say_for(&self, vm: usize, text: &str, interrupt: bool) {
         let chosen = self.chosen.borrow().get(&vm).cloned();
         if let Some(id) = chosen {
             #[cfg(windows)]
             {
-                let spoke =
-                    self.voices.borrow().get(&id).is_some_and(|v| v.say(text, interrupt));
-                if spoke {
+                let taken = self.voices.borrow().get(&id).map(|v| v.say(text, interrupt));
+                if taken == Some(fallback::Taken::Queued) {
                     return;
                 }
             }
@@ -230,9 +243,10 @@ impl Speech {
     /// its screen reader not running (`unavailable`). Refusing is the honest answer: accepting
     /// and then quietly speaking somewhere else would be a control claiming what it cannot honour.
     ///
-    /// The first line after a choice may wait for the engine to open, which was measured at
-    /// 2.0 s for SAPI and 3.5 s for OneCore. That happens on the new voice's own thread, so
-    /// nothing else waits with it, and the lines queue rather than being lost.
+    /// On Windows the first line after a choice may wait for the engine to open: 0.13 s once an
+    /// engine has been open in this process, and 4 to 5 s before (`fallback.rs`). That happens on
+    /// the new voice's own thread, so nothing else waits with it, and the lines queue rather than
+    /// being lost.
     #[cfg(any(windows, target_os = "macos"))]
     pub fn use_engine(&self, vm: usize, id: Option<&str>) -> Result<(), HostError> {
         let Some(id) = id else {
@@ -342,12 +356,7 @@ impl Speech {
             if on && self.prism.borrow().say(text, interrupt) {
                 return;
             }
-            if !self.fallback.say(text, interrupt) {
-                // Nowhere left to fall. Written down rather than dropped, because an
-                // application that has gone completely mute should at least be able to say
-                // why afterwards.
-                crate::logging::line("speech", &format!("nothing could say: {text}"));
-            }
+            self.say_plainly(text, interrupt);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -359,11 +368,28 @@ impl Speech {
         }
     }
 
+    /// Says `text` through the plain voice, behind which there is nothing.
+    ///
+    /// Written down when it cannot be said, because an application that has gone completely mute
+    /// should at least be able to say why afterwards. That goes for a line that is kept for a
+    /// voice opening later as well: the next one replaces it, so it is usually never heard.
+    #[cfg(windows)]
+    fn say_plainly(&self, text: &str, interrupt: bool) {
+        use fallback::Taken;
+        match self.fallback.say(text, interrupt) {
+            Taken::Queued => {}
+            Taken::Kept => crate::logging::line(
+                "speech",
+                &format!("nothing could say this yet, since no voice is open: {text}"),
+            ),
+            Taken::Refused => crate::logging::line("speech", &format!("nothing could say: {text}")),
+        }
+    }
+
     /// Everything that could speak on this machine, whether or not it can right now.
     ///
     /// Answered without opening anything: opening a speech engine costs seconds, and this is
-    /// a question a module may ask. See `prism_sys::Context::is_available` for how, and for
-    /// the one backend that must never be asked twice.
+    /// a question a module may ask. See `prism_sys::Context::is_available` for how.
     ///
     /// The list is the same for every caller and carries no notion of "mine" — a module's own
     /// choice is asked for separately, so this record can be logged, cached or handed on
@@ -440,8 +466,9 @@ impl Speech {
         }
     }
 
-    /// Whether anything is still waiting to be said. On macOS this is only ever a lower
-    /// bound: once VoiceOver has been handed a line, its own queue is not ours to inspect.
+    /// Whether anything is still waiting to be said, or on Windows being said by an engine of this
+    /// process, which the end of the process would cut off. For a screen reader this is only ever
+    /// a lower bound: once it has been handed a line, its own queue is not ours to inspect.
     pub fn is_speaking(&self) -> bool {
         #[cfg(target_os = "macos")]
         if self.vo.pending() {
@@ -449,7 +476,9 @@ impl Speech {
         }
         #[cfg(windows)]
         {
-            return self.prism.borrow().pending() || self.fallback.pending();
+            return self.prism.borrow().pending()
+                || self.fallback.busy()
+                || self.voices.borrow().values().any(fallback::Fallback::busy);
         }
         #[cfg(target_os = "macos")]
         return self.av.pending();
@@ -457,7 +486,7 @@ impl Speech {
         false
     }
 
-    /// Speaks anything VoiceOver turned down. Called from the event loop.
+    /// Speaks anything the preferred path turned down. Called from the event loop.
     ///
     /// A line handed to a helper that then fails would otherwise simply never be said, and a
     /// screen reader that goes silent without explanation is worse than one that says the
@@ -614,13 +643,25 @@ impl Speech {
             // `for` loop holds its borrow for the whole body.
             let refused = self.prism.borrow_mut().refused();
             for text in refused {
-                self.fallback.say(&text, false);
+                self.say_plainly(&text, false);
+            }
+            // What a chosen engine took while it was opening and then could not say, the ordinary
+            // way. Not `interrupt` either, for the reason the refused lines are not.
+            let returned: Vec<String> =
+                self.voices.borrow().values().flat_map(fallback::Fallback::returned).collect();
+            for text in returned {
+                self.say(&text, false);
             }
             // Only while the setting is on: switched off, the screen-reader path is not
             // wanted, and starting a worker every few seconds to look for one would be work
             // done against the user's explicit answer.
             if on {
                 self.prism.borrow_mut().retry_if_due();
+            }
+            // The plain voice is open only while it is needed (`fallback.rs`).
+            let stand_by = on && self.prism.borrow().via_screen_reader();
+            if stand_by != self.stand_by.replace(stand_by) {
+                self.fallback.stand_by(stand_by);
             }
         }
     }
@@ -702,6 +743,11 @@ pub fn application_quit(bundle_id: Option<&str>, bundle_file: Option<&str>) {
 mod engine_list {
     //! Honest, cheap, and repeatable — and the process has to be able to EXIT afterwards,
     //! which it could not while the query opened its library on the caller's thread.
+    //!
+    //! These open this machine's own engines. Nothing makes a sound: every line is empty, and
+    //! `prism-sys` answers an empty line by doing nothing rather than by passing it on. They run
+    //! on somebody's working machine, and on a build agent without an audio output, where no
+    //! engine can open and the rest has to hold all the same.
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -709,15 +755,9 @@ mod engine_list {
 
     /// The two tests below must not run beside each other.
     ///
-    /// What they exercise is process-global — one speech library, one worker thread per
-    /// `Speech`, and the machine's actual synthesisers. And the waiting is self-inflicted:
-    /// **every `engines()` call queues a refresh on that worker**, so a poll loop asking for
-    /// a usable voice is also generating the work it is waiting behind. One test doing that
-    /// is fine (a look is about 35 ms, the loop asks every 200). Two of them in parallel,
-    /// with the other test opening SAPI at the same time — a look while an engine is opening
-    /// was measured at 2.7 s — starve each other, and the wait never completes. Measured:
-    /// alone, both pass in 4.7 s; together in the full suite, one spent its entire ten-second
-    /// budget and still found no usable voice.
+    /// What they exercise is process-global: one speech library, one worker thread per `Speech`,
+    /// and the machine's actual synthesisers. Two of them opening engines at the same time slow
+    /// each other down, and in the full suite one of them once spent its entire budget that way.
     ///
     /// Serialised here rather than with `--test-threads=1`, which would slow every other test
     /// in the crate for the sake of these two. The lock is deliberately taken for the whole
@@ -725,56 +765,40 @@ mod engine_list {
     /// other into a second, confusing failure.
     static SPEECH_TESTS: Mutex<()> = Mutex::new(());
 
-    /// Waits for a voice that can actually be CHOSEN, not merely for a list to exist.
+    /// Waits for the list, which the worker fills after its first attempt to open a voice,
+    /// whether or not that one succeeded.
     ///
-    /// Both tests here used to wait for `!engines().is_empty()`, and that is the wrong
-    /// condition. The nine Windows entries appear together, but the two that are usable —
-    /// `sapi` and `onecore` — are marked available only once the library has answered for
-    /// them. So the list goes non-empty while nothing in it can speak, and a test that
-    /// proceeds at that moment fails on a machine that is merely slow. That is what
-    /// `no plain voice available` was: not a broken machine, a race.
-    ///
-    /// The size of the window came out of writing `tools/speech-probe`, which asks the same
-    /// question from Luau: two consecutive runs on ONE Windows machine took **500 ms and
-    /// 5500 ms** before a plain voice could be chosen, against 282 ms on a macOS CI runner.
-    /// Ten seconds is generous against the larger of those and still bounded.
-    fn wait_for_a_usable_voice(speech: &super::Speech) -> Vec<super::Engine> {
-        // Every 200 ms rather than every 100: the call itself queues the refresh it is
-        // waiting for, so asking twice as often does not make the answer arrive sooner — it
-        // makes the worker do twice the work between answers.
-        //
-        // Thirty seconds, and the number was earned twice. Ten was not enough: on a CI runner
-        // this test waited its full ten and then failed, while the test that ran five seconds
-        // later found the same voices in 1.2 microseconds. The FIRST of the two always pays
-        // the cold open — each builds its own `Speech`, and the fallback's worker opens the
-        // speech libraries before it reads its first job, measured at 2.0 s for SAPI and 3.5
-        // for OneCore on an idle machine and evidently far worse on a contended one.
-        //
-        // Waiting longer is honest here in a way it would not be elsewhere: Windows always has
-        // sapi and onecore, so the list WILL fill. The only question is when, and a test that
-        // fails because a build agent was busy is measuring the agent.
-        let waited_for = Duration::from_secs(30);
-        let started = Instant::now();
-        while started.elapsed() < waited_for {
+    /// Thirty seconds, because the first of the two tests pays the first opening of an engine in
+    /// this process: 4 to 5 s on one machine, 17 s at worst, and a build agent is slower still.
+    /// Waiting longer is honest here in a way it would not be elsewhere: the list WILL fill, the
+    /// only question is when, and a test that fails because a build agent was busy is measuring
+    /// the agent.
+    fn wait_for_the_list(speech: &super::Speech) -> Vec<super::Engine> {
+        let began = Instant::now();
+        loop {
             let engines = speech.engines();
-            if engines.iter().any(|e| e.available && !e.screen_reader) {
+            if !engines.is_empty() {
+                println!("  the list came after {:.1?}", began.elapsed());
                 return engines;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            assert!(began.elapsed() < Duration::from_secs(30), "there is no list after {:.1?}", began.elapsed());
+            std::thread::sleep(Duration::from_millis(100));
         }
-        println!(
-            "  no plain voice became available in {waited_for:?} — the list has {} entr(ies)",
-            speech.engines().len()
-        );
-        speech.engines()
+    }
+
+    /// Whether this machine has anything to play sound on, which an engine has to have to open.
+    /// Asked of the system; nothing is opened for it.
+    fn has_an_audio_output() -> bool {
+        use cpal::traits::HostTrait;
+        cpal::default_host().default_output_device().is_some()
     }
 
     /// The cheapest of several reads, rather than one.
     ///
     /// What is being asserted is that reading the snapshot does no WORK — that the answer is
-    /// not being computed on the caller's thread, which would cost the 35 ms a real look
-    /// takes. A single wall-clock sample cannot tell that apart from the thread simply being
-    /// descheduled: `cargo test` runs its tests in parallel, on a shared CI runner with a
+    /// not being computed on the caller's thread, which would cost the tens of milliseconds a
+    /// real look takes. A single wall-clock sample cannot tell that apart from the thread simply
+    /// being descheduled: `cargo test` runs its tests in parallel, on a shared CI runner with a
     /// couple of cores, and one sample there measured **6.4 ms** for a clone of a
     /// nine-element vector and turned main red for no defect at all.
     ///
@@ -795,7 +819,7 @@ mod engine_list {
     fn what_can_speak_here() {
         let _serial = SPEECH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let speech = super::Speech::new().expect("speech");
-        let engines = wait_for_a_usable_voice(&speech);
+        let engines = wait_for_the_list(&speech);
         let took = cheapest_read(&speech);
         for e in &engines {
             println!(
@@ -808,11 +832,17 @@ mod engine_list {
         }
         println!("  asked in {took:.1?}");
 
-        assert!(!engines.is_empty(), "nothing at all can speak, which cannot be right");
-        assert!(
-            engines.iter().any(|e| !e.screen_reader && e.available),
-            "no plain voice is available, and Windows ships two"
-        );
+        // The list names every engine of this build wherever it runs.
+        assert_eq!(engines.len(), prism_sys::BACKENDS.len(), "{engines:?}");
+        if has_an_audio_output() {
+            assert!(!speech.fallback.is_failing(), "there is an audio output, and no voice opened");
+            assert!(
+                engines.iter().any(|e| !e.screen_reader && e.available),
+                "no plain voice is available, and Windows ships two"
+            );
+        } else {
+            println!("  no audio output here, so no voice is demanded; failing: {}", speech.fallback.is_failing());
+        }
         // The snapshot is a clone of a small vector. If this ever takes milliseconds, the
         // answer has started being computed on the caller's thread again — which is the
         // mistake this shape exists to prevent.
@@ -838,15 +868,11 @@ mod engine_list {
     }
 
     /// Choosing is honest about what it can honour, and never ends in silence.
-    ///
-    /// Nothing here makes a sound: every line is empty, and `prism-sys` answers an empty
-    /// line by doing nothing rather than by passing it on. This runs on somebody's working
-    /// machine.
     #[test]
     fn a_module_can_choose_what_speaks_for_it() {
         let _serial = SPEECH_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let speech = super::Speech::new().expect("speech");
-        let engines = wait_for_a_usable_voice(&speech);
+        let engines = wait_for_the_list(&speech);
         const ME: usize = 7;
         const SOMEBODY_ELSE: usize = 8;
 
@@ -864,16 +890,11 @@ mod engine_list {
         assert_eq!(why.message(), "no speech engine 'no-such-engine' in this build");
 
         // Something it does have is taken, and belongs to this VM alone.
-        let present = engines
-            .iter()
-            .find(|e| e.available && !e.screen_reader)
-            .expect(
-                "no plain voice available — see the line above for how long this waited and \
-                 what the list held; Windows always has sapi and onecore, so an empty list \
-                 here means the speech worker had not finished opening them",
-            )
-            .id
-            .clone();
+        let Some(present) = engines.iter().find(|e| e.available && !e.screen_reader).map(|e| e.id.clone()) else {
+            assert!(!has_an_audio_output(), "no plain voice is available, and Windows ships two: {engines:?}");
+            println!("  no audio output here, and no plain voice to choose");
+            return;
+        };
         assert_eq!(speech.use_engine(ME, Some(&present)), Ok(()), "refused {present}, which is here");
         assert_eq!(speech.chosen_engine(ME), Some(present.clone()));
         assert_eq!(speech.chosen_engine(SOMEBODY_ELSE), None, "one module's choice reached another");
@@ -884,6 +905,14 @@ mod engine_list {
         speech.say_for(ME, "", true);
         let took = start.elapsed();
         assert!(took < Duration::from_millis(50), "handing a line over took {took:?}");
+
+        // Whether or not the voice opens, nobody is left waiting for the line.
+        let start = Instant::now();
+        while speech.is_speaking() {
+            assert!(start.elapsed() < Duration::from_secs(30), "the line is still waiting");
+            speech.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         assert_eq!(speech.use_engine(ME, None), Ok(()), "could not go back to the ordinary path");
         assert_eq!(speech.chosen_engine(ME), None);

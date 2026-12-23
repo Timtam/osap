@@ -8,11 +8,11 @@
 //! module to name a trait from.
 //!
 //! The reasons for a thread of its own are in `docs/prism-speech-design.md`, and none of
-//! them is performance: a healthy call costs 0.11 ms. It is that `prism_init` decides the
-//! COM apartment of whichever thread calls it, that `prism_shutdown` calls `CoUninitialize`
-//! on that same thread, that a backend handle is not safe for concurrent use, and that a
-//! blocking RPC call into a wedged screen reader cannot be cancelled — so it must at least
-//! be wedged somewhere that is not the keyboard.
+//! them is performance: a healthy call costs 0.11 ms. It is that a library makes the thread it
+//! is opened on a COM apartment, in which a JAWS in use then lives (`prism_sys::Context`), that
+//! a backend handle is not safe for concurrent use, and that a blocking RPC call into a wedged
+//! screen reader cannot be cancelled — so it must at least be wedged somewhere that is not the
+//! keyboard.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -90,13 +90,13 @@ const STALE_MS: u64 = 1_000;
 /// one that has got confused — and having to restart this application afterwards would be a
 /// poor answer. So the path comes back on its own, and the first look happens immediately.
 ///
-/// Measured, which is what set these numbers: one sweep of the seven screen-reader backends
-/// with only NVDA present costs 86 ms, of which **62 ms is `prism_init`** — the library, not
-/// the looking. The four readers this machine cannot test are the rest of it, at 5–6.5 ms
-/// each, because each one goes looking through the process list; JAWS and ZoomText answer in
-/// under 100 µs. So the searching worker opens the library ONCE and sleeps between sweeps
-/// rather than being started afresh each time, and 3 seconds costs about 0.8% of one core
-/// while somebody is plausibly mid-restart.
+/// Measured (`crates/prism-sys/tests/sweep_cost.rs`), which is what set these numbers: a look
+/// with only NVDA present costs 31 to 50 ms, of which trying to open the seven screen readers is
+/// 1 to 3 and asking them whether they run the rest, since ZDSR and Boy PC Reader are looked for
+/// in the process list. That is about 1.2% of one core at three seconds, while somebody
+/// is plausibly mid-restart, 0.4% at ten and 0.1% at thirty. The searching worker opens the
+/// library once and sleeps between looks; the first library of the process costs 120 ms, a later
+/// one 1 ms.
 ///
 /// **The slow pace is only for a screen reader that is really gone.** A JAWS whose first line
 /// came back `INTERNAL` could not be opened again for over a minute while, by its user's
@@ -107,11 +107,7 @@ const STALE_MS: u64 = 1_000;
 /// whether a screen reader is RUNNING — `IS_SUPPORTED_AT_RUNTIME`, which creates the backend
 /// and asks without initialising it: JAWS's UI window and class factory, NVDA's RPC endpoint,
 /// a window, a class factory, a status call or the process list for the others — and while
-/// one is, the pace stays at three seconds for as long as it takes (`next_look`). That
-/// question does about what the failed opens did again (ZDSR and Boy PC Reader search the
-/// process list; JAWS and NVDA answer in microseconds), so a look is estimated from those
-/// measured parts — not measured itself — at roughly twice the 24 ms above: about 1.6% of one
-/// core at three seconds, about 0.5% at ten, and about 0.2% at thirty.
+/// one is, the pace stays at three seconds for as long as it takes (`next_look`).
 ///
 /// **The fast pace has an end, and not every "running" earns it** (the maintainer's decision,
 /// 2026-09-25). A reader whose runtime check looks at the reader itself — a window, an
@@ -463,8 +459,8 @@ impl Prism {
     /// after a refusal prism's binding to that backend is fixed for the lifetime of the
     /// instance. Neither can be talked round, so neither is asked.
     ///
-    /// One searcher, not one per attempt — it keeps its own library open and sleeps between
-    /// looks, because opening the library is 62 ms of the 86 a look costs.
+    /// One searcher, not one per attempt: it keeps its own library open and sleeps between
+    /// looks.
     ///
     /// The old worker is dropped by this assignment, which closes its channel and lets it
     /// finish — except a wedged one, which stays parked with its library. That leak is
@@ -629,6 +625,7 @@ fn run(
     let _unpark = Unpark(parked.clone());
     // Everything prism owns lives on this thread and dies with it. `Context` is `!Send`,
     // which is what makes that a compiler guarantee rather than a comment.
+    super::prism_log::listen();
     let ctx = match Context::open() {
         Ok(ctx) => ctx,
         Err(why) => {
@@ -705,17 +702,8 @@ fn run(
             }
         }
 
-        // An interrupting line makes stale everything queued BEFORE it — not after. Saying an
-        // overtaken line anyway would announce where the cursor used to be, several controls
-        // late. But keeping only the newest message would be just as wrong: the overlay says
-        // a control's name interrupting and its value straight after, so dropping everything
-        // after the interrupt would speak a value whose name was never said.
-        if let Some(i) = batch.iter().rposition(|u| u.interrupt) {
-            if i > 0 {
-                pending.fetch_sub(i, Ordering::Relaxed);
-                batch.drain(..i);
-            }
-        }
+        let overtaken = super::queue::drop_overtaken(&mut batch, |u| u.interrupt);
+        pending.fetch_sub(overtaken, Ordering::Relaxed);
 
         for u in batch {
             // Given up on while this thread was blocked, or earlier in this very batch. From
@@ -1002,8 +990,8 @@ fn refuse_forever(
 /// The screen reader that is actually running, if one is.
 ///
 /// By name and in order, never `create_best`: that walks priority order and lands on a speech
-/// engine whenever no screen reader is up — and opening one of those was measured at 2.9
-/// seconds, which is not a thing to do while somebody waits for a window.
+/// engine whenever no screen reader is up, and this thread is the one that can be wedged inside a
+/// screen reader, so the plain voice must not live here.
 /// prism refuses one whose reader is not running — measured: with NVDA up, every other
 /// backend answered `BACKEND_NOT_AVAILABLE`. That is what makes looking again safe, and
 /// `prism-sys`'s smoke tests assert it, because the automatic return would otherwise adopt a

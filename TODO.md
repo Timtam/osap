@@ -4378,6 +4378,62 @@ statically linked binding to [prism](https://github.com/ethindp/prism). Windows 
 keeps `voiceover.rs`, which is better than prism's VoiceOver backend. The measurements, the
 design and the reasoning are in [docs/prism-speech-design.md](docs/prism-speech-design.md).
 
+- [x] **Prism 1.0.0-rc1** (2026-12-23): the submodule from v0.18.2 to `4f5d359`, the tag
+      v1.0.0-rc1. What it changed, what was measured and what only a live test can settle is the
+      design document's first section. The steps further down are the history of v0.18.2; where
+      they speak of delay-loaded DLLs, of a library that must not be opened twice, or of OneCore
+      and SAPI taking 3.5 and 2.0 s, that section says what holds now.
+  - Gone: the `/delayload:` flags and import libraries (`crates/app/build.rs`,
+      `crates/host/build.rs`), and OneCore answered for without being asked.
+  - Ours now: the single-threaded COM apartment of a prism thread
+      (`crates/prism-sys/src/apartment.rs`), `/EHsc` with a check that refuses a library without
+      it (`assert_unwinding` in `build.rs`), and prism's warnings and errors in our log
+      (`crates/host/src/speech/prism_log.rs`).
+  - The plain voice (`crates/host/src/speech/fallback.rs`): an opening that fails is tried again,
+      a chosen engine's lines go the ordinary way meanwhile, the queue keeps a name with its
+      value, quitting waits until it has finished, and it is closed while a screen reader speaks.
+- [ ] **Live, Windows with NVDA: prism 1.0.0-rc1.** Nobody has heard a line through it yet.
+  - Lines and braille as before; quit NVDA and start it again: the plain voice speaks at once
+      (the log: `a voice opened: OneCore (… ms)`, well under a second), then `back to NVDA`, and
+      a minute after the plain voice's last line `… is closed while a screen reader speaks`.
+  - With NVDA off: a control's name and then its value, both whole and in order; fast Tab says the
+      last control only; the beginnings of words are not cut; speed and volume are bearable; the
+      sentence at quitting is said to its end.
+  - Start without an audio output, move through an overlay, then plug in a headset: within 10 s
+      the newest announcement, nothing older, and speech from then on.
+- [ ] **Live, Windows with JAWS: prism 1.0.0-rc1.** Whether JAWS opens at all and speaks (it lives
+      in an apartment of its worker's own, as before, but now an apartment we enter); whether the
+      first line stays under the 300 ms after which the plain voice takes over; braille with a
+      line below and one above 238 characters; recovery after error 9 (the item "Live, Windows
+      with JAWS: the recovery" below); recovery after JAWS was restarted; and NVDA started after
+      JAWS has hung.
+- [ ] **Does the computer go to sleep?** An open speech engine keeps an audio stream running, which
+      is why the plain voice is closed while a screen reader speaks. Whether such a stream keeps
+      Windows awake could not be measured on a machine where other programs always have one. To see
+      it: no other program with sound, `powercfg /requests` as an administrator with this
+      application running, once with a screen reader and once without. If it does, somebody who
+      uses no screen reader has a computer that stays awake for as long as the application runs,
+      and a chosen engine does the same until the application ends; then the voice would have to be
+      closed after some minutes without a line there too, at 0.13 s for the next one.
+- [ ] **A chosen screen reader that hangs is not noticed** (`host.speech.use("nvda")`): the 300 ms
+      deadline is watched on the ordinary path only, so that module's lines wait until the call
+      comes back. As it always was, and `docs/api/speech.md` says it now. No module here chooses
+      one.
+- [ ] **Dolphin through prism, as a step of its own.** 1.0.0-rc1 has a backend for it, marked
+      experimental, and it is compiled out. As it is, one request may take 2 s against our 300 ms
+      deadline, a text over 2033 characters is an error, which costs the screen reader, and it says
+      it supports `output` without having braille. For when somebody who uses Dolphin tests it.
+- [ ] **Upstream candidates for prism, none reported: each waits for the maintainer's yes.**
+  - SAPI drops every line without an error or a log message when rebuilding after a device change
+      has failed and the old device becomes the default again.
+  - SAPI sets rate 0 for every line, over the rate the user set in Windows.
+  - The audio graph never stops while an engine is open, silent or not.
+  - Prismer's build compiles prism without exception unwinding.
+- [ ] **Prismer, the official Rust bindings: looked at on 2026-12-23 and not taken.** Their release
+      contains v0.18.4, their API is already replaced by an unreleased one, and their build has no
+      unwinding, so an audio device that disappears can silence the plain voice until a restart.
+      Look again when crates.io has the new API on a tagged prism no older than ours, built with
+      unwinding and optimisation.
 - [x] **Step 1 — the crate and the build** (2026-09-01). `crates/prism-sys`, prism as a
       submodule pinned to `f237af6` (v0.18.2, the commit the smoke test ran against), and a
       `build.rs` that compiles it in 36 s. It asserts its own outcome rather than trusting
@@ -7340,7 +7396,7 @@ run with a screen reader.
       replaced; prism-sys's cross-context safety test has only run where that class is not
       registered, so this path, of the same kind as the earlier OneCore crash, has never run.
       And a JAWS that opens but refuses every line makes every line start a new searcher (about
-      60 ms to open prism), writes `JAWS refused a line` and `back to JAWS` per line, and when
+      1 ms to open prism again), writes `JAWS refused a line` and `back to JAWS` per line, and when
       only braille failed says each line twice; the search no longer ends stuck on it, but
       whether it happens is for this test.
 - [ ] **Consider: speech and braille as two calls.** prism's NVDA, JAWS and ZDSR `output` is
