@@ -3424,7 +3424,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       script (it looks for the profile's folder by name), for `package.ps1` (the executable is still
       `target\release\automation-platform.exe`) or for any test. Rust 1.99 still builds it all, as
       the workspace declares.
-- [ ] **The Windows package needs the Visual C++ runtime and does not say so** (seen 2026-12-23, in the
+- [x] **The Windows package needs the Visual C++ runtime and does not say so** (seen 2026-12-23, in the
       import table `crates/app/tests/directml.rs` prints; older than that). The executable imports
       MSVCP140.dll, MSVCP140_1.dll, MSVCP140_ATOMIC_WAIT.dll, VCRUNTIME140.dll and
       VCRUNTIME140_1.dll. Many programs install them, so most computers have them; on one that has
@@ -3435,6 +3435,21 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       What speaks for bringing them: Microsoft asks for a runtime at least as new as the compiler
       that built the program, and a computer can have an older one, where the application starts and
       may fail later instead of not starting at all.
+      **Done (2026-12-23, the maintainer's decision): the package brings the files.** `package.ps1`
+      reads from the executable which ones it needs, takes them from the newest Visual Studio on the
+      computer that packages, and refuses to package when one is missing or the runtime is older
+      than the linker. CI then starts the packaged executable once from its own folder. The price:
+      Windows prefers the files beside the executable to newer ones of the computer's own, so a DLL
+      of somebody else's in our process, a speech voice for example, gets them too. A release should
+      therefore be built with a current Visual Studio.
+- [ ] **The GPL and Microsoft's runtime files in the package** (seen 2026-12-23). The FSF's GPL FAQ
+      (`WindowsRuntimeAndGPL`) says that the runtime counts as a system library only while it is not
+      distributed with the program, so its DLLs may not go out with a GPL program. That does not bind
+      the copyright holder (`DeveloperViolate`), but it does bind whoever passes our package on. The
+      cure is an additional permission under section 7 of the GPL, which only the maintainer can
+      give, for conveying the program together with Microsoft's unmodified runtime files. No crate or
+      other code in it is under the GPL of somebody else (`cargo metadata`, 2026-12-23). It belongs
+      with the exception for modules considered in "Finalize the host's license".
 - [ ] **On a Windows without dxcore.dll the application does not start** (seen 2026-12-23, older than
       that). The executable imports it, because ONNX Runtime does, and Microsoft documents DXCore from
       Windows 10 2004 on, so the ones in question are older Windows 10 such as LTSC 2019; none was

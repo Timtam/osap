@@ -350,6 +350,14 @@ jobs:
           if (-not (Select-String -Path dist/AutomationPlatform/README.txt -Pattern "^Build: $env:COMMIT$" -Quiet)) {
             throw "README.txt in the package does not say Build: $env:COMMIT"
           }
+          # Started once from the package's folder, where Windows takes the Visual C++ runtime that
+          # package.ps1 put beside it and not this runner's own: a file that does not fit would end
+          # the application before `main`, everywhere and without a word. The probe makes the
+          # recogniser and reads one picture, with no window, no speech and no log.
+          $p = Start-Process -FilePath 'dist/AutomationPlatform/automation-platform.exe' -NoNewWindow -Wait -PassThru `
+                 -ArgumentList @('ocr-bench', '--paddle-probe')
+          if ($p.ExitCode -ne 0) { throw "the packaged application did not run (exit code $($p.ExitCode))" }
+          Get-ChildItem dist/AutomationPlatform -File | Format-Table Name, Length, @{ n = 'Version'; e = { $_.VersionInfo.FileVersion } } | Out-String | Write-Host
 
       # What a tester downloads. The same staging `package.ps1` produces locally, so a problem
       # in it shows up here rather than in somebody's hands.

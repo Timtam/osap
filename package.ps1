@@ -118,9 +118,8 @@ if (-not $NoBuild) {
   Assert-OrtSysOfNotices
 }
 
-# The application is one file, with no DLL beside it. So the executable may need none beyond
-# Windows' own and the Visual C++ runtime's, which it expects the computer to have (the README below
-# says where to get it; TODO.md has what else could be done): a missing one is only found by whoever
+# The application is one file, and beside it lies the Visual C++ runtime it needs (below). So the
+# executable may need no DLL beyond Windows' own and those: a missing one is only found by whoever
 # starts the package, because Windows then does not start the application at all, and its log stays
 # empty.
 #
@@ -135,10 +134,76 @@ if (-not (Test-Path $exe -PathType Leaf)) {
   throw "automation-platform.exe is not in target\release, so there is nothing to package"
 }
 
+# The Visual C++ runtime the executable imports (MSVCP140.dll and its like), taken from the Visual
+# Studio on this computer, to lie beside it. Until 2026-12-23 the package expected the computer to
+# have it, which most do through other programs. On one that does not, the application does not
+# start, and on one with an older runtime than the compiler that built it, it may start and fail
+# later: Microsoft asks for a runtime at least as new.
+#
+# Windows looks beside the executable first, so these files are used even where the computer has
+# newer ones, and Microsoft's updates do not reach them. A DLL of somebody else's that Windows
+# loads into the application, a speech voice for example, gets them as well, and one built by a
+# newer compiler may need more than they have. So the newest that is installed here is taken, and a
+# release should be built with a current Visual Studio.
+#
+# Which files is read from the executable rather than kept as a list, and then from the files
+# themselves, which import each other.
+function Get-VisualCppRuntime([string]$program) {
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+  if (-not (Test-Path $vswhere -PathType Leaf)) { throw "no Visual Studio here ($vswhere is missing), so no Visual C++ runtime to package" }
+  $studios = @(& $vswhere -all -products '*' -property installationPath)
+  # Both folders are named by a version, x64 below it. The debug runtime, which may not be handed
+  # on, is in debug_nonredist, and the one for the Windows OneCore in onecore: neither matches.
+  $newest = { param($pattern) $studios | ForEach-Object { Get-Item (Join-Path $_ $pattern) -ErrorAction SilentlyContinue } |
+    Sort-Object { [version]([regex]::Match($_.FullName, '\\MSVC\\(\d+(\.\d+)+)\\').Groups[1].Value) } | Select-Object -Last 1 }
+  $folder = & $newest "VC\Redist\MSVC\*.*.*\x64\Microsoft.VC*.CRT"
+  $dumpbin = & $newest "VC\Tools\MSVC\*.*.*\bin\Hostx64\x64\dumpbin.exe"
+  if (-not $folder) { throw "no Visual C++ runtime (VC\Redist\MSVC\<version>\x64) in any Visual Studio here: $($studios -join ', ')" }
+  if (-not $dumpbin) { throw "no dumpbin.exe in any Visual Studio here, which reads what the executable needs: $($studios -join ', ')" }
+
+  $files = [ordered]@{}
+  $unread = [System.Collections.Generic.Queue[string]]::new()
+  $unread.Enqueue($program)
+  while ($unread.Count) {
+    $file = $unread.Dequeue()
+    $lines = & $dumpbin -nologo -dependents $file
+    if ($LASTEXITCODE -ne 0) { throw "dumpbin could not read what $file needs" }
+    foreach ($line in $lines) {
+      if ($line -notmatch '^\s+((msvcp|vcruntime|concrt|vccorlib)\d[\w.]*\.dll)\s*$') { continue }
+      $name = $Matches[1].ToLowerInvariant()
+      if ($files.Contains($name)) { continue }
+      $from = Join-Path $folder.FullName $name
+      if (-not (Test-Path $from -PathType Leaf)) {
+        throw "$(Split-Path $file -Leaf) needs $name, and $($folder.FullName) has none: the package would not start"
+      }
+      $files[$name] = $from
+      $unread.Enqueue($from)
+    }
+  }
+  if (-not $files.Count) {
+    throw "$program needs no Visual C++ runtime any more, or dumpbin's output is no longer read rightly: package.ps1 has to be changed either way"
+  }
+
+  # The first two numbers, which are what a linker writes into what it links.
+  $header = & $dumpbin -nologo -headers $program | Select-String -Pattern '^\s*(\d+\.\d+) linker version' | Select-Object -First 1
+  if (-not $header) { throw "dumpbin names no linker version for $program, so whether the runtime is new enough is not known" }
+  $linker = [version]$header.Matches[0].Groups[1].Value
+  $info = (Get-Item ($files.Values | Select-Object -First 1)).VersionInfo
+  $version = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart)
+  if ([version]::new($version.Major, $version.Minor) -lt $linker) {
+    throw "the executable was linked by $linker and the newest Visual C++ runtime here is ${version}: it has to be at least as new"
+  }
+  return @{ Files = @($files.Values); Version = $version }
+}
+$runtime = Get-VisualCppRuntime $exe
+
 $stage = Join-Path $root "dist\AutomationPlatform"
 if (Test-Path (Join-Path $root "dist")) { Remove-Item (Join-Path $root "dist") -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Copy-Item $exe $stage
+foreach ($file in $runtime.Files) { Copy-Item $file $stage }
+$runtimeNames = @($runtime.Files | ForEach-Object { Split-Path $_ -Leaf })
+Write-Host "With the Visual C++ runtime $($runtime.Version): $($runtimeNames -join ', ')"
 
 # The modules, minus what only a developer needs. `calibration` is the big one: 123 captured
 # screenshots and 66 MB, all of them evidence for coordinates rather than anything the app
@@ -233,6 +298,14 @@ https://github.com/microsoft/onnxruntime. Its model, inside the executable as we
 PaddleOCR's, used under the Apache License 2.0 (paddleocr-model-Apache-2.0.txt), from
 https://github.com/PaddlePaddle/PaddleOCR; paddleocr-model-NOTICE.txt says which.
 
+The Visual C++ runtime $($runtime.Version), which is Microsoft's, lies beside
+automation-platform.exe unchanged, in these files:
+
+    $($runtimeNames -join "`n    ")
+
+They are not under the GPL. Microsoft lets a program that needs them bring them along;
+the terms are those of Visual Studio, https://visualstudio.microsoft.com/license-terms/
+
 The VPS Avenger preset database (modules\vps-avenger-presets\data) comes from the
 avenger_control project, whose developer gave it to this project without restriction; it is
 under the GPL like the rest. See modules\vps-avenger-presets\NOTICE.
@@ -256,15 +329,12 @@ There is no console window. The application runs in the system tray, and writes 
 log to automation-platform.log beside the executable. Settings go to settings.toml in
 the same place, so the whole folder is portable and can be deleted to reset.
 
-If it does not start, and Windows says that MSVCP140.dll, VCRUNTIME140.dll or a file
-with a similar name was not found: they belong to the Microsoft Visual C++
-Redistributable, which most computers have through other programs. Install its latest
-version for x64 from
-https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
+Keep the DLL files beside automation-platform.exe where they are: they are the
+Microsoft Visual C++ runtime, and without them it may not start.
 
 Speech goes through whichever screen reader is running — NVDA, JAWS or ZoomText —
 and through the system voice when there is none. Nothing has to be installed for
-that: it is all inside the executable.
+that: it is all in this folder.
 
 Licences are in the licences folder, including where to get the source.
 
