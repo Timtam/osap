@@ -953,10 +953,10 @@ jobs:
   #
   # A measurement, not a gate: a leg goes red only when the benchmark did not finish — the
   # executable died in it — or when the neural recogniser did not load although the bundle
-  # carries it, the Mac's counterpart of package.ps1's check that DirectML is in the Windows
-  # package, or when a process that loaded it ended by a signal or with a status other than 0
-  # after its work: the run itself, one of its children ("at exit after reading" in the report),
-  # or the exit backstop's line on standard error; a misread picture is a warning. Nothing is
+  # carries it (on Windows it is linked in, and a test reads a picture with it), or when a process
+  # that loaded it ended by a signal or with a status other than 0 after its work: the run itself,
+  # one of its children ("at exit after reading" in the report), or the exit backstop's line on
+  # standard error; a misread picture is a warning. Nothing is
   # built here: each leg unpacks the download and runs it, so it costs the run itself (168 s of it
   # idle on purpose) and the time to fetch and unpack the zip. 45 minutes, where the first run
   # took seven: the benchmark grew from ten

@@ -114,7 +114,12 @@ windows = { version = "0.58", features = ["Media_Ocr", "Graphics_Imaging", "Glob
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11"] }
 # Secondary OCR engine (in-process, FFI): PaddleOCR recognition model via ONNX
 # Runtime, used as a fallback for text Windows.Media.Ocr won't read (lone digits).
-ort = { version = "=2.0.0-rc.10", features = ["download-binaries", "copy-dylibs", "ndarray"] }
+# `download-binaries` fetches pyke's static build of ONNX Runtime, which is linked in. The default
+# features are off for one of them, `copy-dylibs`: it puts the download's DirectML.dll beside the
+# executable, which nothing here needs since DirectML is delay-loaded and never called (build.rs),
+# and it stops the build under Cargo 1.100 and later, because it looks for the profile's folder
+# three levels above OUT_DIR, where that Cargo no longer has it. The rest of the defaults are named.
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries"] }
 ndarray = "0.16"
 # ort reports through `tracing` (ONNX Runtime's own messages included); the `log` feature turns
 # its events into `log` records while no tracing subscriber is installed, which none is, so they

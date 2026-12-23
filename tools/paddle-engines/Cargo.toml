@@ -22,8 +22,9 @@ tract = ["dep:tract-onnx"]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
-# The version and the binaries Windows' recogniser uses (crates/host/Cargo.toml).
-ort = { version = "=2.0.0-rc.10", optional = true, features = ["download-binaries", "copy-dylibs"] }
+# The version, the binaries and the features Windows' recogniser uses (crates/host/Cargo.toml says
+# why `copy-dylibs`, one of the defaults, is not among them); build.rs delay-loads DirectML.dll.
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "ndarray", "tracing", "download-binaries"] }
 # Without its default `transformers` feature, which the recognition model does not need.
 tract-onnx = { version = "0.23.8", optional = true, default-features = false }
 

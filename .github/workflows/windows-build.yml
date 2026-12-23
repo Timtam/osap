@@ -52,17 +52,7 @@ jobs:
           # files of its own.
           submodules: true
 
-      # 1.99.1, not stable: Cargo 1.100 (2026-11-09) gives every build unit a directory of its
-      # own (<profile>/build/<package>/<hash>/out), and `ort-sys` 2.0.0-rc.10's `copy-dylibs`
-      # finds the profile directory by going three levels up from OUT_DIR, which now lands in
-      # <profile>/build. Its copy of DirectML.dll then fails ("The system cannot find the path
-      # specified"), and package.ps1 would not find the DLL beside the executable either.
-      # `ort` stays at rc.10 (rc.11 and later need AVX before main runs), so the toolchain
-      # waits instead; TODO.md has the lasting fix. The Mac job keeps stable: it loads ONNX
-      # Runtime at run time (`load-dynamic`) and copies nothing.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.1
+      - uses: dtolnay/rust-toolchain@stable
 
       # wxWidgets is compiled from source by wxdragon's build script and is by far the longest
       # part of this job. Actions evicts a cache after 7 days without a hit, so a job that
@@ -72,20 +62,26 @@ jobs:
           key: windows-wx
 
       # rust-cache deliberately does not keep a WORKSPACE crate's OUT_DIR, and prism-sys's
-      # OUT_DIR is a 13 MB static library that takes half a minute to produce. Keyed on the
-      # submodule's commit and the build script, which are the only two things that change it. The
-      # commit is asked of git: a submodule's files are not a commit, and no single one of them,
-      # the header included, changes with every one.
-      - name: Read the commit of prism
+      # OUT_DIR is a 13 MB static library that takes half a minute to produce. Keyed on what
+      # changes it, the submodule's commit and the build script, and on the compiler's version, which
+      # is in the name of the folder: a library kept under the last toolchain's name is never found
+      # again. The commit is asked of git: a submodule's files are not a commit, and no single
+      # one of them, the header included, changes with every one.
+      - name: Read the commit of prism and the version of Rust
         id: prism
         shell: bash
-        run: echo "commit=$(git rev-parse HEAD:crates/prism-sys/vendor)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "commit=$(git rev-parse HEAD:crates/prism-sys/vendor)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
 
+      # Cargo's layout since 1.100: <profile>/build/<package>/<hash>/out, a folder for each thing it
+      # builds of a package. The build script's OUT_DIR is one of them, and nothing in the path says
+      # which; the others are kept along with it, and cargo builds those again regardless.
       - name: Cache the compiled prism
         uses: actions/cache@v4
         with:
-          path: target/*/build/prism-sys-*/out
-          key: prism-${{ hashFiles('crates/prism-sys/build.rs') }}-${{ steps.prism.outputs.commit }}
+          path: target/*/build/prism-sys/*/out
+          key: prism-${{ steps.prism.outputs.rust }}-${{ hashFiles('crates/prism-sys/build.rs') }}-${{ steps.prism.outputs.commit }}
 
       # Nothing else is arranged on purpose. If the build script cannot find midl.exe, ATL or
       # libclang on a stock image, that is worth failing over: it is exactly what a new

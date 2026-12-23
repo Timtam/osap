@@ -23,3 +23,9 @@ host = { path = "../host" }
 # the host crate already pulls in, so this adds nothing to the build.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+# Reads the finished executable's import tables (tests/directml.rs): the parser rustc and the
+# `backtrace` family use, with only its PE half.
+[target.'cfg(windows)'.dev-dependencies]
+object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_LibraryLoader"] }

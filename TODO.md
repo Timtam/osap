@@ -1733,6 +1733,8 @@ to 0.11.0. The core part, in the plan's order:
       SOURCE.txt's hash, and merge it.
       **Merged (2026-10-24, f435c88 and c521e07):** both files are in `crates/host/licences/directml/`,
       unchanged from the NuGet package (202 MB, not 30 MB), and its DLL has SOURCE.txt's hash.
+      **Undone (2026-12-23):** the DLL is no longer in the package, so neither are its terms, their
+      folder and the checks (below, "Rust 1.100 has come").
 - [x] **The stale entry for Accessibility and Input Monitoring (finding 1).** Two sessions went by
       with Accessibility switched on in the list for an earlier ad-hoc build, and Re-check said only
       "Nothing has changed". **Built.** On an ad-hoc build (`codesign`'s `Signature=adhoc`, asked
@@ -2855,9 +2857,10 @@ into the changelog with that release.
 - [x] **Version-based update detection (6ed6860):** `registry::update_available` now compares the upstream `module.toml` `version` (semver) to the installed version — only a version bump signals an update; commits *between* releases no longer do. Falls back to the commit-SHA comparison when either version isn't valid semver. The CLI + the tray Updates list show the `vX → vY` transition. (Install still fetches the latest by SHA; only the signal changed. Added the `semver` crate.)
 - [x] **Live hot-reload on update (no restart):** updating or reloading a module now rebuilds its **transitive dependents** too, in dependency order, without a restart. A code module's source is copied into each dependent's VM when that dependent is built, so rebuilding only the changed module left every dependent running the OLD copy — which is why the manager used to say "restart to apply". `registry::reload_order` (pure + unit-tested, incl. a cycle) sorts the affected modules so a dependent is always rebuilt AFTER the dependency whose code it copies; `reload_module_tree` walks that order and reports per-module success/failure (a dependent that fails to rebuild is left inactive and named, rather than aborting the cascade). Wired into both entry points: the Reload button and the update flow, which now reloads in place instead of asking for a restart. The TODO's stated blocker ("needs a per-module unload that re-indexes") turned out not to apply — `reload_module` rebuilds in place under the SAME index, so nothing is dropped from the index-keyed vectors. ✓ (2026-07-26)
 - [ ] Finalize the host's license (currently the placeholder `GPL-3.0-or-later`; a permissive one might be more flexible for a module ecosystem). Deferred by the maintainer on 2026-10-24 (triage): GPL-3.0-or-later stays (it is no longer a placeholder), perhaps with a stated exception for modules that only use `host.*`; decided before outside contributions arrive.
-- [x] **Packaging bundles the screen-reader clients** (already done; the entry was stale).
-      `package.ps1` copies `nvdaControllerClient64.dll`, `SAAPI64.dll` and `DirectML.dll`, and
-      **throws** naming any that is missing, with what each one costs — because every one of
+- [x] **Packaging bundles the screen-reader clients** (already done; the entry was stale). None of the
+      three is in the package any more: the speech clients since 2026-09-02, DirectML.dll since
+      2026-12-23. As it was then: `package.ps1` copies `nvdaControllerClient64.dll`, `SAAPI64.dll` and
+      `DirectML.dll`, and **throws** naming any that is missing, with what each one costs — because every one of
       them fails silently and differently: without the speech clients the overlay runs and says
       nothing, without DirectML small text stops being read, and neither looks like a missing
       file to whoever is testing.
@@ -3383,34 +3386,55 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
         only, so the Intel Macs stay on 1.22 or 1.23.
       - `ort::init_from` drops `dlopen`'s own words from its error (libloading keeps them as the
         source); the branch's `load_failure` adds them back.
-      - rc.14 is the first release whose `copy-dylibs` works under Rust 1.100's build-dir layout
-        (the item below).
+      - rc.14 is the first release whose `copy-dylibs` works under Rust 1.100's build-dir layout.
+        That no longer counts for it: the feature is off since 2026-12-23 (the item below).
       The way on, when wanted: Microsoft's own onnxruntime.dll on Windows too, loaded at run
-      time as on the Mac (`load-dynamic`, `ort::init_from`); it chooses its kernels by processor
-      at run time, so no AVX floor. The session uses the CPU alone, so DirectML.dll and its
-      licence would leave the package. It needs Microsoft's archive, which waits for the
+      time as on the Mac (`load-dynamic`, `ort::init_from`). What speaks for it: it chooses its
+      kernels by processor at run time, so a newer ONNX Runtime comes without the AVX floor, and
+      both platforms take the runtime from the same source and load it the same way. What no
+      longer does (2026-12-23): the toolchain, since rc.10 builds under Rust 1.100, and
+      DirectML.dll with its licence, since both have left the package. What speaks against it: a
+      DLL beside the executable again, which has to be there for small text to be read, where the
+      static one cannot go missing. So nothing presses until an ONNX Runtime after 1.22 is wanted
+      for something. It needs Microsoft's archive, which waits for the
       maintainer's go: onnxruntime-win-x64-1.22.0.zip (72,368,545 bytes, no digest on its
       release) for the Mac's 1.22, or onnxruntime-win-x64-1.31.0.zip (82,887,349 bytes,
       sha256:3958d8a44984160692c1b4ffd0de3cb48f8c39f9d34bb31e433db06e30b82195), both from
       https://github.com/microsoft/onnxruntime/releases.
-- [ ] **Rust 1.100 has come: Windows CI is pinned to 1.99.1 (2026-11-14).** GitHub's stable
+- [x] **Rust 1.100 has come: Windows CI is pinned to 1.99.1 (2026-11-14).** GitHub's stable
       became 1.100 on 2026-11-09, and the first Windows run on it (43529461007) failed before
       compiling the host: rc.10's `copy-dylibs` goes three levels up from OUT_DIR, which in
       Cargo's new per-unit layout (`<profile>/build/<package>/<hash>/out`) is `<profile>/build`,
       so it places DirectML.dll there and then panics on `<profile>/build/examples`
       (ort-sys build.rs:126, "The system cannot find the path specified"). Cargo keeps no way
-      back to the old layout. `windows-build.yml` now installs 1.99.1, the toolchain of the last
-      green run; the Mac job stays on stable (`load-dynamic`, it copies nothing). This PC breaks
-      the same way at its first 1.100 build, so it stays on 1.99 until one of the ways above is
-      taken (Microsoft's onnxruntime.dll loaded at run time, or rc.14 or later once the AVX floor
-      is settled); then the pin goes. Written before it came: ort 2.0.0-rc.14's notes: under the v2
-      build-dir layout, test executables no longer see the DLLs `copy-dylibs` places, and
-      Windows' test executables import DirectML.dll; rc.10, which main stays on, predates that
-      fix. Look again when the toolchain moves: if Windows' tests stop finding DirectML.dll, that
-      is the cause, and the way above (or rc.14 or later) is the cure. Also: Windows CI does not
-      cache `%LOCALAPPDATA%\ort.pyke.io`, so every run fetches pyke's archive again
-      (`ORT_CACHE_DIR` is a build-time variable an `actions/cache` keyed on ort-sys's version
-      could use).
+      back to the old layout.
+      **Done (2026-12-23), and the pin is gone.** The `copy-dylibs` feature is off, on Windows as it
+      always was on the Mac. All it did was to put DirectML.dll beside the executable, because
+      pyke's static ONNX Runtime imports it, and nothing here ever calls it: the session runs on the
+      processor alone. The DLL is delay-loaded instead (`/DELAYLOAD:DirectML.dll`, `crates/host/
+      build.rs` and `crates/app/build.rs`), so Windows opens it at the first call into it, which
+      never comes. ONNX Runtime's own Windows build delay-loads it too. So DirectML.dll, its two
+      licence texts and `package.ps1`'s checks of them are gone. `crates/app/tests/directml.rs`
+      holds both halves: it reads the finished executable's import tables, where the DLL may stand
+      under the delay-loaded ones alone, and it has the recogniser read a picture and then asks
+      whether the process has loaded DirectML.dll.
+      What else the new layout touched: CI's cache of the compiled prism named the old folder, and is
+      now also keyed on Rust's version, which is part of that folder's name; and
+      `tools/paddle-engines` got the same change as the host. Nothing to do for wxdragon's build
+      script (it looks for the profile's folder by name), for `package.ps1` (the executable is still
+      `target\release\automation-platform.exe`) or for any test. Rust 1.99 still builds it all, as
+      the workspace declares.
+- [ ] **The Windows package needs the Visual C++ runtime and does not say so** (seen 2026-12-23, in the
+      import table `crates/app/tests/directml.rs` prints; older than that). The executable imports
+      MSVCP140.dll, MSVCP140_1.dll, MSVCP140_ATOMIC_WAIT.dll, VCRUNTIME140.dll and
+      VCRUNTIME140_1.dll. Many programs install them, so most computers have them; on one that has
+      not, Windows does not start the application and says so in a dialog of its own. Neither the
+      README nor the package's README.txt names Microsoft's Visual C++ Redistributable, and
+      `package.ps1` does not bring the files. To decide: name it, bring the five files, or link the
+      runtime statically (wxWidgets, prism and ONNX Runtime would all have to agree on it).
+- [ ] **Windows CI fetches ONNX Runtime again in every run.** It does not cache
+      `%LOCALAPPDATA%\ort.pyke.io`, where ort-sys unpacks pyke's archive (`ORT_CACHE_DIR` is a
+      build-time variable an `actions/cache` keyed on ort-sys's version could use).
 - [ ] **The dylib on a tester's Mac: first start, translocation, quarantine.** Whether the bundled
       dylib loads in a download opened with its quarantine flag still set, and after "Open
       Anyway": it may stay in quarantine. Does loading then fail quietly — the log's "not
@@ -3517,7 +3541,7 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       -NoZip` with placeholder binaries ships the four and refuses a missing notice, a missing
       `SOURCE.txt`, one without its version, another ort-sys and a Cargo.lock without one, and
       takes a Cargo.lock with CRLF.
-- [ ] **`DirectML.dll` goes out without its licence** (found 2026-10-24, package 13). The Windows
+- [x] **`DirectML.dll` goes out without its licence** (found 2026-10-24, package 13). The Windows
       package carries `DirectML.dll` 1.15.4 beside the executable, from `ort`'s download, for the
       second OCR engine. Its terms are Microsoft's "Microsoft Software License Terms" for DirectML,
       the `LICENSE.txt` of the NuGet package Microsoft.AI.DirectML 1.15.4 (nuget.org shows it):
@@ -3530,6 +3554,8 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       `package.ps1` take them from `crates/host/licences/directml/` and check the DLL against
       `SOURCE.txt` there waits for the two files from the NuGet package (see "The second Mac test of
       the Avenger page").
+      **Settled 2026-12-23:** the file goes. The application does not need it (above, "Rust 1.100
+      has come"), so no text goes with it either.
 - [x] **The bench's rounds**, set after the first CI run of this size so that the Intel Mac stays
       under 30 minutes (`Plan::speed_pictures`, `samples`); every section prints its time. The CI
       job's limit is 45 minutes until then. The pipeline's verdicts lean on the engine's control
@@ -4591,7 +4617,7 @@ design and the reasoning are in [docs/prism-speech-design.md](docs/prism-speech-
 - [x] **Step 7 — packaging and licences** (2026-09-02). `nvdaControllerClient64.dll` and
       `SAAPI64.dll` are gone from the staged build: prism reaches NVDA over raw RPC with
       stubs compiled in, and is linked statically, so nothing beside the executable is for
-      speech any more. Only `DirectML.dll` remains.
+      speech any more. Only `DirectML.dll` remains (until 2026-12-23; now there is no DLL at all).
   - **The repository had no LICENSE at all** while every crate declared `GPL-3.0-or-later`.
       It has one now, and the ZIP carries a `licences/` folder: our GPL-3, prism's MPL-2.0
       and NOTICE, prism's whole `LICENSES/` tree, and a README naming the pinned URL, commit

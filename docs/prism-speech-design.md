@@ -21,7 +21,8 @@ voice on the *communications* device.
 
 - **The delay-loaded DLLs and everything around them.** Prism loads the clients of ZDSR, PC-Talker
   and Boy PC Reader at run time now. The `/delayload:` arguments, the import libraries, the copy of
-  both in `crates/app/build.rs` and `crates/host/build.rs`, and prism issue #109 went with them.
+  both in `crates/app/build.rs` and `crates/host/build.rs`, and prism issue #109 went with them. (The
+  `/DELAYLOAD` in those two files today is for ONNX Runtime's DirectML.dll, not for speech.)
 - **The rule that OneCore may be asked about itself only once.** Closing a library no longer shuts
   COM down under it. `crates/prism-sys/tests/probe_safety.rs` asks all nine backends from second
   and third libraries, on one thread and on fresh ones.
