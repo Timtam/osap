@@ -12,7 +12,10 @@
 #![cfg(windows)]
 
 use std::ffi::{CStr, CString};
-use std::marker::PhantomData;
+use std::rc::Rc;
+
+mod apartment;
+pub mod log;
 
 #[allow(
     non_upper_case_globals,
@@ -45,8 +48,8 @@ pub const BACKENDS: &[&str] = &[
 /// The backends that mean a screen reader is actually running, in the order to try them.
 ///
 /// Deliberately not `prism_registry_create_best`: that walks priority order and lands on
-/// OneCore whenever no screen reader is up, whose `initialize` was measured at 2.9 seconds.
-/// And not `acquire_best` either, which caches the instance and would hand the same dead
+/// OneCore whenever no screen reader is up, and opening a speech engine takes from a fifth of a
+/// second to several. And not `acquire_best` either, which caches the instance and would hand the same dead
 /// backend back forever.
 pub const SCREEN_READERS: &[&str] = &["NVDA", "JAWS", "ZoomText", "ZDSR", "PCTalker", "BoyPCReader", "SenseReader"];
 
@@ -57,20 +60,22 @@ pub const SCREEN_READERS: &[&str] = &["NVDA", "JAWS", "ZoomText", "ZDSR", "PCTal
 /// only when something is actually going to be said.
 pub const SYNTHESISERS: &[&str] = &["OneCore", "SAPI"];
 
-/// Feature bits, declared by hand.
+/// Feature bits, from prism's own header.
 ///
-/// `PrismBackendFeature` is an enum whose members are 64-bit and whose underlying type is
-/// not: `sizeof` is 4, and its last member — `1 << 63` — silently evaluates to 0.
-/// `prism_backend_get_features` returns a `uint64_t`, so importing that enum would import
-/// wrong numbers. `build.rs` blocks it.
+/// Widened here because `PrismBackendFeature` is a 32-bit enum in C while
+/// `prism_backend_get_features` returns a `uint64_t`. Every member fits since prism 0.18.4, which
+/// declares the bits above 31 as macros for this compiler; before that the enum's last member
+/// silently came out as 0, and these were typed in by hand.
 pub mod feature {
-    pub const IS_SUPPORTED_AT_RUNTIME: u64 = 1 << 0;
-    pub const SPEAK: u64 = 1 << 2;
-    pub const BRAILLE: u64 = 1 << 4;
-    pub const OUTPUT: u64 = 1 << 5;
-    pub const IS_SPEAKING: u64 = 1 << 6;
-    pub const STOP: u64 = 1 << 7;
-    pub const SET_VOLUME: u64 = 1 << 10;
+    use super::sys;
+    pub const IS_SUPPORTED_AT_RUNTIME: u64 =
+        sys::PrismBackendFeature_PRISM_BACKEND_IS_SUPPORTED_AT_RUNTIME as u64;
+    pub const SPEAK: u64 = sys::PrismBackendFeature_PRISM_BACKEND_SUPPORTS_SPEAK as u64;
+    pub const BRAILLE: u64 = sys::PrismBackendFeature_PRISM_BACKEND_SUPPORTS_BRAILLE as u64;
+    pub const OUTPUT: u64 = sys::PrismBackendFeature_PRISM_BACKEND_SUPPORTS_OUTPUT as u64;
+    pub const IS_SPEAKING: u64 = sys::PrismBackendFeature_PRISM_BACKEND_SUPPORTS_IS_SPEAKING as u64;
+    pub const STOP: u64 = sys::PrismBackendFeature_PRISM_BACKEND_SUPPORTS_STOP as u64;
+    pub const SET_VOLUME: u64 = sys::PrismBackendFeature_PRISM_BACKEND_SUPPORTS_SET_VOLUME as u64;
 }
 
 /// A failed prism call, as the code it returned.
@@ -132,13 +137,17 @@ fn check(code: sys::PrismError) -> Result<(), Error> {
 /// An initialised prism library.
 ///
 /// Not `Send`, and that is the point: prism documents a backend handle as unsafe for
-/// concurrent use even across logically independent calls, `prism_init` decides the COM
-/// apartment of whichever thread creates it, and `prism_shutdown` calls `CoUninitialize` on
-/// that same thread. One owning thread satisfies all three by construction, and the compiler
-/// is what keeps it that way.
+/// concurrent use even across logically independent calls. One owning thread satisfies that by
+/// construction, and the compiler is what keeps it that way.
+///
+/// The thread is a single-threaded COM apartment for as long as the library or a backend opened
+/// from it exists, so that a JAWS in use belongs to this thread and to no other: `apartment.rs`
+/// has the reason.
 pub struct Context {
     ptr: *mut sys::PrismContext,
-    _not_send: PhantomData<*const ()>,
+    /// Left by whichever goes last, this or a backend opened from it: releasing a backend's COM
+    /// objects after leaving the apartment they live in would be a call into nothing.
+    apartment: Rc<apartment::Apartment>,
 }
 
 impl Context {
@@ -156,12 +165,17 @@ impl Context {
         // and a thread that watches for screen readers appearing is not wanted here.
         cfg.availability_callback = None;
 
+        let Some(apartment) = apartment::Apartment::enter() else {
+            return Err(Error(sys::PrismError_PRISM_ERROR_NOT_INITIALIZED));
+        };
         // SAFETY: `cfg` outlives the call, which copies what it needs.
         let ptr = unsafe { sys::prism_init(&mut cfg) };
         if ptr.is_null() {
             return Err(Error(sys::PrismError_PRISM_ERROR_NOT_INITIALIZED));
         }
-        Ok(Self { ptr, _not_send: PhantomData })
+        // After `prism_init`, which may have pointed prism's log elsewhere: see `log.rs`.
+        log::ask_for_messages();
+        Ok(Self { ptr, apartment: Rc::new(apartment) })
     }
 
     /// Every backend compiled into this build, by name.
@@ -190,9 +204,9 @@ impl Context {
 
     /// Whether the named backend could speak right now, WITHOUT paying to open it.
     ///
-    /// The distinction is the whole cost model of any "what can speak" list. Opening a
-    /// speech engine was measured at 2.0 s (SAPI) and 3.5 s (OneCore), which is far too much
-    /// to spend answering a question — but prism's own documentation says `initialize` is
+    /// The distinction is the whole cost model of any "what can speak" list. Opening a speech
+    /// engine takes from a fifth of a second to several and starts an audio stream, which is far
+    /// too much to spend answering a question — but prism's own documentation says `initialize` is
     /// required before every call *except* `prism_backend_name`, `prism_backend_free` and
     /// `prism_backend_get_features`. So the instance is created, asked whether it is
     /// supported at runtime, and freed again, with the expensive step never taken.
@@ -205,26 +219,18 @@ impl Context {
         if id == 0 {
             return false;
         }
-        // OneCore is never asked, and this is not a shortcut: its `get_features` calls
-        // WinRT's `ApiInformation::IsTypePresent`, and the statics that call builds do not
-        // survive the `CoUninitialize` that closing a context performs. Probing it once is
-        // harmless; probing it in a later context kills the process with an access violation
-        // — found by measuring exactly that, and reproduced down to this single backend.
+        // Every backend is asked, OneCore included. Until prism 0.18.3 it was answered for
+        // without asking: a second question, from a later context, killed the process with an
+        // access violation, because closing the first context shut COM down under the WinRT
+        // factories OneCore had cached. `apartment.rs` keeps COM running now, and
+        // `tests/probe_safety.rs` asks from several contexts and threads.
         //
-        // An API that is safe the first time and fatal the second is worse than one that
-        // refuses, so it refuses. The answer it would have given is `true` in any case:
-        // OneCore ships with Windows, and if it turns out not to work, opening it fails and
-        // the ordinary one-strike machinery handles that.
-        if name.eq_ignore_ascii_case("OneCore") {
-            return true;
-        }
-
         // SAFETY: an id the registry recognised.
         let ptr = unsafe { sys::prism_registry_create(self.ptr, id) };
         if ptr.is_null() {
             return false;
         }
-        let backend = Backend { ptr, _not_send: PhantomData };
+        let backend = Backend { ptr, _apartment: self.apartment.clone() };
         backend.supports(feature::IS_SUPPORTED_AT_RUNTIME)
     }
 
@@ -246,7 +252,7 @@ impl Context {
         if ptr.is_null() {
             return Err(Error(sys::PrismError_PRISM_ERROR_BACKEND_NOT_AVAILABLE));
         }
-        let backend = Backend { ptr, _not_send: PhantomData };
+        let backend = Backend { ptr, _apartment: self.apartment.clone() };
         // SAFETY: freshly created and non-null.
         check(unsafe { sys::prism_backend_initialize(backend.ptr) })?;
         Ok(backend)
@@ -255,8 +261,8 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        // SAFETY: created here, dropped once, and on the same thread — which `!Send`
-        // guarantees, and which matters because this calls `CoUninitialize`.
+        // SAFETY: created here, dropped once, and on the same thread, which `!Send`
+        // guarantees. The apartment is left after this, when the field is dropped.
         unsafe { sys::prism_shutdown(self.ptr) };
     }
 }
@@ -264,7 +270,9 @@ impl Drop for Context {
 /// One screen reader or speech engine, ready to be spoken through.
 pub struct Backend {
     ptr: *mut sys::PrismBackend,
-    _not_send: PhantomData<*const ()>,
+    /// Its COM objects live in this apartment, so the thread stays in it until they are released,
+    /// even when the [`Context`] is dropped first. An `Rc`, so this is not `Send` either.
+    _apartment: Rc<apartment::Apartment>,
 }
 
 impl Backend {
@@ -332,10 +340,14 @@ impl Backend {
 
     /// Whether the backend is still speaking.
     ///
-    /// Most are not able to answer — NVDA reports `NOT_IMPLEMENTED` unless the running copy
-    /// exposes a newer RPC interface — so a caller must treat [`Error::is_unsupported`] as
-    /// "no idea" rather than as a failure. The speech layer counts its own outstanding
-    /// utterances instead of asking.
+    /// Not every one can answer: JAWS cannot, and NVDA reports `NOT_IMPLEMENTED` unless the
+    /// running copy exposes a newer RPC interface. So a caller must treat
+    /// [`Error::is_unsupported`] as "no idea" rather than as a failure, and for a screen reader
+    /// the speech layer counts its own outstanding lines instead of asking.
+    ///
+    /// The two speech engines do answer, and have to be asked: they take a line, return at once
+    /// and say it on a thread of their own, so that `speak` has returned means only that the line
+    /// waits there.
     pub fn is_speaking(&self) -> Result<bool, Error> {
         let mut speaking = false;
         // SAFETY: `speaking` outlives the call.

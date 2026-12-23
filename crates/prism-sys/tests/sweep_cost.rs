@@ -4,48 +4,53 @@
 //! against a measured number rather than a guess. The backends that are absent on this
 //! machine are the honest sample: every one of them does the full "are you there" work and
 //! answers no, which is exactly the case being timed.
+//!
+//! A look is what `look` in `crates/host/src/speech/prism.rs` does when nothing opens: each screen
+//! reader is opened, and then each is asked whether it runs.
 #![cfg(windows)]
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use prism_sys::{Context, SCREEN_READERS};
 
+/// Several rounds, each with a library of its own as a new search has, and the cheapest of each
+/// number is the one that counts: whatever else the machine is doing makes a round slower and never
+/// faster.
 #[test]
 fn looking_for_an_absent_screen_reader_is_cheap() {
-    let start = Instant::now();
-    let ctx = Context::open().expect("prism did not initialise");
-    let opened = Instant::now();
+    let (mut library, mut look) = (Duration::MAX, Duration::MAX);
+    for round in 1..=3 {
+        let start = Instant::now();
+        let ctx = Context::open().expect("prism did not initialise");
+        let opened = start.elapsed();
+        library = library.min(opened);
 
-    let mut absent = 0;
-    let mut worst = std::time::Duration::ZERO;
-    let mut worst_name = "";
-    for name in SCREEN_READERS {
-        let each = Instant::now();
-        let found = ctx.open_backend(name).is_ok();
-        let took = each.elapsed();
-        if !found {
-            absent += 1;
-            if took > worst {
-                worst = took;
-                worst_name = name;
-            }
+        let start = Instant::now();
+        let mut each = Vec::new();
+        for name in SCREEN_READERS {
+            let one = Instant::now();
+            let found = ctx.open_backend(name).is_ok();
+            each.push(format!("{name} {:.2?}{}", one.elapsed(), if found { " OPEN" } else { "" }));
         }
-        println!("  {name:<12} {:>7.2?}  {}", took, if found { "OPEN" } else { "absent" });
+        let opening = start.elapsed();
+        for name in SCREEN_READERS {
+            ctx.is_available(name);
+        }
+        let took = start.elapsed();
+        look = look.min(took);
+        println!(
+            "  round {round}: the library {opened:.2?}, the look {took:.2?}, of which opening \
+             {opening:.2?} ({})",
+            each.join(", ")
+        );
     }
 
-    println!(
-        "prism_init {:.2?}, {absent} absent backend(s), slowest absent: {worst_name} {worst:.2?}, \
-         whole sweep {:.2?}",
-        opened - start,
-        start.elapsed()
-    );
-
-    // The number the retry interval is chosen against. Generous, because this is a shared
-    // machine measurement and not a benchmark — it is here to catch a backend that starts
-    // doing something expensive, not to police milliseconds.
+    // The number the retry interval is chosen against. Generous, because this is a shared machine
+    // and not a benchmark — it is here to catch a backend that starts doing something expensive,
+    // not to police milliseconds.
     assert!(
-        start.elapsed() < std::time::Duration::from_millis(250),
-        "looking for a screen reader took {:?}, which is too much to do on a timer",
-        start.elapsed()
+        library + look < Duration::from_millis(250),
+        "opening the library took {library:?} and looking for a screen reader {look:?}, which is \
+         too much to do on a timer"
     );
 }

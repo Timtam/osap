@@ -61,7 +61,6 @@ dependencies = [
  "anyhow",
  "git-version",
  "host",
- "prism-sys",
  "windows-sys 0.61.2",
 ]
 
@@ -2560,6 +2559,7 @@ version = "0.1.0"
 dependencies = [
  "bindgen 0.72.1",
  "cmake",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

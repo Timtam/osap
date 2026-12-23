@@ -259,8 +259,8 @@ Speech on Windows goes through PRISM, which is used under the Mozilla Public Lic
     commit $prismSha  ($prismTag)
 
 That commit is what this build was compiled from. prism in turn carries the libraries
-whose licences are in the prism\ folder beside this file — fmt 12.2.1, highway 1.4.0,
-simdutf 9.0.0, concurrentqueue, dr_wav, moderncom, djinni, NVGT, and NV Access's NVDA
+whose licences are in the prism\ folder beside this file — fmt 12.2.2, highway 1.4.0,
+simdutf 9.5.1, concurrentqueue, moderncom, djinni, NVGT, and NV Access's NVDA
 controller RPC definitions — and its own NOTICE is in prism-NOTICE.txt.
 
 The neural text recogniser runs on ONNX Runtime $($ortSource['version']) by Microsoft, used under the

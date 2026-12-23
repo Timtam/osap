@@ -1,9 +1,9 @@
 //! What the compiler cannot check about a C++ library compiled from source.
 //!
 //! **Every test here also proves something before its first line runs.** This is a real
-//! executable linking prism statically, so if the delay-load flags for the vendor-DLL
-//! backends were ever dropped, it would not start at all — `0xC0000135`, before `main` —
-//! and the whole file would fail rather than one assertion.
+//! executable linking prism statically, so if prism ever went back to importing a vendor's DLL
+//! by name, it would not start at all — `0xC0000135`, before `main` — and the whole file would
+//! fail rather than one assertion.
 //!
 //! These run on a development machine and in the Windows CI job, which runs the whole workspace.
 //! They run one at a time (see `serial`), because prism's backends may not be used from two
@@ -26,9 +26,10 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 /// The one that catches a silent mute.
 ///
-/// prism's backends register from static initialisers in per-backend object files, so an
-/// ordinary static link keeps none of them: the library then compiles, links, runs, exits 0
-/// and offers **zero** backends. `build.rs` links it `+whole-archive` to prevent that.
+/// prism's backends register from static initialisers in per-backend object files, which an
+/// ordinary static link keeps only because prism's own object names each of them (since 0.18.3;
+/// `build.rs` used to link it `+whole-archive`). Were that lost, the library would compile,
+/// link, run, exit 0 and offer **zero** backends.
 ///
 /// Names, not a count — a count of nine passes in any configuration that happens to build
 /// nine things, including the wrong nine.
@@ -43,7 +44,8 @@ fn every_configured_backend_is_present() {
     assert_eq!(
         found, wanted,
         "the linked library does not offer the backends this build asked for. Zero here \
-         means the +whole-archive modifier was lost."
+         means the linker dropped them: prism no longer names its backends, and build.rs \
+         needs +whole-archive back."
     );
 }
 
@@ -129,9 +131,9 @@ fn caller_faults_are_told_apart_from_backend_faults() {
 
 /// Opening the library must not cost the user a visible pause.
 ///
-/// This is the regression test for `create_best` creeping back in. Initialising OneCore was
-/// measured at 2.9 s, and `create_best` reaches it whenever no screen reader is running —
-/// which would be a three-second freeze during start-up, before any window exists.
+/// This is the regression test for `create_best` creeping back in. Opening OneCore takes from a
+/// fifth of a second to several, and `create_best` reaches it whenever no screen reader is
+/// running, which would be a freeze during start-up, before any window exists.
 #[test]
 fn opening_the_library_is_immediate() {
     let _serial = serial();
@@ -158,8 +160,8 @@ fn any_working_backend(ctx: &Context) -> Option<prism_sys::Backend> {
 ///
 /// prism issue #68: `prism_backend_output` returned `INVALID_UTF8` for well-formed UTF-8
 /// depending on the byte-length parity of a line containing a multi-byte character. It
-/// shipped across four releases and was closed against v0.16.7; this build is v0.18.2, so it
-/// should be gone. "Should" is not a thing to build braille on — German umlauts are two-byte
+/// shipped across four releases and was closed against v0.16.7, so it should be gone from any
+/// version since. "Should" is not a thing to build braille on — German umlauts are two-byte
 /// characters and the overlays say them constantly, so half the announcements would have
 /// failed. The sweep is the reporter's: a multi-byte character at every offset.
 ///

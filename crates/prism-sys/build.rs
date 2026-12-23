@@ -5,10 +5,14 @@
 //!
 //!   * a wrong `CMAKE_MSVC_RUNTIME_LIBRARY` gives two C runtimes in one process, announced
 //!     only by an `LNK4098` buried in cargo's output;
-//!   * a mistyped or upstream-renamed option is a *warning* in CMake and exit 0, so the
-//!     backend you asked for is simply not built and nothing says so;
-//!   * and the delay-load flags for the vendor-DLL backends are not optional — without them
-//!     the application does not start at all.
+//!   * a missing `/EHsc` gives a library that catches its exceptions and leaves its locks held
+//!     and its COM references counted, announced only by a `C4530` in the same output;
+//!   * and a mistyped or upstream-renamed option is a *warning* in CMake and exit 0, so the
+//!     backend you asked for is simply not built and nothing says so.
+//!
+//! Until prism 0.18.3 there was a fourth, the delay-load flags for the backends that call a
+//! vendor's DLL. Prism loads those DLLs itself now, when a backend is opened, so nothing in
+//! the executable names them and no crate that links prism has to say anything about them.
 //!
 //! So this script asserts its own outcome afterwards instead of trusting that the arguments
 //! it passed had the effect it wanted.
@@ -25,9 +29,19 @@ use std::path::{Path, PathBuf};
 /// marks `LEGACY`, and dropping them lets the legacy path go with them. Losing System Access
 /// is a real regression — `package.ps1` ships `SAAPI64.dll` today precisely for it.
 ///
+/// `clipboard` and `no_speech` are off because they are not speech: one puts the line on the
+/// user's clipboard, over whatever was there, and the other reports success and does nothing.
+/// The GDK speech engine is not named here because CMake has no such option until it has
+/// found a Microsoft GDK; `PRISM_BACKEND_DEFAULT` below keeps it out where there is one.
+///
+/// `dolphin` is off for now, and wants a step of its own. It refuses any line longer than 2033
+/// UTF-16 units with an error the speech layer reads as a lost screen reader, so long lines
+/// have to be cut or split first; and `docs/api/speech.md` promises modules exactly nine
+/// engines.
+///
 /// The four readers nobody here can test — `zdsr`, `pc_talker`, `boy_pc_reader`,
-/// `sense_reader` — are on. Not being able to test them is a reason for the delay-load
-/// guard below, not a reason to withhold them from the people who use them.
+/// `sense_reader` — are on. Not being able to test them is not a reason to withhold them
+/// from the people who use them, and each refuses to open while its reader is not running.
 const BACKENDS: &[(&str, bool)] = &[
     ("nvda", true),
     ("jaws", true),
@@ -41,6 +55,9 @@ const BACKENDS: &[(&str, bool)] = &[
     ("uia", false),
     ("system_access", false),
     ("window_eyes", false),
+    ("dolphin", false),
+    ("clipboard", false),
+    ("no_speech", false),
 ];
 
 fn main() {
@@ -95,11 +112,19 @@ mod windows {
         cfg.profile("Release");
 
         // Explicitly, and not through the `cmake` crate's `static_crt` helper: that one sets
-        // a bare compiler flag which prism's own cache variable then overrides.
-        define(&mut cfg, "CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL");
-        // Upstream defaults this to ON, which would produce a prism.dll to ship beside the
-        // executable. The whole point here is that there is nothing to ship.
-        define(&mut cfg, "BUILD_SHARED_LIBS", "OFF");
+        // a bare compiler flag which CMake's own setting then overrides. Prism has no option
+        // of this name to check it against, so `assert_dynamic_crt` reads the result instead.
+        cfg.define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL");
+        // The `cmake` crate hands CMake a complete CMAKE_CXX_FLAGS, which replaces the default
+        // one, and with it CMake's own `/EHsc`. Without that flag MSVC still runs a `catch` but
+        // skips the destructors on the way to it, so an exception prism handles leaves its
+        // locks held and its COM references counted. Prism relies on exceptions throughout,
+        // and the compiler says so only as C4530 in output cargo hides. Until 2026-12-23 the
+        // library was built without it. `assert_unwinding` reads the result.
+        cfg.cxxflag("/EHsc");
+        // Upstream builds a DLL unless told otherwise, which would be a prism.dll to ship
+        // beside the executable. The whole point here is that there is nothing to ship.
+        define(&mut cfg, "PRISM_BUILD_SHARED", "OFF");
 
         // prism's own CMake requires MIDL unconditionally on Windows and, under the Ninja
         // generator, never finds it — its search keys off a variable only the Visual Studio
@@ -108,6 +133,10 @@ mod windows {
         // FATAL_ERROR into the message above.
         define(&mut cfg, "PRISM_MIDL_COMPILER", &midl.to_string_lossy());
 
+        // Off unless named: upstream's default is AUTO, which compiles in every backend the
+        // machine can build, so a new one would arrive with the next submodule bump and one
+        // that needs an SDK would depend on whose machine it was.
+        define(&mut cfg, "PRISM_BACKEND_DEFAULT", "OFF");
         for (name, on) in BACKENDS {
             let key = format!("PRISM_ENABLE_{}_BACKEND", name.to_uppercase());
             define(&mut cfg, &key, if *on { "ON" } else { "OFF" });
@@ -145,7 +174,9 @@ mod windows {
 
         assert_options_were_understood(&build_dir, &defined);
         assert_backends_built(&build_dir);
-        assert_dynamic_crt(&dst.join("lib").join("prism.lib"));
+        let lib = dst.join("lib").join("prism.lib");
+        assert_dynamic_crt(&lib);
+        assert_unwinding(&lib);
 
         let header = dst.join("include").join("prism.h");
         assert!(
@@ -179,11 +210,6 @@ mod windows {
             .allowlist_function("prism_.*")
             .allowlist_type("Prism.*")
             .allowlist_var("PRISM_.*")
-            // Its members are 64-bit, its underlying type is not: `sizeof` is 4, and the
-            // last member — `1 << 63` — silently evaluates to 0. `prism_backend_get_features`
-            // returns a `uint64_t`, so the bits this crate uses are declared by hand as u64
-            // in lib.rs and the enum itself is left out rather than half-imported.
-            .blocklist_type("PrismBackendFeature")
             .derive_default(true)
             .layout_tests(true)
             .generate()
@@ -239,43 +265,20 @@ mod windows {
     fn emit_link_directives(dst: &Path) {
         println!("cargo:rustc-link-search=native={}", dst.join("lib").display());
 
-        // `+whole-archive`, and this is the single most important line in the file. prism's
-        // backends register themselves from static initialisers in per-backend object files,
-        // and an ordinary static link keeps only the objects that resolve a symbol — which
-        // none of those do. The result compiles, links, runs, exits 0 and reports ZERO
-        // backends. prism's own CMake hides this behind a WHOLE_ARCHIVE generator expression
-        // on its interface target, which nothing here ever reads.
-        println!("cargo:rustc-link-lib=static:+whole-archive=prism");
+        // A plain static link. Backends register themselves from static initialisers in object
+        // files nothing refers to, which an ordinary link drops: up to 0.18.2 that gave an
+        // application that linked, ran, exited 0 and offered ZERO backends, and this line said
+        // `+whole-archive`. Since 0.18.3 prism's own object names every backend it was built with
+        // (`/include:` directives, `cmake/PrismBackends.cmake`), so the linker keeps them. The
+        // smoke test that asserts the backend NAMES is what holds upstream to that.
+        println!("cargo:rustc-link-lib=static=prism");
 
-        // Declared by prism only as CMake interface properties, which a cargo link never
-        // sees. Everything else prism needs is already claimed by directives inside the
-        // object files themselves.
-        for lib in ["rpcrt4", "delayimp", "onecore", "PowrProf"] {
+        // Declared by prism only as CMake link dependencies, which a cargo link never sees.
+        // Everything else prism needs is already claimed by directives inside the object
+        // files themselves.
+        for lib in ["rpcrt4", "onecore", "PowrProf"] {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }
-
-        // The three readers that live behind a vendor DLL. Their functions are called
-        // directly — `Speak`, `GetSpeakState` — and resolved through an import library
-        // generated from a .def file, so without delay-loading the executable does not start
-        // at all on a machine that does not have them: 0xC0000135, before `main`, for
-        // everybody, for the sake of three screen readers almost nobody here runs.
-        //
-        // prism links these itself under `$<BUILD_INTERFACE:>`, which means an installed
-        // prism does not carry them: they have to be named again on this side.
-        for stub in ["ZDSR", "byctrl", "PCTalker"] {
-            println!("cargo:rustc-link-lib=dylib={stub}");
-        }
-        let dlls = ["ZDSRAPI_x64.dll", "byctrl-x64.dll", "PCTKUSR.dll"];
-        for dll in dlls {
-            // Unqualified rather than `-tests`, which covers only integration tests and
-            // leaves the lib's own unit-test binary to fail at start-up — which is exactly
-            // what it did. This covers every executable target of THIS crate; cargo does
-            // not propagate a link argument to a dependent's executable the way it
-            // propagates a native library, so the crate that produces the application
-            // binary reads the list back out of the metadata below and repeats it there.
-            println!("cargo:rustc-link-arg=/delayload:{dll}");
-        }
-        println!("cargo:delayload={}", dlls.join(";"));
     }
 
     /// Wipes the build and install trees when the option set differs from last time.
@@ -414,6 +417,33 @@ mod windows {
             "prism.lib claims no dynamic C runtime at all, so it was built in a way this \
              script does not understand. Compare `dumpbin -directives` against what \
              CMAKE_MSVC_RUNTIME_LIBRARY was set to."
+        );
+    }
+
+    /// Fails if prism was compiled without exception unwinding, that is, without `/EHsc`.
+    ///
+    /// The backends lock a mutex and then call into WinRT, which reports a vanished audio device
+    /// by throwing. Without unwinding, the `catch` further out runs and the destructor that would
+    /// have released the lock does not: the next line waits for that lock for good, and the plain
+    /// voice is silent until a restart. The build says so in a warning nobody sees and succeeds.
+    ///
+    /// Read from the archive, like the C runtime above. With unwinding the compiler emits a
+    /// small function for each destructor an exception has to run, and names it `?dtor$<n>@…`;
+    /// the names stand in the objects' string tables as plain text. Without it there is not one
+    /// of them: 0 in every library built before the flag, 909 in 0.18.2 and 1338 in 1.0.0-rc1
+    /// with it.
+    fn assert_unwinding(lib: &Path) {
+        let bytes = std::fs::read(lib)
+            .unwrap_or_else(|e| panic!("prism.lib missing at {}: {e}", lib.display()));
+        let needle = b"?dtor$";
+        assert!(
+            bytes.windows(needle.len()).any(|w| w == needle),
+            "prism was compiled without exception unwinding, so an exception it catches leaves \
+             its locks held, and the plain voice can fall silent for good when an audio device \
+             disappears. /EHsc has to reach the compiler: the `cmake` crate replaces \
+             CMAKE_CXX_FLAGS, so it must be passed with `cxxflag`. (If prism is ever built with \
+             link-time code generation, the names this looks for are not in the archive, and the \
+             check needs another way to see.)"
         );
     }
 

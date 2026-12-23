@@ -17,6 +17,14 @@ license = "GPL-3.0-or-later"
 publish = false
 links = "prism"
 
+[target.'cfg(windows)'.dependencies]
+# The COM apartment a library lives in (src/apartment.rs). The same version the host uses.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Com"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The system's execution state, for examples/voice_cost.rs.
+windows-sys = { version = "0.61.2", features = ["Win32_System_Power"] }
+
 # Host-gated, not target-gated: a build script runs on the host, and there is no
 # cross-compilation story here — Windows is built on Windows, macOS on a Mac runner. On the
 # Mac the `cmake` crate is therefore never even compiled.
