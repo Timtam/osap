@@ -119,9 +119,10 @@ if (-not $NoBuild) {
 }
 
 # The application is one file, with no DLL beside it. So the executable may need none beyond
-# Windows' own and the Visual C++ runtime's, which it expects the computer to have (TODO.md): a
-# missing one is only found by whoever starts the package, because Windows then does not start the
-# application at all, and its log stays empty.
+# Windows' own and the Visual C++ runtime's, which it expects the computer to have (the README below
+# says where to get it; TODO.md has what else could be done): a missing one is only found by whoever
+# starts the package, because Windows then does not start the application at all, and its log stays
+# empty.
 #
 # DirectML.dll used to be here, because the ONNX Runtime linked in imports it. The recogniser never
 # calls it, so the executable delay-loads it (crates\app\build.rs) and starts without it; that the
@@ -254,6 +255,12 @@ NOT Program Files) and start automation-platform.exe.
 There is no console window. The application runs in the system tray, and writes its
 log to automation-platform.log beside the executable. Settings go to settings.toml in
 the same place, so the whole folder is portable and can be deleted to reset.
+
+If it does not start, and Windows says that MSVCP140.dll, VCRUNTIME140.dll or a file
+with a similar name was not found: they belong to the Microsoft Visual C++
+Redistributable, which most computers have through other programs. Install its latest
+version for x64 from
+https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
 
 Speech goes through whichever screen reader is running — NVDA, JAWS or ZoomText —
 and through the system voice when there is none. Nothing has to be installed for

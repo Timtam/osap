@@ -3428,10 +3428,21 @@ See [docs/macos-port.md](docs/macos-port.md) for the decisions and
       import table `crates/app/tests/directml.rs` prints; older than that). The executable imports
       MSVCP140.dll, MSVCP140_1.dll, MSVCP140_ATOMIC_WAIT.dll, VCRUNTIME140.dll and
       VCRUNTIME140_1.dll. Many programs install them, so most computers have them; on one that has
-      not, Windows does not start the application and says so in a dialog of its own. Neither the
-      README nor the package's README.txt names Microsoft's Visual C++ Redistributable, and
-      `package.ps1` does not bring the files. To decide: name it, bring the five files, or link the
-      runtime statically (wxWidgets, prism and ONNX Runtime would all have to agree on it).
+      not, Windows does not start the application and says so in a dialog of its own. The package's
+      README.txt says so since 2026-12-23 and names Microsoft's Visual C++ Redistributable;
+      `package.ps1` does not bring the files. To decide: leave it at that, bring the five files, or
+      link the runtime statically (wxWidgets, prism and ONNX Runtime would all have to agree on it).
+      What speaks for bringing them: Microsoft asks for a runtime at least as new as the compiler
+      that built the program, and a computer can have an older one, where the application starts and
+      may fail later instead of not starting at all.
+- [ ] **On a Windows without dxcore.dll the application does not start** (seen 2026-12-23, older than
+      that). The executable imports it, because ONNX Runtime does, and Microsoft documents DXCore from
+      Windows 10 2004 on, so the ones in question are older Windows 10 such as LTSC 2019; none was
+      tried. Delay-loading it as DirectML.dll is would not be enough: tried here, the process had
+      not loaded the DLL before the recogniser was made and had afterwards, so on such a Windows the
+      application would start and end at the first text it reads with the recogniser. It would need a
+      delay-load failure hook as well, or an ONNX Runtime without it. Nothing to do unless such a
+      Windows is to be supported; no document names the oldest one that is.
 - [ ] **Windows CI fetches ONNX Runtime again in every run.** It does not cache
       `%LOCALAPPDATA%\ort.pyke.io`, where ort-sys unpacks pyke's archive (`ORT_CACHE_DIR` is a
       build-time variable an `actions/cache` keyed on ort-sys's version could use).
