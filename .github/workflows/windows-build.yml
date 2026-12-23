@@ -48,7 +48,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # NOT recursive: prism nests godot-cpp, 8 MB this configuration never builds.
+          # Not recursive, because there is nothing further down: prism carries what it needs as
+          # files of its own.
           submodules: true
 
       # 1.99.1, not stable: Cargo 1.100 (2026-11-09) gives every build unit a directory of its
@@ -72,12 +73,19 @@ jobs:
 
       # rust-cache deliberately does not keep a WORKSPACE crate's OUT_DIR, and prism-sys's
       # OUT_DIR is a 13 MB static library that takes half a minute to produce. Keyed on the
-      # submodule's commit and the build script, which are the only two things that change it.
+      # submodule's commit and the build script, which are the only two things that change it. The
+      # commit is asked of git: a submodule's files are not a commit, and no single one of them,
+      # the header included, changes with every one.
+      - name: Read the commit of prism
+        id: prism
+        shell: bash
+        run: echo "commit=$(git rev-parse HEAD:crates/prism-sys/vendor)" >> "$GITHUB_OUTPUT"
+
       - name: Cache the compiled prism
         uses: actions/cache@v4
         with:
           path: target/*/build/prism-sys-*/out
-          key: prism-${{ hashFiles('.gitmodules', 'crates/prism-sys/build.rs') }}-${{ hashFiles('crates/prism-sys/vendor/include/prism.h') }}
+          key: prism-${{ hashFiles('crates/prism-sys/build.rs') }}-${{ steps.prism.outputs.commit }}
 
       # Nothing else is arranged on purpose. If the build script cannot find midl.exe, ATL or
       # libclang on a stock image, that is worth failing over: it is exactly what a new

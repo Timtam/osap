@@ -212,10 +212,9 @@ if (Test-Path (Join-Path $root "docs-site\build")) {
 
 # The licences. This is not paperwork for its own sake: the application is GPL-3.0-or-later
 # and links prism, which is MPL-2.0, and MPL-2.0 section 3.2 requires that whoever receives
-# the executable is told how to get the source of the covered files. prism's own NOTICE is
-# not a sufficient attribution list — it omits highway (Apache-2.0, whose section 4(d) has a
-# real propagation requirement) and NVGT (Zlib) — so its whole LICENSES tree is shipped
-# rather than a summary of it.
+# the executable is told how to get the source of the covered files. prism's own NOTICE names
+# every library it carries, since 1.0.0, but not their licence texts, which the Apache, MIT, BSD
+# and Zlib ones ask to be passed on, so its whole LICENSES tree is shipped with it.
 $licences = Join-Path $stage "licences"
 New-Item -ItemType Directory -Path $licences -Force | Out-Null
 Copy-Item (Join-Path $root "LICENSE") (Join-Path $licences "automation-platform-GPL-3.0.txt")
@@ -260,8 +259,9 @@ Speech on Windows goes through PRISM, which is used under the Mozilla Public Lic
 
 That commit is what this build was compiled from. prism in turn carries the libraries
 whose licences are in the prism\ folder beside this file — fmt 12.2.2, highway 1.4.0,
-simdutf 9.5.1, concurrentqueue, moderncom, djinni, NVGT, and NV Access's NVDA
-controller RPC definitions — and its own NOTICE is in prism-NOTICE.txt.
+simdutf 9.5.1, concurrentqueue, moderncom, djinni, wayland-protocols, NVGT, and NV
+Access's NVDA controller RPC definitions — and its own NOTICE, in prism-NOTICE.txt,
+says which of them is used on which system.
 
 The neural text recogniser runs on ONNX Runtime $($ortSource['version']) by Microsoft, used under the
 MIT licence (onnxruntime-MIT.txt), which is built from the projects whose notices are in
